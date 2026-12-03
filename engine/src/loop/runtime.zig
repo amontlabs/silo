@@ -30,6 +30,46 @@ const input = core.input;
 const sys = io.sys;
 const keychain = io.keychain;
 
+/// Caller-owned reusable buffers for `Runtime.open`, avoiding repeated multi-MB allocations and
+/// safety-poisoning across thousands of simulated restarts.
+pub const Buffers = struct {
+    store: store_mod.Store.Buffers,
+    vault_base: []secret_vault.Entry,
+    outputs: *core.Outputs,
+    body_buf: *[api.body_size_max]u8,
+    request: *api.Request,
+
+    pub fn init(gpa: std.mem.Allocator) error{OutOfMemory}!Buffers {
+        const st = try gpa.create(core.State);
+        errdefer gpa.destroy(st);
+        const sb = try gpa.alloc(u8, core.codec.state_size_max);
+        errdefer gpa.free(sb);
+        const vb = try secret_vault.Vault.allocBase(gpa);
+        errdefer gpa.free(vb);
+        const outputs = try gpa.create(core.Outputs);
+        errdefer gpa.destroy(outputs);
+        const body_buf = try gpa.create([api.body_size_max]u8);
+        errdefer gpa.destroy(body_buf);
+        const request = try gpa.create(api.Request);
+        return .{
+            .store = .{ .state = st, .state_buf = sb },
+            .vault_base = vb,
+            .outputs = outputs,
+            .body_buf = body_buf,
+            .request = request,
+        };
+    }
+
+    pub fn deinit(self: Buffers, gpa: std.mem.Allocator) void {
+        gpa.destroy(self.request);
+        gpa.destroy(self.body_buf);
+        gpa.destroy(self.outputs);
+        gpa.free(self.vault_base);
+        gpa.free(self.store.state_buf);
+        gpa.destroy(self.store.state);
+    }
+};
+
 pub const Options = struct {
     data: []const u8,
     save_every: u32 = 512,
@@ -49,6 +89,8 @@ pub const Options = struct {
     /// `silo-engine`, or, when null, a Keychain in the runtime's memory that lives as long as it
     /// does, for tests.
     keychain: ?*const keychain.Keychain = null,
+    /// Optional caller-owned buffers (`Buffers`) reused across simulated restarts.
+    buffers: ?Buffers = null,
 };
 
 /// `KeychainLocked` and `KeychainUnavailable`: the Keychain did not hand back the values of
@@ -109,6 +151,8 @@ pub const Runtime = struct {
     outputs: *core.Outputs,
     body_buf: *[api.body_size_max]u8,
     request: *api.Request,
+    /// True when the runtime allocated `outputs`, `body_buf`, and `request` itself.
+    owns_buffers: bool = true,
     /// Awake time is counted from the state's last clock, across restarts and reboots.
     awake_base: u64,
     awake_at_start: u64,
@@ -159,9 +203,9 @@ pub const Runtime = struct {
         rt.seal_key = try datadir.loadSealKey(&rt.dir);
         rt.item_digest_only = opts.item_digest_only;
         errdefer std.crypto.secureZero(u8, &rt.seal_key);
-        rt.store = try store_mod.Store.open(gpa, &rt.dir, opts.save_every);
+        rt.store = try store_mod.Store.openWithBuffers(gpa, &rt.dir, opts.save_every, if (opts.buffers) |b| b.store else null);
         errdefer rt.store.deinit();
-        rt.vault = try secret_vault.Vault.init(gpa);
+        rt.vault = try secret_vault.Vault.initWithBase(gpa, if (opts.buffers) |b| b.vault_base else null);
         errdefer rt.vault.deinit();
         // The Keychain stands for one outside the engine: its memory is not the engine's.
         rt.own_keychain = .init(std.heap.c_allocator);
@@ -184,11 +228,19 @@ pub const Runtime = struct {
         }
         rt.awake_base = rt.store.state.awake_ns;
         rt.awake_at_start = try ops.awakeNs();
-        rt.outputs = try gpa.create(core.Outputs);
-        errdefer gpa.destroy(rt.outputs);
-        rt.body_buf = try gpa.create([api.body_size_max]u8);
-        errdefer gpa.destroy(rt.body_buf);
-        rt.request = try gpa.create(api.Request);
+        if (opts.buffers) |b| {
+            rt.owns_buffers = false;
+            rt.outputs = b.outputs;
+            rt.body_buf = b.body_buf;
+            rt.request = b.request;
+        } else {
+            rt.owns_buffers = true;
+            rt.outputs = try gpa.create(core.Outputs);
+            errdefer gpa.destroy(rt.outputs);
+            rt.body_buf = try gpa.create([api.body_size_max]u8);
+            errdefer gpa.destroy(rt.body_buf);
+            rt.request = try gpa.create(api.Request);
+        }
     }
 
     /// Closes the runtime: a clean stop saves the state; a crash leaves the log to replay. A save
@@ -209,9 +261,11 @@ pub const Runtime = struct {
         std.crypto.secureZero(u8, rt.body_buf);
         std.crypto.secureZero(u8, std.mem.asBytes(rt.request));
         std.crypto.secureZero(u8, &rt.seal_key);
-        rt.gpa.destroy(rt.request);
-        rt.gpa.destroy(rt.body_buf);
-        rt.gpa.destroy(rt.outputs);
+        if (rt.owns_buffers) {
+            rt.gpa.destroy(rt.request);
+            rt.gpa.destroy(rt.body_buf);
+            rt.gpa.destroy(rt.outputs);
+        }
         rt.recording.close();
         rt.vault.deinit();
         rt.own_keychain.deinit();

@@ -283,24 +283,38 @@ pub fn applyOne(
     return written;
 }
 
-/// The checkpoint's whole image, in memory: for the simulator and the tests, whose disks are
-/// small.
-pub fn readImage(gpa: std.mem.Allocator, s: StorageIo, id: u64, disk_blocks: u64, trust: bool) ChainError![]u8 {
-    if (disk_blocks > disk_blocks_max) return error.Damaged;
+/// The checkpoint's whole image, into a caller-supplied buffer and bitset (`image.len ==
+/// disk_blocks * block_size`, `done.bit_length >= disk_blocks`).
+pub fn readImageInto(
+    s: StorageIo,
+    id: u64,
+    disk_blocks: u64,
+    image: []u8,
+    done: *std.DynamicBitSetUnmanaged,
+    trust: bool,
+) ChainError!void {
+    if (disk_blocks > disk_blocks_max or image.len != disk_blocks * block_size or done.bit_length < disk_blocks) return error.Damaged;
     const chain = try Chain.load(s);
     const src = chain.sourceOf(id);
     var nb: [io_mod.name_max]u8 = undefined;
     const name = if (src.base) |b| base_name(&nb, b) else disk_name;
     const h = try s.open(name);
     defer s.close(h);
+    @memset(image, 0);
+    _ = try s.pread(h, image, 0);
+    _ = try apply(s, src.deltas, disk_blocks, done, .{ .buffer = image }, trust);
+}
+
+/// The checkpoint's whole image, in memory: for the simulator and the tests, whose disks are
+/// small.
+pub fn readImage(gpa: std.mem.Allocator, s: StorageIo, id: u64, disk_blocks: u64, trust: bool) ChainError![]u8 {
+    if (disk_blocks > disk_blocks_max) return error.Damaged;
     const len: usize = @intCast(disk_blocks * block_size);
     const image = try gpa.alloc(u8, len);
     errdefer gpa.free(image);
-    @memset(image, 0);
-    _ = try s.pread(h, image, 0);
     var done = try std.DynamicBitSetUnmanaged.initEmpty(gpa, @intCast(disk_blocks));
     defer done.deinit(gpa);
-    _ = try apply(s, src.deltas, disk_blocks, &done, .{ .buffer = image }, trust);
+    try readImageInto(s, id, disk_blocks, image, &done, trust);
     return image;
 }
 

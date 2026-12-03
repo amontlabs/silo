@@ -131,17 +131,24 @@ pub const LineError = error{ Damaged, VersionUnsupported, OutOfMemory };
 
 /// Reads the fields every line carries. The caller frees the result with `arena`.
 pub fn parseLineHead(arena: std.mem.Allocator, line: []const u8) LineError!LineHead {
-    const Loose = struct { v: ?u16 = null };
-    const loose = std.json.parseFromSliceLeaky(Loose, arena, line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    // Parse the full head in one pass on the common path; only fall back to a loose version-only
+    // parse on error so a future version with different fields still reports `VersionUnsupported`.
+    if (std.json.parseFromSliceLeaky(LineHead, arena, line, .{ .ignore_unknown_fields = true })) |head| {
+        if (std.mem.indexOfScalar(u16, &line_versions_read, head.v) == null) return error.VersionUnsupported;
+        return head;
+    } else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return error.Damaged,
-    };
-    const v = loose.v orelse return error.Damaged;
-    if (std.mem.indexOfScalar(u16, &line_versions_read, v) == null) return error.VersionUnsupported;
-    return std.json.parseFromSliceLeaky(LineHead, arena, line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.Damaged,
-    };
+        else => {
+            const Loose = struct { v: ?u16 = null };
+            const loose = std.json.parseFromSliceLeaky(Loose, arena, line, .{ .ignore_unknown_fields = true }) catch |loose_err| switch (loose_err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.Damaged,
+            };
+            const v = loose.v orelse return error.Damaged;
+            if (std.mem.indexOfScalar(u16, &line_versions_read, v) == null) return error.VersionUnsupported;
+            return error.Damaged;
+        },
+    }
 }
 
 /// Walks the frames of one segment held in memory.
@@ -209,4 +216,18 @@ test "a segment shorter than its header is torn at its start, never read past it
         var frames: Frames = .{ .bytes = bytes[0..len] };
         try std.testing.expectEqual(Frames.Next{ .torn = 0 }, frames.next());
     }
+}
+
+test "parseLineHead reads v1 in one pass and still distinguishes newer versions from damage" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ok = try parseLineHead(arena, "{\"v\":1,\"seq\":7,\"prev\":\"00\",\"time\":\"2026-01-01T00:00:00Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"gap\",\"extra\":123}");
+    try std.testing.expectEqual(@as(u16, 1), ok.v);
+    try std.testing.expectEqual(@as(u64, 7), ok.seq);
+    try std.testing.expectError(error.VersionUnsupported, parseLineHead(arena, "{\"v\":2,\"different_shape\":true}"));
+    try std.testing.expectError(error.VersionUnsupported, parseLineHead(arena, "{\"v\":2,\"seq\":7,\"prev\":\"00\",\"time\":\"2026-01-01T00:00:00Z\",\"computer\":\"c1\",\"source\":{},\"is\":\"fact\",\"kind\":\"gap\"}"));
+    try std.testing.expectError(error.Damaged, parseLineHead(arena, "{\"v\":1,\"seq\":7}"));
+    try std.testing.expectError(error.Damaged, parseLineHead(arena, "{\"seq\":7}"));
+    try std.testing.expectError(error.Damaged, parseLineHead(arena, "{not json"));
 }

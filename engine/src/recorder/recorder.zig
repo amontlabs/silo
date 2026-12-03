@@ -1305,9 +1305,13 @@ const Numbered = struct {
 
 /// Every line of a scope, as a reader is handed them, each checked against the line written.
 fn expectLines(ops: *const sys.Sys, dir: [:0]const u8, count: u64) !void {
+    return expectLinesWith(testing.allocator, ops, dir, count);
+}
+
+fn expectLinesWith(alloc: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, count: u64) !void {
     var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(testing.allocator);
-    const page = try queryWithSys(testing.allocator, ops, dir, 1, .{}, &out);
+    defer out.deinit(alloc);
+    const page = try queryWithSys(alloc, ops, dir, 1, .{}, &out);
     try testing.expectEqual(count, page.lines);
     var it = std.mem.splitScalar(u8, out.items, '\n');
     var seq: u64 = 1;
@@ -1334,7 +1338,11 @@ const Writer = struct {
     stop_after: ?u64 = null,
 
     fn run(w: *Writer, ops: *const sys.Sys) !void {
-        var scope = try Scope.openWithSys(testing.allocator, ops, "/rec/c1", 1);
+        return w.runWith(testing.allocator, ops);
+    }
+
+    fn runWith(w: *Writer, alloc: std.mem.Allocator, ops: *const sys.Sys) !void {
+        var scope = try Scope.openWithSys(alloc, ops, "/rec/c1", 1);
         defer scope.close();
         scope.segment_size_max = segment_size;
         w.seen = if (scope.head()) |h| h.seq else 0;
@@ -1357,14 +1365,18 @@ const Writer = struct {
     /// Opens the scope again: it holds every line committed or seen, perhaps lines written after
     /// them whole, each as it was written, and reads intact.
     fn check(w: *const Writer, ops: *const sys.Sys) !u64 {
-        var scope = try Scope.openWithSys(testing.allocator, ops, "/rec/c1", 1);
+        return w.checkWith(testing.allocator, ops);
+    }
+
+    fn checkWith(w: *const Writer, alloc: std.mem.Allocator, ops: *const sys.Sys) !u64 {
+        var scope = try Scope.openWithSys(alloc, ops, "/rec/c1", 1);
         defer scope.close();
         const n = if (scope.head()) |h| h.seq else 0;
         if (n < w.committed or n < w.seen or n > lines_total) return error.TestUnexpectedResult;
         const report = try scope.verify();
         try testing.expectEqual(Outcome.intact, report.outcome);
         try testing.expectEqual(n, report.lines);
-        try expectLines(ops, "/rec/c1", n);
+        try expectLinesWith(alloc, ops, "/rec/c1", n);
         return n;
     }
 };
@@ -1389,34 +1401,134 @@ fn cleanRun() !struct { calls: u64, op_calls: std.EnumArray(io.sim_sys.Op, u64) 
 
 test "a failure or a crash at any call of the recorder never loses a committed line" {
     const total = (try cleanRun()).calls;
-    var runs: u64 = 0;
-    for ([_]u64{ 1, 2 }) |seed| for (1..total + 1) |k| for (std.enums.values(io.sim_sys.Effect)) |effect| {
-        var sim: SimSys = .init(testing.allocator, .{ .seed = seed *% 104_729 +% k });
-        defer sim.deinit();
-        sim.mkdirDurable("/rec");
-        sim.fault = .{ .at = k, .effect = effect };
-        const ops = sim.ops();
-        var w: Writer = .{};
-        if (w.run(&ops)) |_| {} else |err| switch (err) {
-            error.WriteFailed, error.ReadFailed => {},
-            else => {
-                std.debug.print("call {d} {t}: the run failed with {t}\n", .{ k, effect, err });
-                return err;
-            },
+    const effects = std.enums.values(io.sim_sys.Effect);
+    const seeds = [_]u64{ 1, 2 };
+    const total_tasks: usize = @intCast(seeds.len * total * effects.len);
+    const workers_max = 8;
+    const cpus = std.Thread.getCpuCount() catch 1;
+    const n_workers = @min(workers_max, @min(@max(total_tasks, 1), @max(cpus, 1)));
+    var next_task: std.atomic.Value(usize) = .init(0);
+    var stop_at: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
+
+    const Worker = struct {
+        local_runs: u64 = 0,
+        fail_idx: usize = std.math.maxInt(usize),
+        fail_k: u64 = 0,
+        fail_effect: io.sim_sys.Effect = .fail,
+        fail_committed: u64 = 0,
+        fail_on_check: bool = false,
+        err: ?anyerror = null,
+
+        fn run(self: *@This(), calls_n: u64, task_count: usize, next: *std.atomic.Value(usize), stop: *std.atomic.Value(usize)) void {
+            var dbg: std.heap.DebugAllocator(.{}) = .init;
+            defer if (dbg.deinit() == .leak and self.err == null) {
+                self.err = error.MemoryLeak;
+                _ = stop.fetchMin(0, .acq_rel);
+            };
+            const alloc = dbg.allocator();
+            while (true) {
+                const idx = next.fetchAdd(1, .monotonic);
+                if (idx >= task_count or idx >= stop.load(.acquire)) return;
+                const per_seed: usize = @intCast(calls_n * effects.len);
+                const seed = seeds[idx / per_seed];
+                const rem = idx % per_seed;
+                const k: u64 = @intCast(rem / effects.len + 1);
+                const effect = effects[rem % effects.len];
+                var sim: SimSys = .init(alloc, .{ .seed = seed *% 104_729 +% k });
+                defer sim.deinit();
+                sim.mkdirDurable("/rec");
+                sim.fault = .{ .at = k, .effect = effect };
+                const ops = sim.ops();
+                var w: Writer = .{};
+                if (w.runWith(alloc, &ops)) |_| {} else |err| switch (err) {
+                    error.WriteFailed, error.ReadFailed => {},
+                    else => {
+                        self.err = err;
+                        self.fail_idx = idx;
+                        self.fail_k = k;
+                        self.fail_effect = effect;
+                        _ = stop.fetchMin(idx, .acq_rel);
+                        return;
+                    },
+                }
+                testing.expect(sim.struck) catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    _ = stop.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                testing.expectEqual(@as(usize, 0), sim.openFds()) catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    _ = stop.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                sim.restart();
+                _ = w.checkWith(alloc, &ops) catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    self.fail_k = k;
+                    self.fail_effect = effect;
+                    self.fail_committed = w.committed;
+                    self.fail_on_check = true;
+                    _ = stop.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                // The writer goes on from there, and every line reads.
+                w.runWith(alloc, &ops) catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    _ = stop.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                const final_n = w.checkWith(alloc, &ops) catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    _ = stop.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                testing.expectEqual(@as(u64, Writer.lines_total), final_n) catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    _ = stop.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                sim.expectNoLeaks() catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    _ = stop.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                self.local_runs += 1;
+            }
         }
-        try testing.expect(sim.struck);
-        try testing.expectEqual(@as(usize, 0), sim.openFds());
-        sim.restart();
-        _ = w.check(&ops) catch |err| {
-            std.debug.print("call {d} {t}: committed {d}, the scope does not read: {t}\n", .{ k, effect, w.committed, err });
-            return err;
-        };
-        // The writer goes on from there, and every line reads.
-        try w.run(&ops);
-        try testing.expectEqual(@as(u64, Writer.lines_total), try w.check(&ops));
-        try sim.expectNoLeaks();
-        runs += 1;
     };
+    var states: [workers_max]Worker = @splat(.{});
+    var threads: [workers_max - 1]?std.Thread = @splat(null);
+    for (1..n_workers) |i| {
+        threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &states[i], total, total_tasks, &next_task, &stop_at }) catch null;
+    }
+    states[0].run(total, total_tasks, &next_task, &stop_at);
+    for (threads) |maybe_t| if (maybe_t) |t| t.join();
+    var runs: u64 = 0;
+    var best_idx: usize = std.math.maxInt(usize);
+    var best_worker: ?usize = null;
+    for (states[0..n_workers], 0..) |*s, i| {
+        runs += s.local_runs;
+        if (s.err != null and s.fail_idx < best_idx) {
+            best_idx = s.fail_idx;
+            best_worker = i;
+        }
+    }
+    if (best_worker) |bi| {
+        const s = &states[bi];
+        if (s.fail_on_check) {
+            std.debug.print("call {d} {t}: committed {d}, the scope does not read: {t}\n", .{ s.fail_k, s.fail_effect, s.fail_committed, s.err.? });
+        } else if (s.fail_k != 0) {
+            std.debug.print("call {d} {t}: the run failed with {t}\n", .{ s.fail_k, s.fail_effect, s.err.? });
+        }
+        return s.err.?;
+    }
     try testing.expectEqual(total * 2 * std.enums.values(io.sim_sys.Effect).len, runs);
 }
 
@@ -1515,36 +1627,145 @@ test "a start after a failed call makes what it finds durable before it commits 
     // its cache intact: what the failed run left there reads as if durable. Then the machine
     // stops, just after the scope opened, after one more commit, or after all of them.
     const total = (try cleanRun()).calls;
-    var runs: u64 = 0;
-    for (1..total + 1) |k| for ([_]io.sim_sys.Effect{ .fail, .fail_partial, .fail_dropping }) |effect| for (std.enums.values(io.sim_sys.Crash)) |how| for ([_]?u64{ 0, 1, null }) |stop| {
-        var sim: SimSys = .init(testing.allocator, .{ .seed = k });
-        defer sim.deinit();
-        sim.mkdirDurable("/rec");
-        sim.fault = .{ .at = k, .effect = effect };
-        const ops = sim.ops();
-        var w: Writer = .{};
-        w.run(&ops) catch |err| switch (err) {
-            error.WriteFailed, error.ReadFailed => {},
-            else => return err,
-        };
-        try testing.expect(sim.struck and !sim.crashed);
-        w.stop_after = stop;
-        w.run(&ops) catch |err| {
-            std.debug.print("call {d} {t}: the start after it failed with {t}\n", .{ k, effect, err });
-            return err;
-        };
-        sim.crashAs(how);
-        sim.restart();
-        w.stop_after = null;
-        _ = w.check(&ops) catch |err| {
-            std.debug.print("call {d} {t}, then {t} after {?d} commits: committed {d}, the scope does not read: {t}\n", .{ k, effect, how, stop, w.committed, err });
-            return err;
-        };
-        try w.run(&ops);
-        try testing.expectEqual(@as(u64, Writer.lines_total), try w.check(&ops));
-        try sim.expectNoLeaks();
-        runs += 1;
+    const effects = [_]io.sim_sys.Effect{ .fail, .fail_partial, .fail_dropping };
+    const crashes = std.enums.values(io.sim_sys.Crash);
+    const stops = [_]?u64{ 0, 1, null };
+    const per_k = effects.len * crashes.len * stops.len;
+    const total_tasks: usize = @intCast(total * per_k);
+    const workers_max = 8;
+    const cpus = std.Thread.getCpuCount() catch 1;
+    const n_workers = @min(workers_max, @min(@max(total_tasks, 1), @max(cpus, 1)));
+    var next_task: std.atomic.Value(usize) = .init(0);
+    var stop_at: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
+
+    const Worker = struct {
+        local_runs: u64 = 0,
+        fail_idx: usize = std.math.maxInt(usize),
+        fail_k: u64 = 0,
+        fail_effect: io.sim_sys.Effect = .fail,
+        fail_how: io.sim_sys.Crash = .lose_all,
+        fail_stop: ?u64 = null,
+        fail_committed: u64 = 0,
+        fail_kind: enum { none, start, check } = .none,
+        err: ?anyerror = null,
+
+        fn run(self: *@This(), task_count: usize, next: *std.atomic.Value(usize), stop_flag: *std.atomic.Value(usize)) void {
+            var dbg: std.heap.DebugAllocator(.{}) = .init;
+            defer if (dbg.deinit() == .leak and self.err == null) {
+                self.err = error.MemoryLeak;
+                _ = stop_flag.fetchMin(0, .acq_rel);
+            };
+            const alloc = dbg.allocator();
+            while (true) {
+                const idx = next.fetchAdd(1, .monotonic);
+                if (idx >= task_count or idx >= stop_flag.load(.acquire)) return;
+                const k: u64 = @intCast(idx / per_k + 1);
+                var rem = idx % per_k;
+                const stop = stops[rem % stops.len];
+                rem /= stops.len;
+                const how = crashes[rem % crashes.len];
+                rem /= crashes.len;
+                const effect = effects[rem];
+                var sim: SimSys = .init(alloc, .{ .seed = k });
+                defer sim.deinit();
+                sim.mkdirDurable("/rec");
+                sim.fault = .{ .at = k, .effect = effect };
+                const ops = sim.ops();
+                var w: Writer = .{};
+                w.runWith(alloc, &ops) catch |err| switch (err) {
+                    error.WriteFailed, error.ReadFailed => {},
+                    else => {
+                        self.err = err;
+                        self.fail_idx = idx;
+                        _ = stop_flag.fetchMin(idx, .acq_rel);
+                        return;
+                    },
+                };
+                testing.expect(sim.struck and !sim.crashed) catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    _ = stop_flag.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                w.stop_after = stop;
+                w.runWith(alloc, &ops) catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    self.fail_k = k;
+                    self.fail_effect = effect;
+                    self.fail_kind = .start;
+                    _ = stop_flag.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                sim.crashAs(how);
+                sim.restart();
+                w.stop_after = null;
+                _ = w.checkWith(alloc, &ops) catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    self.fail_k = k;
+                    self.fail_effect = effect;
+                    self.fail_how = how;
+                    self.fail_stop = stop;
+                    self.fail_committed = w.committed;
+                    self.fail_kind = .check;
+                    _ = stop_flag.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                w.runWith(alloc, &ops) catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    _ = stop_flag.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                const final_n = w.checkWith(alloc, &ops) catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    _ = stop_flag.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                testing.expectEqual(@as(u64, Writer.lines_total), final_n) catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    _ = stop_flag.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                sim.expectNoLeaks() catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    _ = stop_flag.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                self.local_runs += 1;
+            }
+        }
     };
+    var states: [workers_max]Worker = @splat(.{});
+    var threads: [workers_max - 1]?std.Thread = @splat(null);
+    for (1..n_workers) |i| {
+        threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &states[i], total_tasks, &next_task, &stop_at }) catch null;
+    }
+    states[0].run(total_tasks, &next_task, &stop_at);
+    for (threads) |maybe_t| if (maybe_t) |t| t.join();
+    var runs: u64 = 0;
+    var best_idx: usize = std.math.maxInt(usize);
+    var best_worker: ?usize = null;
+    for (states[0..n_workers], 0..) |*s, i| {
+        runs += s.local_runs;
+        if (s.err != null and s.fail_idx < best_idx) {
+            best_idx = s.fail_idx;
+            best_worker = i;
+        }
+    }
+    if (best_worker) |bi| {
+        const s = &states[bi];
+        switch (s.fail_kind) {
+            .start => std.debug.print("call {d} {t}: the start after it failed with {t}\n", .{ s.fail_k, s.fail_effect, s.err.? }),
+            .check => std.debug.print("call {d} {t}, then {t} after {?d} commits: committed {d}, the scope does not read: {t}\n", .{ s.fail_k, s.fail_effect, s.fail_how, s.fail_stop, s.fail_committed, s.err.? }),
+            .none => {},
+        }
+        return s.err.?;
+    }
     try testing.expectEqual(total * 3 * std.enums.values(io.sim_sys.Crash).len * 3, runs);
 }
 
@@ -1670,7 +1891,10 @@ fn writePadded(scope: *Scope, from: u64, to: u64, r: std.Random, odd: ?u64) !voi
 /// Queries drawn from `r`, each read from the scope's blocks and from its files read whole: the
 /// same pages, line for line.
 fn expectSameReads(ops: *const sys.Sys, scope: *const Scope, r: std.Random) !void {
-    const gpa = testing.allocator;
+    return expectSameReadsWith(testing.allocator, ops, scope, r);
+}
+
+fn expectSameReadsWith(gpa: std.mem.Allocator, ops: *const sys.Sys, scope: *const Scope, r: std.Random) !void {
     const lines = scope.next_seq - 1;
     // The blocks hold every line, in order, each block in one segment.
     var seq: u64 = 1;
@@ -1961,47 +2185,145 @@ test "a byte changed in one block refuses the reads of that block alone: the blo
 }
 
 test "after a failure or a crash at any call, the blocks a start makes, and the lines written after it, read as the files do" {
-    const gpa = testing.allocator;
     const total = (try cleanRun()).calls;
-    var prng: std.Random.DefaultPrng = .init(17);
-    const r = prng.random();
-    var runs: u64 = 0;
-    for (1..total + 1) |k| for (std.enums.values(io.sim_sys.Effect)) |effect| {
-        var sim: SimSys = .init(gpa, .{ .seed = 3 *% 104_729 +% k });
-        defer sim.deinit();
-        sim.mkdirDurable("/rec");
-        sim.fault = .{ .at = k, .effect = effect };
-        const ops = sim.ops();
-        var w: Writer = .{};
-        if (w.run(&ops)) |_| {} else |err| switch (err) {
-            error.WriteFailed, error.ReadFailed => {},
-            else => return err,
+    const effects = std.enums.values(io.sim_sys.Effect);
+    const total_tasks: usize = @intCast(total * effects.len);
+    const workers_max = 8;
+    const cpus = std.Thread.getCpuCount() catch 1;
+    const n_workers = @min(workers_max, @min(@max(total_tasks, 1), @max(cpus, 1)));
+    var next_task: std.atomic.Value(usize) = .init(0);
+    var stop_at: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
+
+    const Worker = struct {
+        local_runs: u64 = 0,
+        fail_idx: usize = std.math.maxInt(usize),
+        fail_k: u64 = 0,
+        fail_effect: io.sim_sys.Effect = .fail,
+        fail_phase: enum { none, start, after } = .none,
+        err: ?anyerror = null,
+
+        fn run(self: *@This(), task_count: usize, next: *std.atomic.Value(usize), stop_flag: *std.atomic.Value(usize)) void {
+            var dbg: std.heap.DebugAllocator(.{}) = .init;
+            defer if (dbg.deinit() == .leak and self.err == null) {
+                self.err = error.MemoryLeak;
+                _ = stop_flag.fetchMin(0, .acq_rel);
+            };
+            const gpa = dbg.allocator();
+            while (true) {
+                const idx = next.fetchAdd(1, .monotonic);
+                if (idx >= task_count or idx >= stop_flag.load(.acquire)) return;
+                const k: u64 = @intCast(idx / effects.len + 1);
+                const effect = effects[idx % effects.len];
+                var prng: std.Random.DefaultPrng = .init(17 ^ (k *% 0x9e3779b97f4a7c15) ^ @as(u64, @backingInt(effect)));
+                const r = prng.random();
+                var sim: SimSys = .init(gpa, .{ .seed = 3 *% 104_729 +% k });
+                defer sim.deinit();
+                sim.mkdirDurable("/rec");
+                sim.fault = .{ .at = k, .effect = effect };
+                const ops = sim.ops();
+                var w: Writer = .{};
+                if (w.runWith(gpa, &ops)) |_| {} else |err| switch (err) {
+                    error.WriteFailed, error.ReadFailed => {},
+                    else => {
+                        self.err = err;
+                        self.fail_idx = idx;
+                        _ = stop_flag.fetchMin(idx, .acq_rel);
+                        return;
+                    },
+                }
+                sim.restart();
+                var scope = Scope.openWithSys(gpa, &ops, "/rec/c1", 1) catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    _ = stop_flag.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                defer scope.close();
+                scope.segment_size_max = Writer.segment_size;
+                expectBlocksWhole(&scope) catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    self.fail_k = k;
+                    self.fail_effect = effect;
+                    self.fail_phase = .start;
+                    _ = stop_flag.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                expectSameReadsWith(gpa, &ops, &scope, r) catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    _ = stop_flag.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                // Lines written after the start follow the last line it kept, in its block or the next,
+                // across a segment's end.
+                for (0..4) |_| {
+                    const n = scope.next_seq;
+                    scope.append(t0 + @as(i64, @intCast(n)), "gap", .{ .outside_fact = .recorder }, Numbered{ .n = n }) catch |err| {
+                        self.err = err;
+                        self.fail_idx = idx;
+                        _ = stop_flag.fetchMin(idx, .acq_rel);
+                        return;
+                    };
+                }
+                scope.commit() catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    _ = stop_flag.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                expectBlocksWhole(&scope) catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    self.fail_k = k;
+                    self.fail_effect = effect;
+                    self.fail_phase = .after;
+                    _ = stop_flag.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                expectSameReadsWith(gpa, &ops, &scope, r) catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    _ = stop_flag.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                scope.closeFd();
+                sim.expectNoLeaks() catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    _ = stop_flag.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                self.local_runs += 1;
+            }
         }
-        sim.restart();
-        var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
-        defer scope.close();
-        scope.segment_size_max = Writer.segment_size;
-        expectBlocksWhole(&scope) catch |err| {
-            std.debug.print("call {d} {t}: the blocks of a start\n", .{ k, effect });
-            return err;
-        };
-        try expectSameReads(&ops, &scope, r);
-        // Lines written after the start follow the last line it kept, in its block or the next,
-        // across a segment's end.
-        for (0..4) |_| {
-            const n = scope.next_seq;
-            try scope.append(t0 + @as(i64, @intCast(n)), "gap", .{ .outside_fact = .recorder }, Numbered{ .n = n });
-        }
-        try scope.commit();
-        expectBlocksWhole(&scope) catch |err| {
-            std.debug.print("call {d} {t}: the blocks of lines written after a start\n", .{ k, effect });
-            return err;
-        };
-        try expectSameReads(&ops, &scope, r);
-        scope.closeFd();
-        try sim.expectNoLeaks();
-        runs += 1;
     };
+    var states: [workers_max]Worker = @splat(.{});
+    var threads: [workers_max - 1]?std.Thread = @splat(null);
+    for (1..n_workers) |i| {
+        threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &states[i], total_tasks, &next_task, &stop_at }) catch null;
+    }
+    states[0].run(total_tasks, &next_task, &stop_at);
+    for (threads) |maybe_t| if (maybe_t) |t| t.join();
+    var runs: u64 = 0;
+    var best_idx: usize = std.math.maxInt(usize);
+    var best_worker: ?usize = null;
+    for (states[0..n_workers], 0..) |*s, i| {
+        runs += s.local_runs;
+        if (s.err != null and s.fail_idx < best_idx) {
+            best_idx = s.fail_idx;
+            best_worker = i;
+        }
+    }
+    if (best_worker) |bi| {
+        const s = &states[bi];
+        switch (s.fail_phase) {
+            .start => std.debug.print("call {d} {t}: the blocks of a start\n", .{ s.fail_k, s.fail_effect }),
+            .after => std.debug.print("call {d} {t}: the blocks of lines written after a start\n", .{ s.fail_k, s.fail_effect }),
+            .none => {},
+        }
+        return s.err.?;
+    }
     try testing.expectEqual(total * std.enums.values(io.sim_sys.Effect).len, runs);
 }
 

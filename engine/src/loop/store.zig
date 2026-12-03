@@ -66,6 +66,8 @@ pub const Store = struct {
     save_every: u32,
     state_buf: []u8,
     slot_buf: *[slot_size]u8,
+    /// True when the store allocated `state` and `state_buf` itself and owns freeing them.
+    owns_buffers: bool = true,
     /// What the start found, for the engine's status.
     replayed: usize = 0,
     /// The wall time of the last input replayed, or of the start when none was: the time the
@@ -73,11 +75,25 @@ pub const Store = struct {
     last_wall_ns: i64 = 0,
     dropped_torn_tail: bool = false,
 
+    /// Caller-owned `state` and `state_buf` (`state_buf.len == codec.state_size_max`), for
+    /// simulators and tests that reopen the store thousands of times without repeatedly allocating
+    /// and poisoning multi-megabyte buffers.
+    pub const Buffers = struct {
+        state: *core.State,
+        state_buf: []u8,
+    };
+
     pub fn open(gpa: std.mem.Allocator, dir: *const datadir.DataDir, save_every: u32) OpenError!Store {
-        const state = try gpa.create(core.State);
-        errdefer gpa.destroy(state);
-        const state_buf = try gpa.alloc(u8, codec.state_size_max);
-        errdefer gpa.free(state_buf);
+        return openWithBuffers(gpa, dir, save_every, null);
+    }
+
+    pub fn openWithBuffers(gpa: std.mem.Allocator, dir: *const datadir.DataDir, save_every: u32, buffers: ?Buffers) OpenError!Store {
+        const owns_buffers = buffers == null;
+        const state = if (buffers) |b| b.state else try gpa.create(core.State);
+        errdefer if (owns_buffers) gpa.destroy(state);
+        const state_buf = if (buffers) |b| b.state_buf else try gpa.alloc(u8, codec.state_size_max);
+        errdefer if (owns_buffers) gpa.free(state_buf);
+        std.debug.assert(state_buf.len == codec.state_size_max);
         const slot_buf = try gpa.create([slot_size]u8);
         errdefer gpa.destroy(slot_buf);
 
@@ -135,6 +151,7 @@ pub const Store = struct {
             .save_every = save_every,
             .state_buf = state_buf,
             .slot_buf = slot_buf,
+            .owns_buffers = owns_buffers,
         };
         switch (try store.load(log_bytes)) {
             // A new state was saved already.
@@ -170,8 +187,10 @@ pub const Store = struct {
     pub fn deinit(self: *Store) void {
         self.ops.close(self.log_fd);
         self.gpa.destroy(self.slot_buf);
-        self.gpa.free(self.state_buf);
-        self.gpa.destroy(self.state);
+        if (self.owns_buffers) {
+            self.gpa.free(self.state_buf);
+            self.gpa.destroy(self.state);
+        }
     }
 
     const Found = union(enum) {
@@ -220,14 +239,14 @@ pub const Store = struct {
     const Loaded = enum { fresh, loaded };
 
     fn load(self: *Store, log: []const u8) OpenError!Loaded {
-        const scratch = try self.gpa.create(core.State);
-        defer self.gpa.destroy(scratch);
-        const a = try self.readSaved(.a, scratch);
+        // `self.state` is not yet live: validate each saved file into it before replaying the
+        // chosen one into `self.state` below.
+        const a = try self.readSaved(.a, self.state);
         defer switch (a) {
             .valid => |v| self.gpa.free(v.bytes),
             .missing, .damaged => {},
         };
-        const b = try self.readSaved(.b, scratch);
+        const b = try self.readSaved(.b, self.state);
         defer switch (b) {
             .valid => |v| self.gpa.free(v.bytes),
             .missing, .damaged => {},
@@ -381,22 +400,20 @@ test {
 }
 
 /// Applies to `state` an input that always changes it, and returns it for the log.
-fn register(state: *core.State) !core.input.Body {
+fn register(alloc: std.mem.Allocator, state: *core.State) !core.input.Body {
     const body: core.input.Body = .{ .register = .{ .origin = .host } };
     const in = try core.input.fromLog(&body);
-    const out = try testing.allocator.create(core.Outputs);
-    defer testing.allocator.destroy(out);
+    const out = try alloc.create(core.Outputs);
+    defer alloc.destroy(out);
     try core.apply(state, &in, out);
     try testing.expect(out.changed);
     return body;
 }
 
 /// The state a history reaches after its first `inputs` registers.
-fn expectedDigest(history: engine.api.HistoryId, inputs: u64) ![32]u8 {
-    const state = try testing.allocator.create(core.State);
-    defer testing.allocator.destroy(state);
+fn expectedDigestInto(alloc: std.mem.Allocator, state: *core.State, history: engine.api.HistoryId, inputs: u64) ![32]u8 {
     state.init(history);
-    while (state.last_input < inputs) _ = try register(state);
+    while (state.last_input < inputs) _ = try register(alloc, state);
     return engine.api.digest(core.State, state);
 }
 
@@ -414,16 +431,16 @@ const History = struct {
 
     /// Opens the data directory and its store, and writes inputs until `inputs_total` are in,
     /// saving every `save_every`, so that saves go to `a` and `b` in turn; then saves.
-    fn run(h: *History, ops: *const sys.Sys) !void {
+    fn runWith(h: *History, alloc: std.mem.Allocator, ops: *const sys.Sys, buffers: ?Store.Buffers) !void {
         var dir = try datadir.openWithSys(ops, "/data");
         defer dir.release();
-        var store = try Store.open(testing.allocator, &dir, save_every);
+        var store = try Store.openWithBuffers(alloc, &dir, save_every, buffers);
         defer store.deinit();
         h.seen = store.state.last_input;
         if (h.stop_after == 0) return;
         var made: u64 = 0;
         while (store.state.last_input < inputs_total) {
-            const body = try register(store.state);
+            const body = try register(alloc, store.state);
             _ = try store.append(&body);
             h.committed = store.state.last_input;
             made += 1;
@@ -433,23 +450,34 @@ const History = struct {
         try store.saveNow();
     }
 
+    fn run(h: *History, ops: *const sys.Sys) !void {
+        return h.runWith(testing.allocator, ops, null);
+    }
+
     const Found = struct { inputs: u64, dropped_torn_tail: bool };
 
     /// Opens the store again and checks it holds every input committed or served, at most one
     /// more, and exactly the state those inputs make.
-    fn check(h: *const History, ops: *const sys.Sys) !Found {
+    fn checkWith(h: *const History, alloc: std.mem.Allocator, ops: *const sys.Sys, buffers: ?Store.Buffers, expect_state: ?*core.State) !Found {
         var dir = try datadir.openWithSys(ops, "/data");
         defer dir.release();
-        var store = try Store.open(testing.allocator, &dir, save_every);
+        var store = try Store.openWithBuffers(alloc, &dir, save_every, buffers);
         defer store.deinit();
         const n = store.state.last_input;
         if (n < h.committed or n < h.seen or n > h.committed + 1) {
             std.debug.print("committed {d}, seen {d}, found {d}\n", .{ h.committed, h.seen, n });
             return error.TestUnexpectedResult;
         }
-        const want = try expectedDigest(store.state.history, n);
+        const owned = expect_state == null;
+        const st = expect_state orelse try alloc.create(core.State);
+        defer if (owned) alloc.destroy(st);
+        const want = try expectedDigestInto(alloc, st, store.state.history, n);
         try testing.expectEqualSlices(u8, &want, &engine.api.digest(core.State, store.state));
         return .{ .inputs = n, .dropped_torn_tail = store.dropped_torn_tail };
+    }
+
+    fn check(h: *const History, ops: *const sys.Sys) !Found {
+        return h.checkWith(testing.allocator, ops, null, null);
     }
 };
 
@@ -468,42 +496,132 @@ fn cleanRun() !struct { calls: u64, op_calls: std.EnumArray(io.sim_sys.Op, u64) 
     return .{ .calls = sim.calls, .op_calls = sim.op_calls };
 }
 
-/// Runs the history once for each call it makes and each effect, the fault on that call; then
-/// opens the store again on the same machine, after a restart when the fault crashed it.
-fn sweep(seeds: []const u64) !Sweep {
-    const total = (try cleanRun()).calls;
-    var found: Sweep = .{};
-    for (seeds) |seed| for (1..total + 1) |k| for (std.enums.values(Effect)) |effect| {
-        var sim: SimSys = .init(testing.allocator, .{ .seed = seed *% 7919 +% k });
-        defer sim.deinit();
-        sim.fault = .{ .at = k, .effect = effect };
-        const ops = sim.ops();
-        var h: History = .{};
-        if (h.run(&ops)) |_| {} else |err| switch (err) {
-            error.WriteFailed, error.ReadFailed, error.ClockFailed => {},
-            else => {
-                std.debug.print("call {d} {t}: the run failed with {t}\n", .{ k, effect, err });
-                return err;
-            },
-        }
-        found.runs += 1;
-        found.struck += @intFromBool(sim.struck);
-        try testing.expectEqual(@as(usize, 0), sim.openFds());
-        sim.restart();
-        _ = h.check(&ops) catch |err| {
-            std.debug.print("call {d} {t}: the store did not open again: {t}\n", .{ k, effect, err });
+fn sweepOne(alloc: std.mem.Allocator, buffers: Store.Buffers, expect_state: *core.State, seed: u64, k: u64, effect: Effect) !bool {
+    var sim: SimSys = .init(alloc, .{ .seed = seed *% 7919 +% k });
+    defer sim.deinit();
+    sim.fault = .{ .at = k, .effect = effect };
+    const ops = sim.ops();
+    var h: History = .{};
+    if (h.runWith(alloc, &ops, buffers)) |_| {} else |err| switch (err) {
+        error.WriteFailed, error.ReadFailed, error.ClockFailed => {},
+        else => {
+            std.debug.print("call {d} {t}: the run failed with {t}\n", .{ k, effect, err });
             return err;
-        };
-        // The store goes on from there to the end, and keeps all of it.
-        try h.run(&ops);
-        try testing.expectEqual(History.Found{ .inputs = History.inputs_total, .dropped_torn_tail = false }, try h.check(&ops));
-        try sim.expectNoLeaks();
+        },
+    }
+    const struck = sim.struck;
+    try testing.expectEqual(@as(usize, 0), sim.openFds());
+    sim.restart();
+    _ = h.checkWith(alloc, &ops, buffers, expect_state) catch |err| {
+        std.debug.print("call {d} {t}: the store did not open again: {t}\n", .{ k, effect, err });
+        return err;
     };
-    return found;
+    // The store goes on from there to the end, and keeps all of it.
+    try h.runWith(alloc, &ops, buffers);
+    try testing.expectEqual(History.Found{ .inputs = History.inputs_total, .dropped_torn_tail = false }, try h.checkWith(alloc, &ops, buffers, expect_state));
+    try sim.expectNoLeaks();
+    return struck;
+}
+
+fn durableStartOne(alloc: std.mem.Allocator, buffers: Store.Buffers, expect_state: *core.State, k: u64, effect: Effect, how: io.sim_sys.Crash, stop: ?u64) !void {
+    var sim: SimSys = .init(alloc, .{ .seed = k });
+    defer sim.deinit();
+    sim.fault = .{ .at = k, .effect = effect };
+    const ops = sim.ops();
+    var h: History = .{};
+    h.runWith(alloc, &ops, buffers) catch |err| switch (err) {
+        error.WriteFailed, error.ReadFailed, error.ClockFailed => {},
+        else => return err,
+    };
+    try testing.expect(sim.struck and !sim.crashed);
+    h.stop_after = stop;
+    h.runWith(alloc, &ops, buffers) catch |err| {
+        std.debug.print("call {d} {t}: the start after it failed with {t}\n", .{ k, effect, err });
+        return err;
+    };
+    sim.crashAs(how);
+    sim.restart();
+    h.stop_after = null;
+    _ = h.checkWith(alloc, &ops, buffers, expect_state) catch |err| {
+        std.debug.print("call {d} {t}, then {t} after {?d} inputs: {t}\n", .{ k, effect, how, stop, err });
+        return err;
+    };
+    try h.runWith(alloc, &ops, buffers);
+    try testing.expectEqual(History.Found{ .inputs = History.inputs_total, .dropped_torn_tail = false }, try h.checkWith(alloc, &ops, buffers, expect_state));
+    try sim.expectNoLeaks();
 }
 
 test "a failure or a crash at any call never bricks the store, nor loses a committed input" {
-    const found = try sweep(&.{ 1, 2, 3 });
+    const seeds = [_]u64{ 1, 2, 3 };
+    const calls_total: usize = @intCast((try cleanRun()).calls);
+    const effects = std.enums.values(Effect);
+    const total_tasks: usize = seeds.len * calls_total * effects.len;
+    const workers_max: usize = 12;
+    const cpus = std.Thread.getCpuCount() catch 1;
+    const n_workers = @min(workers_max, @min(@max(total_tasks, 1), @max(cpus, 1)));
+    var next_task: std.atomic.Value(usize) = .init(0);
+    var failed: std.atomic.Value(bool) = .init(false);
+    const Worker = struct {
+        runs: u64 = 0,
+        struck: u64 = 0,
+        err: ?anyerror = null,
+
+        fn run(self: *@This(), calls_n: usize, tot: usize, next: *std.atomic.Value(usize), fail_flag: *std.atomic.Value(bool)) void {
+            var dbg: std.heap.DebugAllocator(.{}) = .init;
+            defer if (dbg.deinit() == .leak and self.err == null) {
+                self.err = error.MemoryLeak;
+                fail_flag.store(true, .release);
+            };
+            const alloc = dbg.allocator();
+            const st = alloc.create(core.State) catch |err| {
+                self.err = err;
+                fail_flag.store(true, .release);
+                return;
+            };
+            defer alloc.destroy(st);
+            const sb = alloc.alloc(u8, codec.state_size_max) catch |err| {
+                self.err = err;
+                fail_flag.store(true, .release);
+                return;
+            };
+            defer alloc.free(sb);
+            const exp = alloc.create(core.State) catch |err| {
+                self.err = err;
+                fail_flag.store(true, .release);
+                return;
+            };
+            defer alloc.destroy(exp);
+            const buffers: Store.Buffers = .{ .state = st, .state_buf = sb };
+            while (!fail_flag.load(.acquire)) {
+                const idx = next.fetchAdd(1, .monotonic);
+                if (idx >= tot) return;
+                const e_idx = idx % effects.len;
+                const rem = idx / effects.len;
+                const k: u64 = (rem % calls_n) + 1;
+                const seed = seeds[rem / calls_n];
+                const struck = sweepOne(alloc, buffers, exp, seed, k, effects[e_idx]) catch |err| {
+                    self.err = err;
+                    fail_flag.store(true, .release);
+                    return;
+                };
+                self.runs += 1;
+                self.struck += @intFromBool(struck);
+            }
+        }
+    };
+    var states: [workers_max]Worker = @splat(.{});
+    var threads: [workers_max - 1]?std.Thread = @splat(null);
+    for (1..n_workers) |i| {
+        threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &states[i], calls_total, total_tasks, &next_task, &failed }) catch null;
+    }
+    states[0].run(calls_total, total_tasks, &next_task, &failed);
+    for (threads) |maybe_t| if (maybe_t) |t| t.join();
+    var found: Sweep = .{};
+    for (states[0..n_workers]) |s| {
+        if (s.err) |err| return err;
+        found.runs += s.runs;
+        found.struck += s.struck;
+    }
     try testing.expectEqual(found.runs, found.struck);
 }
 
@@ -564,36 +682,76 @@ test "a start after a failed call makes what it finds durable before it commits 
     // intact: what the failed run left there reads as if durable. Then the machine stops, just
     // after the start, after one more input committed, or after all of them.
     const total = (try cleanRun()).calls;
-    var runs: u64 = 0;
-    for (1..total + 1) |k| for ([_]Effect{ .fail, .fail_partial, .fail_dropping }) |effect| for (std.enums.values(io.sim_sys.Crash)) |how| for ([_]?u64{ 0, 1, null }) |stop| {
-        var sim: SimSys = .init(testing.allocator, .{ .seed = k });
-        defer sim.deinit();
-        sim.fault = .{ .at = k, .effect = effect };
-        const ops = sim.ops();
-        var h: History = .{};
-        h.run(&ops) catch |err| switch (err) {
-            error.WriteFailed, error.ReadFailed, error.ClockFailed => {},
-            else => return err,
-        };
-        try testing.expect(sim.struck and !sim.crashed);
-        h.stop_after = stop;
-        h.run(&ops) catch |err| {
-            std.debug.print("call {d} {t}: the start after it failed with {t}\n", .{ k, effect, err });
-            return err;
-        };
-        sim.crashAs(how);
-        sim.restart();
-        h.stop_after = null;
-        _ = h.check(&ops) catch |err| {
-            std.debug.print("call {d} {t}, then {t} after {?d} inputs: {t}\n", .{ k, effect, how, stop, err });
-            return err;
-        };
-        try h.run(&ops);
-        try testing.expectEqual(History.Found{ .inputs = History.inputs_total, .dropped_torn_tail = false }, try h.check(&ops));
-        try sim.expectNoLeaks();
-        runs += 1;
+    const effs = [_]Effect{ .fail, .fail_partial, .fail_dropping };
+    const crashes = std.enums.values(io.sim_sys.Crash);
+    const stops = [_]?u64{ 0, 1, null };
+    const total_tasks: usize = @as(usize, @intCast(total)) * effs.len * crashes.len * stops.len;
+    const workers_max: usize = 12;
+    const cpus = std.Thread.getCpuCount() catch 1;
+    const n_workers = @min(workers_max, @min(@max(total_tasks, 1), @max(cpus, 1)));
+    var next_task: std.atomic.Value(usize) = .init(0);
+    var failed: std.atomic.Value(bool) = .init(false);
+    const Worker = struct {
+        runs: u64 = 0,
+        err: ?anyerror = null,
+
+        fn run(self: *@This(), tot: usize, next: *std.atomic.Value(usize), fail_flag: *std.atomic.Value(bool)) void {
+            var dbg: std.heap.DebugAllocator(.{}) = .init;
+            defer if (dbg.deinit() == .leak and self.err == null) {
+                self.err = error.MemoryLeak;
+                fail_flag.store(true, .release);
+            };
+            const alloc = dbg.allocator();
+            const st = alloc.create(core.State) catch |err| {
+                self.err = err;
+                fail_flag.store(true, .release);
+                return;
+            };
+            defer alloc.destroy(st);
+            const sb = alloc.alloc(u8, codec.state_size_max) catch |err| {
+                self.err = err;
+                fail_flag.store(true, .release);
+                return;
+            };
+            defer alloc.free(sb);
+            const exp = alloc.create(core.State) catch |err| {
+                self.err = err;
+                fail_flag.store(true, .release);
+                return;
+            };
+            defer alloc.destroy(exp);
+            const buffers: Store.Buffers = .{ .state = st, .state_buf = sb };
+            while (!fail_flag.load(.acquire)) {
+                const idx = next.fetchAdd(1, .monotonic);
+                if (idx >= tot) return;
+                const s_idx = idx % stops.len;
+                const r1 = idx / stops.len;
+                const c_idx = r1 % crashes.len;
+                const r2 = r1 / crashes.len;
+                const e_idx = r2 % effs.len;
+                const k: u64 = (r2 / effs.len) + 1;
+                durableStartOne(alloc, buffers, exp, k, effs[e_idx], crashes[c_idx], stops[s_idx]) catch |err| {
+                    self.err = err;
+                    fail_flag.store(true, .release);
+                    return;
+                };
+                self.runs += 1;
+            }
+        }
     };
-    try testing.expectEqual(total * 3 * std.enums.values(io.sim_sys.Crash).len * 3, runs);
+    var states: [workers_max]Worker = @splat(.{});
+    var threads: [workers_max - 1]?std.Thread = @splat(null);
+    for (1..n_workers) |i| {
+        threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &states[i], total_tasks, &next_task, &failed }) catch null;
+    }
+    states[0].run(total_tasks, &next_task, &failed);
+    for (threads) |maybe_t| if (maybe_t) |t| t.join();
+    var runs: u64 = 0;
+    for (states[0..n_workers]) |s| {
+        if (s.err) |err| return err;
+        runs += s.runs;
+    }
+    try testing.expectEqual(total * 3 * crashes.len * 3, runs);
 }
 
 test "a flush that fails stops the history, and a crash after it loses nothing committed" {
