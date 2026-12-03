@@ -1133,3 +1133,41 @@ test "the pass over the disk writes back only the blocks it changed" {
     try testing.expect(!holdsToken(out, &.{"ghp_"}));
     try testing.expectEqual(@as(usize, size - 42), std.mem.count(u8, out, "x"));
 }
+
+test "a block-mapped file whose data names one of its own index blocks fails the scrub, the block untouched" {
+    const Case = enum { direct_names_indirect, leaf_names_double };
+    for (std.enums.values(Case)) |case| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        const index_block: u64 = switch (case) {
+            // Logical block 0 is the single indirect block itself.
+            .direct_names_indirect => blk: {
+                blockMapFile(d, 26, 13 * block_size, &.{46}, 46, 0, 0);
+                pointTo(d, 46, 0, 47);
+                image.setBlockUsed(d, 47, true);
+                break :blk 46;
+            },
+            // A leaf of the double indirect block's tree is that block.
+            .leaf_names_double => blk: {
+                blockMapFile(d, 26, 1 << 30, &.{}, 0, 40, 0);
+                pointTo(d, 40, 0, 41);
+                pointTo(d, 41, 0, 40);
+                image.setBlockUsed(d, 41, true);
+                break :blk 40;
+            },
+        };
+        image.setBlockUsed(d, index_block, true);
+        @memcpy(d[index_block * block_size + 2048 ..][0..17], "SILOTOKEN-v1inner");
+        try image.addEntry(d, image.root_block, 26, "chat.log", 1);
+        const before = d[index_block * block_size ..][0..block_size].*;
+        try testing.expectError(error.Extent, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+        const s = sim.storage();
+        const h = try s.open("fork.tmp");
+        defer s.close(h);
+        var after: [block_size]u8 = undefined;
+        try s.preadExact(h, &after, index_block * block_size);
+        try testing.expectEqualSlices(u8, &before, &after);
+    }
+}

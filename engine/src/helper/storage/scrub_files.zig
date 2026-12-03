@@ -488,11 +488,15 @@ pub const Fs = struct {
 
     /// Feeds a file mapped by ext2's block map, not extents (the resize inode mke2fs makes, or a
     /// file the guest turned back): its twelve direct blocks, then its single, double and triple
-    /// indirect trees, in the file's order. Only data blocks are fed, never an index block. Every
-    /// pointer is the guest's: one past the filesystem fails, and a walk that reads more than
-    /// `block_map_max` blocks, index and data, fails, so a tree that loops or is forged huge ends.
+    /// indirect trees, in the file's order. Every pointer is the guest's. Its index blocks are
+    /// read first, each once: one named twice fails, so a tree that loops ends. Then the data
+    /// blocks are fed, and one that is an index block of the file fails, so no index block is
+    /// ever scanned or rewritten as data. A pointer past the filesystem fails, and so does a walk
+    /// that reads more than `block_map_max` blocks in all, so a tree forged huge ends.
     fn blockMapPass(self: *Fs, stream: *Stream, tokens: []const []const u8, iblock: *const [60]u8) Error!void {
         var map: BlockMap = .{ .fs = self, .stream = stream, .tokens = tokens };
+        defer map.indexes.deinit(self.gpa);
+        for (1..4) |depth| try map.collect(ext4.le32(iblock, 44 + 4 * depth), @intCast(depth));
         for (0..12) |i| try map.data(i, ext4.le32(iblock, 4 * i));
         var lblk: u64 = 12;
         for (1..4) |depth| try map.index(ext4.le32(iblock, 44 + 4 * depth), @intCast(depth), &lblk);
@@ -562,6 +566,8 @@ const BlockMap = struct {
     stream: *Stream,
     tokens: []const []const u8,
     read: u32 = 0,
+    /// The file's index blocks, single, double and triple.
+    indexes: std.AutoHashMapUnmanaged(u32, void) = .empty,
 
     fn take(w: *BlockMap, blk: u32) Error!void {
         if (!w.fs.geo.within(blk, 1)) return error.Extent;
@@ -569,9 +575,21 @@ const BlockMap = struct {
         if (w.read > block_map_max) return error.Extent;
     }
 
+    /// Records index block `blk`, `depth` levels above the data, and the index blocks below it.
+    fn collect(w: *BlockMap, blk: u32, depth: u8) Error!void {
+        if (blk == 0) return;
+        try w.take(blk);
+        if ((try w.indexes.getOrPut(w.fs.gpa, blk)).found_existing) return error.Extent;
+        if (depth == 1) return;
+        var ib: Block = undefined;
+        try w.fs.reader.get(blk, &ib);
+        for (0..pointers) |i| try w.collect(ext4.le32(&ib, 4 * i), depth - 1);
+    }
+
     /// Logical block `lblk` at `blk`; 0 is a hole.
     fn data(w: *BlockMap, lblk: u64, blk: u32) Error!void {
         if (blk == 0) return;
+        if (w.indexes.contains(blk)) return error.Extent;
         try w.take(blk);
         try w.fs.feed(w.stream, w.tokens, lblk, blk);
     }
