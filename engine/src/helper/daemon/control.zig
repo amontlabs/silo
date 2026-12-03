@@ -315,13 +315,18 @@ pub const Session = struct {
 
     /// Sends a command's reply, invoking `h.replied_fn` under `write_lock` right before the reply
     /// bytes enter `fd` so concurrent writers cannot overtake the reply and the peer observes the
-    /// callback's state as soon as it reads the reply.
+    /// callback's state as soon as it reads the reply. If writing fails, `fd` is shut down before
+    /// releasing `write_lock` so no waiting concurrent writer can append an event after a missing
+    /// or partial reply.
     fn replyCommand(s: *Session, fd: Fd, r: Reply, h: Handler, cmd: *const Command) error{ SendFailed, TooLong }!void {
         const line = json.writeLine(&s.out, r) catch return error.TooLong;
         if (s.write_lock) |m| m.lock();
         defer if (s.write_lock) |m| m.unlock();
         if (h.replied_fn) |f| f(h.ctx, cmd);
-        return socket.sendAll(fd, line);
+        socket.sendAll(fd, line) catch |err| {
+            _ = c.shutdown(fd, 2);
+            return err;
+        };
     }
 
     /// Writes `bytes` whole, under the session's write lock when it has one.
@@ -1617,4 +1622,54 @@ test "replied_fn runs under write_lock before the reply reaches the peer" {
     const n = try socket.recvFull(p.fds[0], buf[0.."{\"ok\":{}}\n".len]);
     try testing.expectEqualStrings("{\"ok\":{}}\n", buf[0..n]);
     try testing.expectEqual(@as(u32, 1), probe.told.load(.acquire));
+}
+
+test "a failed reply send shuts down the socket before releasing write_lock" {
+    var p = try Pair.make();
+    defer p.close();
+    io.fdpass.noSigpipe(p.fds[1]);
+    // Bound send waits on macOS (where MSG_DONTWAIT alone may still block on a full Unix socket)
+    // and fill the send buffer down to the last byte so the `ping` reply times out on send.
+    socket.setTimeouts(p.fds[1], 10);
+    const junk: [1024]u8 = @splat('x');
+    var filled: usize = 0;
+    while (filled < 4 * 1024 * 1024) {
+        const n = c.send(p.fds[1], &junk, junk.len, c.MSG.DONTWAIT);
+        if (n <= 0) break;
+        filled += @intCast(n);
+    }
+    const one = [1]u8{'x'};
+    while (filled < 4 * 1024 * 1024) {
+        const n = c.send(p.fds[1], &one, 1, c.MSG.DONTWAIT);
+        if (n <= 0) break;
+        filled += @intCast(n);
+    }
+
+    var lock: sys.Mutex = .{};
+    var rep: Replied = .{};
+    lock_session = .{ .write_lock = &lock };
+    const S = struct {
+        fn run(fd: Fd, r: *Replied, end: *End) void {
+            end.* = lock_session.serve(fd, sys.geteuid(), 50, .{
+                .ctx = r,
+                .command_fn = Replied.command,
+                .connect_fn = Replied.connect,
+                .replied_fn = Replied.replied,
+            });
+        }
+    };
+    var end: End = .closed;
+    socket.setTimeouts(p.fds[0], 5000);
+    try socket.sendAll(p.fds[0], "{\"ping\":{}}\n");
+    const t = try std.Thread.spawn(.{}, S.run, .{ p.fds[1], &rep, &end });
+    t.join();
+    try testing.expectEqual(End.failed, end);
+    // Even after draining the peer's receive buffer, `p.fds[1]` is shut down so a concurrent
+    // writer that acquires `write_lock` cannot send an event after the failed reply.
+    var drain: [1024]u8 = undefined;
+    while (try socket.pollReadable(p.fds[0], 0)) {
+        if (c.recv(p.fds[0], &drain, drain.len, 0) <= 0) break;
+    }
+    const event = "{\"port_finished\":{\"port_id\":1}}\n";
+    try testing.expect(c.send(p.fds[1], event.ptr, event.len, c.MSG.DONTWAIT) < 0);
 }

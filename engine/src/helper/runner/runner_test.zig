@@ -1071,9 +1071,13 @@ test "a server serves every connection at once, sends events to monitors alone, 
         .target = .{ .ctx = &ctx, .command_fn = T.command, .connect_fn = T.connect },
         .uid = sys.geteuid(),
     };
-    try s.start();
     var stopped = false;
-    defer if (!stopped) s.stop();
+    var started = false;
+    defer if (!stopped) {
+        if (started) s.stop() else s.listener.close();
+    };
+    try s.start();
+    started = true;
     var clients: [3]*control.Client = undefined;
     var opened: usize = 0;
     defer for (clients[0..opened]) |cl| {
@@ -1334,9 +1338,13 @@ test "a monitor that does not read, or whose reply is still being written, never
         .target = .{ .ctx = &gate, .command_fn = Gate.command, .connect_fn = Gate.connect },
         .uid = sys.geteuid(),
     };
-    try s.start();
     var stopped = false;
-    defer if (!stopped) s.stop();
+    var started = false;
+    defer if (!stopped) {
+        if (started) s.stop() else s.listener.close();
+    };
+    try s.start();
+    started = true;
     defer gate.release_status.store(true, .release);
 
     const stalled = try gpa.create(control.Client);
