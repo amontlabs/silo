@@ -132,7 +132,13 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   // Monotonic jitter-free 60/120fps visual clock softly slewed to fresh audio ticks
   const clock = new PlaybackClock();
   let visualTime = 0;
-  let idleStartPerf = performance.now();
+  // Continuous monotonic idle clock preserved across tab switches so poster motion & pointer physics never jump.
+  const idleOriginPerf = performance.now();
+  const idleClock = (now = performance.now()) => 36 + (now - idleOriginPerf) / 1000;
+  // Cumulative ambient time added while paused so living motion continues smoothly across pause/resume.
+  let ambientOffset = 0;
+  let lastAmbientPerf = Number.NaN;
+  const liveMotionT = (t: number) => t + ambientOffset;
 
   // Cached DOM state to eliminate per-frame attribute/text churn
   let lastSubtitleText = '';
@@ -145,6 +151,11 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   let lastTranscriptIdx = -1;
 
   let scrubbing = false;
+  let scrubDragged = false;
+  let scrubDownX = 0;
+  let scrubTargetT = 0;
+  let scrubDisplayT = 0;
+  let lastScrubPerf = Number.NaN;
   let scrubHovered = false;
   let scrubFocused = false;
   let wasPlayingBeforeScrub = false;
@@ -526,17 +537,20 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   };
 
   const stopLoop = () => {
+    lastAmbientPerf = Number.NaN;
     if (rafId) {
       cancelAnimationFrame(rafId);
       rafId = 0;
     }
   };
 
+  const canAnimateAmbient = () => !reducedMotion && inView && !document.hidden;
+
   const finishPlayback = () => {
     stopLoop();
     const total = duration();
     syncAnchor(total);
-    engine.renderAt(total);
+    engine.renderAt(total, liveMotionT(total));
     setState('ended');
     updateChrome(total);
   };
@@ -545,11 +559,41 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     rafId = 0;
     if (destroyed) return;
 
+    if (scrubbing && scrubDragged) {
+      const dtSec = Number.isNaN(lastScrubPerf) ? 1 / 60 : Math.min(0.05, Math.max(0, (now - lastScrubPerf) / 1000));
+      lastScrubPerf = now;
+      if (reducedMotion) {
+        scrubDisplayT = scrubTargetT;
+      } else {
+        const k = 1 - Math.exp(-dtSec * 22);
+        scrubDisplayT += (scrubTargetT - scrubDisplayT) * k;
+        if (Math.abs(scrubTargetT - scrubDisplayT) < 0.004) scrubDisplayT = scrubTargetT;
+      }
+      engine.renderAt(scrubDisplayT, liveMotionT(scrubDisplayT));
+      rafId = requestAnimationFrame(tick);
+      return;
+    }
+
     if (state === 'idle') {
-      if (activeModule.idleAnimated && !reducedMotion && inView && !document.hidden) {
-        const elapsed = (now - idleStartPerf) / 1000;
-        engine.renderIdle(activeModule.previewTime + elapsed);
+      lastAmbientPerf = Number.NaN;
+      if (canAnimateAmbient() && (activeModule.idleAnimated || engine.isTransitioning())) {
+        engine.renderIdle(idleClock(now));
         rafId = requestAnimationFrame(tick);
+      }
+      return;
+    }
+
+    if (state === 'paused') {
+      if (canAnimateAmbient() && (engine.hasCanvasStage() || engine.isTransitioning())) {
+        if (!Number.isNaN(lastAmbientPerf)) {
+          const dtSec = Math.min(0.05, Math.max(0, (now - lastAmbientPerf) / 1000));
+          ambientOffset += dtSec;
+        }
+        lastAmbientPerf = now;
+        engine.renderAt(visualTime, liveMotionT(visualTime));
+        rafId = requestAnimationFrame(tick);
+      } else {
+        lastAmbientPerf = Number.NaN;
       }
       return;
     }
@@ -558,12 +602,13 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       const rate = SPEEDS[speedIndex];
 
       if (fallbackClock) {
+        lastAmbientPerf = Number.NaN;
         visualTime = clock.step(now, rate, null, true);
         if (visualTime >= duration()) {
           finishPlayback();
           return;
         }
-        engine.renderAt(visualTime);
+        engine.renderAt(visualTime, liveMotionT(visualTime));
         updateChrome(visualTime);
         updateSubtitle(visualTime);
         rafId = requestAnimationFrame(tick);
@@ -572,15 +617,18 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
       const audioT = Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime;
       if (startingFromIdle && audio.readyState < 2 && audioT === 0) {
-        // Hold preview frame gracefully while initial audio buffers
-        if (activeModule.idleAnimated && !reducedMotion) {
-          const elapsed = (now - idleStartPerf) / 1000;
-          engine.renderIdle(activeModule.previewTime + elapsed);
+        // Run the launch settle immediately and keep particles alive at t = 0 while initial audio buffers.
+        if (!Number.isNaN(lastAmbientPerf)) {
+          const dtSec = Math.min(0.05, Math.max(0, (now - lastAmbientPerf) / 1000));
+          ambientOffset += dtSec;
         }
+        lastAmbientPerf = now;
+        engine.renderAt(0, liveMotionT(0));
         rafId = requestAnimationFrame(tick);
         return;
       }
 
+      lastAmbientPerf = Number.NaN;
       if (startingFromIdle) {
         startingFromIdle = false;
         setBuffering(false);
@@ -593,7 +641,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       const total = duration();
       if (visualTime >= total) visualTime = total;
 
-      engine.renderAt(visualTime);
+      engine.renderAt(visualTime, liveMotionT(visualTime));
       updateChrome(visualTime);
       updateSubtitle(visualTime);
       rafId = requestAnimationFrame(tick);
@@ -602,7 +650,13 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   const ensureLoop = () => {
     if (destroyed || rafId) return;
-    if (state === 'playing' || (state === 'idle' && activeModule.idleAnimated && !reducedMotion && inView && !document.hidden)) {
+    if (
+      state === 'playing' ||
+      (scrubbing && scrubDragged) ||
+      (canAnimateAmbient() &&
+        ((state === 'idle' && (activeModule.idleAnimated || engine.isTransitioning())) ||
+          (state === 'paused' && (engine.hasCanvasStage() || engine.isTransitioning()))))
+    ) {
       rafId = requestAnimationFrame(tick);
     }
   };
@@ -619,12 +673,20 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     }
   };
 
-  const seek = (seconds: number, { throttleAudio = false }: { throttleAudio?: boolean } = {}) => {
+  const seek = (
+    seconds: number,
+    { throttleAudio = false, animate = true }: { throttleAudio?: boolean; animate?: boolean } = {},
+  ) => {
     const total = duration();
     const target = Math.max(0, Math.min(total, seconds));
+    const fromIdleOrEnded = state === 'idle' || state === 'ended';
+    const shouldMorph =
+      animate && !reducedMotion && engine.hasCanvasStage() && (fromIdleOrEnded || Math.abs(target - visualTime) >= 0.08);
     startingFromIdle = false;
     setBuffering(false);
-    if (state === 'idle' || state === 'ended') {
+    engine.clearLaunchContinuity();
+    if (fromIdleOrEnded) {
+      lastAmbientPerf = performance.now();
       setState('paused');
     }
     if (!fallbackClock) {
@@ -641,14 +703,23 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       }
     }
     syncAnchor(target);
-    engine.renderAt(target);
+    if (shouldMorph) {
+      engine.seekSmooth(target, liveMotionT(target), 0.36);
+    } else {
+      engine.renderAt(target, liveMotionT(target));
+    }
     updateChrome(target);
     updateSubtitle(target);
+    ensureLoop();
   };
 
   const play = () => {
-    const fromIdleOrEnded = state === 'idle' || state === 'ended';
+    const fromIdle = state === 'idle';
+    const fromEnded = state === 'ended';
+    const fromIdleOrEnded = fromIdle || fromEnded;
     if (fromIdleOrEnded) {
+      ambientOffset = 0;
+      lastAmbientPerf = Number.NaN;
       if (!fallbackClock) {
         try {
           audio.currentTime = 0;
@@ -658,13 +729,19 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       }
       syncAnchor(0);
     } else {
+      lastAmbientPerf = Number.NaN;
       syncAnchor(fallbackClock ? visualTime : Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime);
     }
+
+    const rate = SPEEDS[speedIndex];
+    const launchDur = Math.min(0.42, 0.38 / rate);
 
     if (audioUnavailable) {
       enterFallbackClock(true);
       setState('playing');
-      engine.renderAt(visualTime);
+      if (fromIdle) engine.launchFromPoster(0, liveMotionT(0), launchDur);
+      else if (fromEnded) engine.seekSmooth(0, liveMotionT(0), 0.4);
+      else engine.renderAt(visualTime, liveMotionT(visualTime));
       updateChrome(visualTime);
       updateSubtitle(visualTime);
       ensureLoop();
@@ -674,10 +751,27 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     const needsInitialBuffer = fromIdleOrEnded && audio.readyState < 2 && !fallbackClock;
     startingFromIdle = needsInitialBuffer;
     setState('playing');
-    if (needsInitialBuffer) {
+    if (fromIdle) {
+      if (needsInitialBuffer) {
+        setBuffering(true);
+        lastAmbientPerf = performance.now();
+      }
+      engine.launchFromPoster(0, liveMotionT(0), launchDur);
+      updateChrome(visualTime);
+      updateSubtitle(visualTime);
+    } else if (fromEnded) {
+      if (needsInitialBuffer) {
+        setBuffering(true);
+        lastAmbientPerf = performance.now();
+      }
+      engine.seekSmooth(0, liveMotionT(0), 0.4);
+      updateChrome(visualTime);
+      updateSubtitle(visualTime);
+    } else if (needsInitialBuffer) {
       setBuffering(true);
+      lastAmbientPerf = performance.now();
     } else {
-      engine.renderAt(visualTime);
+      engine.renderAt(visualTime, liveMotionT(visualTime));
       updateChrome(visualTime);
       updateSubtitle(visualTime);
     }
@@ -687,7 +781,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       attempt.catch(() => {
         if (!destroyed && state === 'playing') {
           enterFallbackClock(false);
-          engine.renderAt(visualTime);
+          engine.renderAt(visualTime, liveMotionT(visualTime));
           updateChrome(visualTime);
           updateSubtitle(visualTime);
           ensureLoop();
@@ -702,12 +796,17 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     if (state === 'playing') {
       const t = fallbackClock ? visualTime : Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime;
       syncAnchor(t);
+      lastAmbientPerf = performance.now();
       setState('paused');
-      engine.renderAt(t);
+      engine.renderAt(t, liveMotionT(t));
       updateChrome(t);
       updateSubtitle(t);
     }
-    stopLoop();
+    if (state === 'paused' && canAnimateAmbient() && (engine.hasCanvasStage() || engine.isTransitioning())) {
+      ensureLoop();
+    } else {
+      stopLoop();
+    }
   };
 
   const togglePlay = () => {
@@ -782,7 +881,8 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
     if (syncUrl) syncQuery(id);
 
-    idleStartPerf = performance.now();
+    ambientOffset = 0;
+    lastAmbientPerf = Number.NaN;
     lastClockText = '';
     lastChapterTitle = '';
     lastAriaNow = '';
@@ -790,8 +890,14 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     lastAriaText = '';
     renderChapterControls(mod);
     renderTranscript(mod);
-    triggerCrossfade();
-    engine.load(mod, autoplay ? 0 : mod.previewTime, { showPoster: !autoplay && Boolean(mod.poster || mod.createStage) });
+    if (!engine.hasCanvasStage()) triggerCrossfade();
+    const showPoster = !autoplay && Boolean(mod.poster || mod.createStage);
+    const loadMotionT = showPoster ? idleClock(performance.now()) : 0;
+    engine.load(mod, autoplay ? 0 : mod.previewTime, {
+      showPoster,
+      motionT: loadMotionT,
+      transitionDur: initialized ? (autoplay ? 0.42 : 0.62) : 0,
+    });
     updateScale();
     initialized = true;
 
@@ -866,7 +972,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       syncAnchor(t);
     }
     if (state === 'playing') {
-      engine.renderAt(visualTime);
+      engine.renderAt(visualTime, liveMotionT(visualTime));
       updateChrome(visualTime);
       updateSubtitle(visualTime);
     }
@@ -889,7 +995,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     if (destroyed) return;
     if (state === 'playing') {
       enterFallbackClock(true);
-      engine.renderAt(visualTime);
+      engine.renderAt(visualTime, liveMotionT(visualTime));
       updateChrome(visualTime);
       updateSubtitle(visualTime);
       ensureLoop();
@@ -902,8 +1008,13 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   audio.addEventListener('pause', () => {
     if (state === 'playing' && audio.paused && !scrubbing && !audio.ended && !fallbackClock) {
       syncAnchor(Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime);
+      lastAmbientPerf = performance.now();
       setState('paused');
-      stopLoop();
+      if (canAnimateAmbient() && (engine.hasCanvasStage() || engine.isTransitioning())) {
+        ensureLoop();
+      } else {
+        stopLoop();
+      }
     }
   });
 
@@ -917,7 +1028,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     const t = Number.isFinite(audio.currentTime) ? audio.currentTime : visualTime;
     syncAnchor(t);
     if (state !== 'idle') {
-      engine.renderAt(t);
+      engine.renderAt(t, liveMotionT(t));
       updateChrome(t);
       updateSubtitle(t);
     }
@@ -1113,13 +1224,17 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     });
     scrubEl.addEventListener('pointerdown', (event) => {
       scrubbing = true;
+      scrubDragged = false;
+      scrubDownX = event.clientX;
       scrubEl.classList.add('is-scrubbing');
       syncScrubActive();
       wasPlayingBeforeScrub = state === 'playing';
       if (wasPlayingBeforeScrub && !fallbackClock) audio.pause?.();
       scrubEl.setPointerCapture?.(event.pointerId);
       const { ratio, time } = timeFromPointer(event.clientX, true);
-      seek(time, { throttleAudio: true });
+      scrubTargetT = time;
+      scrubDisplayT = time;
+      seek(time, { throttleAudio: true, animate: true });
       if (scrubHover) scrubHover.style.transform = `scaleX(${ratio.toFixed(5)})`;
       positionScrubTip(ratio, time);
     });
@@ -1128,16 +1243,44 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       if (scrubHover) scrubHover.style.transform = `scaleX(${ratio.toFixed(5)})`;
       positionScrubTip(ratio, time);
       if (!scrubbing) return;
-      seek(time, { throttleAudio: true });
+      if (!scrubDragged) {
+        if (Math.abs(event.clientX - scrubDownX) <= 4) return;
+        scrubDragged = true;
+        scrubDisplayT = visualTime;
+        lastScrubPerf = performance.now();
+        engine.cancelTransition();
+      }
+      scrubTargetT = time;
+      if (!fallbackClock) {
+        pendingAudioSeek = time;
+        if (!seekFlushRaf) seekFlushRaf = requestAnimationFrame(flushAudioSeek);
+      }
+      syncAnchor(time);
+      updateChrome(time);
+      updateSubtitle(time);
+      ensureLoop();
     });
     const finishScrub = () => {
       if (!scrubbing) return;
+      const wasDragged = scrubDragged;
       scrubbing = false;
+      scrubDragged = false;
+      lastScrubPerf = Number.NaN;
       scrubEl.classList.remove('is-scrubbing');
       syncScrubActive();
       if (pendingAudioSeek !== null) flushAudioSeek();
+      if (wasDragged) {
+        if (Math.abs(visualTime - scrubDisplayT) > 0.12 && !reducedMotion && engine.hasCanvasStage()) {
+          engine.seekSmooth(visualTime, liveMotionT(visualTime), 0.16);
+        } else {
+          engine.renderAt(visualTime, liveMotionT(visualTime));
+        }
+      }
       if (wasPlayingBeforeScrub) play();
-      else scheduleFsQuiet();
+      else {
+        scheduleFsQuiet();
+        ensureLoop();
+      }
     };
     scrubEl.addEventListener('pointerup', finishScrub);
     scrubEl.addEventListener('pointercancel', finishScrub);
@@ -1247,8 +1390,11 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       ? new IntersectionObserver(
           (entries) => {
             inView = entries.some((entry) => entry.isIntersecting);
-            if (!inView && state === 'idle') stopLoop();
-            else if (inView) ensureLoop();
+            if (!inView && (state === 'idle' || state === 'paused')) stopLoop();
+            else if (inView) {
+              if (state === 'paused') lastAmbientPerf = performance.now();
+              ensureLoop();
+            }
           },
           { threshold: 0.01 },
         )
@@ -1262,14 +1408,20 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   const onMotionChange = (event: MediaQueryListEvent) => {
     reducedMotion = event.matches;
     engine.setReducedMotion(reducedMotion);
-    if (reducedMotion && state === 'idle') stopLoop();
-    else ensureLoop();
+    if (reducedMotion && (state === 'idle' || state === 'paused')) stopLoop();
+    else {
+      if (state === 'paused') lastAmbientPerf = performance.now();
+      ensureLoop();
+    }
   };
   motionQuery?.addEventListener?.('change', onMotionChange);
 
   const onVisibility = () => {
-    if (document.hidden && state === 'idle') stopLoop();
-    else if (!document.hidden) ensureLoop();
+    if (document.hidden && (state === 'idle' || state === 'paused')) stopLoop();
+    else if (!document.hidden) {
+      if (state === 'paused') lastAmbientPerf = performance.now();
+      ensureLoop();
+    }
   };
   document.addEventListener('visibilitychange', onVisibility);
 

@@ -146,12 +146,11 @@
 .stage-play {
   display: none;
 }
-.has-js .stage.is-idle .stage-play {
+.has-js .stage .stage-play {
   position: absolute;
   left: 50%;
   bottom: 12px;
   z-index: 3;
-  transform: translateX(-50%);
   display: inline-flex;
   align-items: center;
   gap: 11px;
@@ -162,7 +161,17 @@
   color: var(--ink);
   box-shadow: 0 8px 24px color-mix(in srgb, var(--ink) 12%, transparent);
   text-align: left;
-  transition: transform 0.16s, background 0.16s, border-color 0.16s, box-shadow 0.16s;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translate(-50%, 6px);
+  transition: opacity 0.16s ease, visibility 0.16s ease, transform 0.16s ease, background 0.16s, border-color 0.16s, box-shadow 0.16s;
+}
+.has-js .stage.is-idle .stage-play {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translate(-50%, 0);
 }
 .has-js .stage.is-idle .stage-play:hover {
   background: var(--surface-hover);

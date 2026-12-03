@@ -1,4 +1,4 @@
-import { createOverviewStage } from '../sculpture/overview';
+import { createOverviewSculpture, createOverviewStage } from '../sculpture/overview';
 import type { FilmModule, SceneMeta, StageEngineApi, SubtitleCue, TimelineData } from '../types';
 
 export const OVERVIEW_TIMELINE: TimelineData = {
@@ -415,6 +415,7 @@ export const overviewFilm: FilmModule = {
   // The idle poster is the computer breathing with its agents, so it keeps moving before playback.
   idleAnimated: true,
   createStage: createOverviewStage,
+  createSculpture: createOverviewSculpture,
   poster(host: HTMLElement, E: StageEngineApi) {
     host.innerHTML = `
       <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px;">

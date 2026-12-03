@@ -1,5 +1,5 @@
 import type { StageCanvasController, StageCanvasOptions, StagePointer } from '../types';
-import { paintPointerField, reactSwarmToPointer } from './interactive';
+import { SwarmPointerState, paintPointerField, reactSwarmToPointer } from './interactive';
 import { Flex } from './membrane';
 import {
   DEG,
@@ -21,7 +21,17 @@ import {
   type Pt,
 } from './math';
 import { Painter, STAGE_H, STAGE_W } from './paint';
-import { createSculptureStage, type SculptureFilm } from './stage';
+import {
+  createSculptureStage,
+  type DrawPassOptions,
+  type LaunchTarget,
+  type MemSnap,
+  type PosterChromeState,
+  type PosterMeta,
+  type SculptureFilm,
+  type SculpturePose,
+  type SwarmSnap,
+} from './stage';
 import { NP, SwarmClock, assignByX, dotText, evalSwarm, makeSeeds, type Attractor, type SwarmFrame, type SwarmSeeds } from './swarm';
 import { MARK, arcAngles, css, mix, strokeOf, type RGB } from './tokens';
 
@@ -607,6 +617,13 @@ export class OverviewSculpture implements SculptureFilm {
   private surge: (Pt & { w: number }) | null = null;
   private lean: { dx: number; dy: number; w: number } | null = null;
   private pal: { ink: RGB; accent: RGB } | null = null;
+  private launchedFromPoster = false;
+  private liveT = 0;
+  private livePhiOffset = 0;
+  private livePrimaryPhiOffset = 0;
+  private lastAmbientDelta = 0;
+  private lastMode: 'poster' | 'film' = 'poster';
+  private readonly ones = new Float32Array(NP).fill(1);
 
   constructor(private readonly options: OverviewOptions) {
     // The rogue upload: 34 agents picked by rank, queued in rank order.
@@ -639,6 +656,32 @@ export class OverviewSculpture implements SculptureFilm {
     this.faultDist = null;
     this.slots = null;
     this.slipMask = null;
+  }
+
+  setLaunchedFromPoster(live: boolean) {
+    this.launchedFromPoster = live;
+  }
+
+  private stepLiveMotion(t: number, motionT?: number) {
+    const m = motionT ?? t;
+    this.liveT = m;
+    if (this.options.exportMode) {
+      this.livePhiOffset = 0;
+      this.livePrimaryPhiOffset = 0;
+      this.lastAmbientDelta = 0;
+      return;
+    }
+    const amb = Math.max(0, m - t);
+    if (amb + 1e-6 < this.lastAmbientDelta) {
+      this.livePhiOffset = 0;
+      this.livePrimaryPhiOffset = 0;
+    } else if (amb > this.lastAmbientDelta) {
+      const dAmb = Math.min(0.1, amb - this.lastAmbientDelta);
+      const step = dAmb * energy(t) * this.calm;
+      this.livePhiOffset += step;
+      this.livePrimaryPhiOffset += step * (1 - pauseEnv(t));
+    }
+    this.lastAmbientDelta = amb;
   }
 
   // ---------- clocks ----------
@@ -687,10 +730,10 @@ export class OverviewSculpture implements SculptureFilm {
   }
 
   /** Swarm geometry of the first computer, including the loose cloud before any boundary exists. */
-  private frameA(t: number): SwarmFrame {
+  private frameA(t: number, live = true): SwarmFrame {
     const flow = this.flow(t);
     // The pause tool holds the agents' own clock back: they stand still, then carry on from there.
-    const phi = this.phi(t - pauseLag(t));
+    const phi = this.phi(t - pauseLag(t)) + (live ? this.livePrimaryPhiOffset : 0);
     const g = this.geoA(t);
     if (t >= BOUND1) return { cx: g.x, cy: g.y, R: g.R, phi, phase: 0, flow, lim: 0.965, band: 0.075, stretch: 1 };
     const u = eIO(seg(t, BOUND0, BOUND1));
@@ -707,14 +750,14 @@ export class OverviewSculpture implements SculptureFilm {
     };
   }
 
-  private frameFor(o: number, t: number): SwarmFrame | null {
-    if (o === 0) return this.frameA(t);
+  private frameFor(o: number, t: number, live = true): SwarmFrame | null {
+    if (o === 0) return this.frameA(t, live);
     const flow = this.flow(t);
     const ring = (g: Geo, boot: number, phiOff: number, phase: number): SwarmFrame => ({
       cx: g.x,
       cy: g.y,
       R: g.R * lerp(0.3, 1, boot),
-      phi: this.phi(t) + phiOff,
+      phi: this.phi(t) + (live ? this.livePhiOffset : 0) + phiOff,
       phase,
       flow,
       lim: 0.965,
@@ -726,15 +769,15 @@ export class OverviewSculpture implements SculptureFilm {
     if (t >= FORK0 && t < MERGE1) {
       const g = this.forkGeo(o, t);
       const div = smooth(seg(t, FORK0, FORK0 + 2));
-      const base = this.frameA(t);
+      const base = this.frameA(t, live);
       return { ...base, cx: g.x, cy: g.y, R: g.R, phi: base.phi + DIV[o] * div * this.calm, phase: PH[o] * div };
     }
     const t0 = EXT_T[o - 1];
     if (t < t0) return null;
     // Each extension runs its own code: its agents quicken and their currents strengthen for a
     // moment. The extra travel is a closed-form ramp, so any frame can still be drawn on its own.
-    const live = LIVE_PHI * eIO(seg(t, LIVE[0], LIVE[1])) * this.calm;
-    const f = ring(this.extGeo(o - 1, t), eO(seg(t, t0 + 0.2, t0 + 1.3)), 2.9 * o + live, 0.8 + o);
+    const liveExt = LIVE_PHI * eIO(seg(t, LIVE[0], LIVE[1])) * this.calm;
+    const f = ring(this.extGeo(o - 1, t), eO(seg(t, t0 + 0.2, t0 + 1.3)), 2.9 * o + liveExt, 0.8 + o);
     f.flow += LIVE_FLOW * win(t, LIVE[0], LIVE[0] + 0.7, LIVE[1] - 0.9, LIVE[1]) * (this.calm < 1 ? 0.6 : 1);
     return f;
   }
@@ -752,7 +795,7 @@ export class OverviewSculpture implements SculptureFilm {
 
   /** Base positions of one swarm at time t, before any of the film's gestures act on it. */
   private basePositions(o: number, t: number, x: Float32Array, y: Float32Array) {
-    const f = this.frameFor(o, t);
+    const f = this.frameFor(o, t, false);
     if (!f) return false;
     evalSwarm(this.seedsFor(o, t), f, x, y);
     return true;
@@ -947,7 +990,7 @@ export class OverviewSculpture implements SculptureFilm {
     this.composeGestures(t, gA);
 
     // ----- swarm alpha -----
-    this.sw[0].alpha = seg(t, 0, 0.6);
+    this.sw[0].alpha = this.launchedFromPoster ? 1 : seg(t, 0, 0.6);
     if (t >= 45.6 && t < 53.6) this.sw[0].alpha *= 1 - 0.5 * win(t, 45.7, 46.6, 52.6, 53.4);
     // paused, the primary computer's agents also dim a little, so the stillness reads
     this.sw[0].alpha *= 1 - 0.22 * pauseEnv(t);
@@ -1407,8 +1450,8 @@ export class OverviewSculpture implements SculptureFilm {
       if (w <= 0) continue;
       const path = paths[p];
       const L = lens[p];
-      // Every outline is a closed loop, run at the same steady pace.
-      let s = (((this.tracerOff[i] * L + 34 * (t - T_DOCK)) % L) + L) % L;
+      // Every outline is a closed loop, run at the same steady pace (stays alive while paused).
+      let s = (((this.tracerOff[i] * L + 34 * (this.liveT - T_DOCK)) % L) + L) % L;
       let q = path[0];
       for (let j = 1; j < path.length; j++) {
         const a = path[j - 1];
@@ -1523,14 +1566,19 @@ export class OverviewSculpture implements SculptureFilm {
   // =====================================================================================
   // Drawing
   // =====================================================================================
-  draw(P: Painter, t: number, fieldImg: HTMLCanvasElement | null) {
+  draw(P: Painter, t: number, fieldImg: HTMLCanvasElement | null, motionT?: number, opts?: DrawPassOptions) {
     this.pal = P.pal;
+    this.lastMode = 'film';
+    this.stepLiveMotion(t, motionT);
     this.compose(t);
-    this.paintField(P, fieldImg, this.field);
+    const skipHero = Boolean(opts?.skipHero);
+    if (!skipHero) this.paintField(P, fieldImg, this.field);
     this.backHook(P, t);
     this.backEdge(P, t);
-    this.paintSwarms(P);
-    this.paintMembranes(P);
+    if (!skipHero) {
+      this.paintSwarms(P);
+      this.paintMembranes(P);
+    }
     this.frontHook(P, t);
     this.frontName(P, t);
     this.frontFlip(P, t);
@@ -1540,7 +1588,7 @@ export class OverviewSculpture implements SculptureFilm {
     this.frontScale(P, t);
     this.frontEnding(P, t);
     this.frontClose(P, t);
-    this.paintAmber(P);
+    if (!skipHero) this.paintAmber(P);
   }
 
   private paintField(P: Painter, img: HTMLCanvasElement | null, alpha: number) {
@@ -1839,7 +1887,7 @@ export class OverviewSculpture implements SculptureFilm {
     if (t >= 53.6 && t < 58.7) {
       const g = this.geoA(t);
       const cmd = '$ sudo pkill silo';
-      P.typeText(cmd, g.x - P.measure(cmd) / 2, g.y - g.R + 78, 53.7, 22, t, { alpha: 1 - seg(t, 58.1, 58.5) });
+      P.typeText(cmd, g.x - P.measure(cmd) / 2, g.y - g.R + 78, 53.7, 22, t, { alpha: 1 - seg(t, 58.1, 58.5), blinkT: this.liveT });
     }
     // the control holds, untouched
     this.ripple(P, am.x, am.y, t, 57.5, 0.7, 10, 30, pal.accent, 0.8);
@@ -2561,7 +2609,7 @@ export class OverviewSculpture implements SculptureFilm {
         const ty = SPINE_Y0 + 18 + k * 24;
         const len = (9 + hash01(k + 400) * 16) * click(seg(t, 126.38 + k * 0.05, 126.68 + k * 0.05));
         if (len <= 0) continue;
-        const breathe = 0.75 + 0.25 * Math.sin(t * 1.1 - k * 0.75);
+        const breathe = 0.75 + 0.25 * Math.sin(this.liveT * 1.1 - k * 0.75);
         const lit = scanA * (1 - clamp(Math.abs(ty - sy) / 20));
         P.stroke(pal.ink, Math.min(1, 0.5 * sa * breathe + 0.5 * lit), lit > 0.05 ? P.BW : P.HW);
         P.line(SPINE_X, ty, SPINE_X + len, ty);
@@ -2903,12 +2951,283 @@ export class OverviewSculpture implements SculptureFilm {
   }
 
   // =====================================================================================
+  // Morph & launch hooks: shared pose capture, parametric poster chrome, and live targets.
+  // =====================================================================================
+  capturePose(): SculpturePose {
+    const snapMem = (m: MemBuf): MemSnap | null =>
+      m.on && m.alpha > 0.003 && m.sweep > 1e-3
+        ? {
+            x: m.x,
+            y: m.y,
+            R: m.R,
+            alpha: m.alpha,
+            sweep: m.sweep,
+            start: m.start,
+            lw: m.lw,
+            round: m.round,
+            dash: m.dash,
+            color: m.color,
+          }
+        : null;
+    const snapSwarm = (s: SwarmBuf): SwarmSnap | null =>
+      s.on && s.alpha > 0.003
+        ? {
+            x: s.x,
+            y: s.y,
+            size: s.size,
+            alpha: s.alpha,
+            uniform: s.uniform,
+            sn: s.seeds.sn,
+          }
+        : null;
+    const am = this.amber;
+    const isPoster = this.lastMode === 'poster';
+    const moats: Array<{ x: number; y: number; r: number; a: number }> = [];
+    for (const m of this.mem) {
+      if (!m.on || !m.moat || m.sweep < 0.2) continue;
+      moats.push({ x: m.x, y: m.y, r: m.R + 22, a: clamp(m.alpha) * clamp(m.sweep / TAU) });
+    }
+    return {
+      kind: this.lastMode,
+      mem: snapMem(this.mem[0]),
+      extraMems: [snapMem(this.mem[1]), snapMem(this.mem[2])],
+      collar: null,
+      engine: null,
+      label: isPoster ? { text: 'main', x: POSTER.x, y: POSTER.y - POSTER.R + 40, alpha: 1 } : null,
+      swarm: snapSwarm(this.sw[0]),
+      extraSwarms: [snapSwarm(this.sw[1]), snapSwarm(this.sw[2])],
+      amber: am.a > 0.003 && am.r > 0.05 ? { x: am.x, y: am.y, r: am.r, alpha: am.a } : null,
+      fieldAlpha: isPoster ? 1 : this.field,
+      moats,
+    };
+  }
+
+  evalPosterPose(motionT: number, outX: Float32Array, outY: Float32Array): PosterMeta {
+    const m = motionT;
+    const ax = POSTER.x + POSTER.R + DETENT;
+    evalSwarm(
+      this.seedsA,
+      {
+        cx: POSTER.x,
+        cy: POSTER.y,
+        R: POSTER.R,
+        phi: m * 0.56 * this.calm,
+        phase: 0,
+        flow: 0.062,
+        lim: 0.965,
+        band: 0.075,
+        stretch: 1,
+      },
+      outX,
+      outY,
+    );
+    return {
+      mem: { ...POSTER },
+      collar: null,
+      amber: { x: ax, y: POSTER.y, r: AMBER_R },
+      label: { text: 'main', yOff: 40 },
+      primaryMoatR: POSTER.R + 22,
+      extraMoats: [],
+      seeds: this.seedsA,
+      controlPt: { x: ax, y: POSTER.y },
+    };
+  }
+
+  evalLaunchTarget(t: number, motionT: number, outX: Float32Array, outY: Float32Array): LaunchTarget {
+    this.stepLiveMotion(t, motionT);
+    const f = this.frameA(t, true);
+    evalSwarm(this.seedsA, f, outX, outY);
+    return {
+      mem: null,
+      collar: null,
+      label: null,
+      swarmSize: this.ones,
+      swarmAlpha: 1,
+      seeds: this.seedsA,
+      fieldAlpha: 0,
+      moats: [],
+    };
+  }
+
+  drawPosterChrome(P: Painter, motionT: number, st: PosterChromeState) {
+    const p = clamp(st.progress);
+    if (p <= 0.003) return;
+    const pal = P.pal;
+    const c = P.ctx;
+    const m = motionT;
+    const geo = st.geo;
+    const ax = st.amber.x;
+    const ay = st.amber.y;
+    const focus = st.controlFocus;
+    const drift = (1 - p) * (st.dir === 'out' ? -24 : 26);
+
+    // 2. Whisper-thin outer concentric guard arcs echoing the #silo 3:2:1 mark around the boundary.
+    const guardBoost = focus * 0.22;
+    const slowRot = m * 0.018 * this.calm;
+    c.lineCap = 'round';
+    for (let j = 0; j < 2; j++) {
+      const mk = MARK[j];
+      const [stA, sw] = arcAngles(mk, p, slowRot * (j === 0 ? 1 : -1.25));
+      const rArc = geo.R + (j === 0 ? 52 : 26) - focus * (j === 0 ? 7 : 4) - (1 - p) * (j === 0 ? 14 : 8);
+      P.stroke(mix(pal.wire, pal.accentInk, focus * 0.65), ((j === 0 ? 0.17 : 0.24) + guardBoost) * p, P.HW);
+      c.beginPath();
+      c.arc(geo.x, geo.y, rArc, stA, stA + sw);
+      c.stroke();
+    }
+    c.lineCap = 'butt';
+
+    // 3. Three quiet outside boundary primitives balanced across the right half of the frame.
+    // 3a. Upper conduit: vault swap at the boundary rim -> api.github.com.
+    const portTop = polar(geo, -32 * DEG, geo.R);
+    const ghNode: Pt = { x: 1470 + drift, y: 242 };
+    const vaultPt: Pt = { x: portTop.x + 28, y: portTop.y - 122 - (1 - p) * 14 };
+
+    P.stroke(pal.wire, 0.45 * p, P.HW);
+    P.line(portTop.x, portTop.y, lerp(portTop.x, ghNode.x - 10, p), lerp(portTop.y, ghNode.y, p));
+    P.stroke(pal.wire, 0.52 * p, P.HW);
+    P.circle(ghNode.x, ghNode.y, 9.5 * lerp(0.6, 1, p));
+    P.text('api.github.com', ghNode.x + 20, ghNode.y, { size: SMALL, color: pal.muted, alpha: 0.85 * p });
+
+    // Vault square-dot above the upper port with vertical hairline link.
+    P.stroke(pal.wire, 0.36 * p, P.HW);
+    c.setLineDash([2.5, 4]);
+    P.line(vaultPt.x, vaultPt.y + 13, portTop.x, portTop.y - 8);
+    c.setLineDash([]);
+    P.fill(pal.paper, 0.96 * p);
+    c.fillRect(vaultPt.x - 12, vaultPt.y - 12, 24, 24);
+    P.stroke(pal.ink, 0.68 * p, P.HW);
+    c.strokeRect(vaultPt.x - 12, vaultPt.y - 12, 24, 24);
+    P.circle(vaultPt.x, vaultPt.y, 3.8 * lerp(0.5, 1, p));
+    P.text('vault', vaultPt.x + 22, vaultPt.y, { size: SMALL, color: pal.muted, alpha: 0.78 * p });
+
+    // Gentle cycling placeholder-to-key pulse gliding from the rim to api.github.com.
+    const cyc = (m * 0.145) % 1;
+    const dockPulse = seg(cyc, 0.0, 0.16) * (1 - seg(cyc, 0.24, 0.38));
+    const glide = eIO(seg(cyc, 0.14, 0.78));
+    const tokX = lerp(portTop.x, ghNode.x - 12, glide);
+    const tokY = lerp(portTop.y, ghNode.y, glide);
+    const tokA = seg(cyc, 0.04, 0.14) * (1 - seg(cyc, 0.8, 0.92)) * p;
+    if (tokA > 0.01) {
+      P.fill(pal.accent, tokA);
+      P.disc(tokX, tokY, 4.4);
+      if (dockPulse > 0.01) {
+        P.stroke(pal.accent, dockPulse * 0.65 * p, P.HW);
+        P.circle(portTop.x, portTop.y, 8 + 14 * (1 - dockPulse));
+      }
+    }
+    const okPulse = seg(cyc, 0.76, 0.84) * (1 - seg(cyc, 0.9, 0.99)) * p;
+    if (okPulse > 0.01) {
+      P.stroke(pal.ok, okPulse * 0.8, P.HW);
+      P.circle(ghNode.x, ghNode.y, 9.5 + 8 * (1 - okPulse));
+      P.text('200', ghNode.x, ghNode.y - 24, { align: 'center', size: 17, color: pal.ok, alpha: okPulse * 0.85 });
+    }
+    P.fill(pal.accent, 0.9 * p);
+    P.disc(portTop.x, portTop.y, 4.2 * lerp(0.5, 1, p));
+
+    // 3b. Middle-right: calm immutable outside record spine behind/beyond the rules rail.
+    const spineX = 1368 + drift;
+    const spineTop = 368;
+    const spineBot = 540;
+    const gr = c.createLinearGradient(0, spineTop, 0, spineBot);
+    const ink = pal.ink;
+    gr.addColorStop(0, `rgba(${ink[0]},${ink[1]},${ink[2]},0)`);
+    gr.addColorStop(0.2, `rgba(${ink[0]},${ink[1]},${ink[2]},${(0.36 * p).toFixed(4)})`);
+    gr.addColorStop(0.8, `rgba(${ink[0]},${ink[1]},${ink[2]},${(0.36 * p).toFixed(4)})`);
+    gr.addColorStop(1, `rgba(${ink[0]},${ink[1]},${ink[2]},0)`);
+    c.globalAlpha = 1;
+    c.strokeStyle = gr;
+    c.lineWidth = P.HW;
+    P.line(spineX, spineTop, spineX, spineBot);
+
+    const ticks: readonly [number, number, string | null, boolean][] = [
+      [392, 14, null, false],
+      [414, 24, 'src/auth.ts', false],
+      [434, 11, null, false],
+      [454, 20, 'record', false],
+      [476, 13, null, false],
+      [498, 22, 'ci.yml', true],
+      [518, 12, null, false],
+    ];
+    for (let i = 0; i < ticks.length; i++) {
+      const [ty, len, lbl, warn] = ticks[i];
+      const breathe = 0.72 + 0.28 * Math.sin(m * 1.1 - i * 0.75);
+      P.stroke(warn ? pal.bad : pal.ink, (lbl ? 0.7 : 0.36) * breathe * p, lbl ? P.BW * 0.85 : P.HW);
+      P.line(spineX, ty, spineX + len * p, ty);
+      if (lbl) {
+        P.text(lbl, spineX + 34, ty, {
+          size: 18,
+          color: warn ? pal.bad : pal.muted,
+          alpha: (warn ? 0.82 : 0.72) * (0.85 + 0.15 * breathe) * p,
+        });
+      }
+    }
+
+    // 3c. Lower conduit: deterministic hold collar on prod deploy.
+    const portBot = polar(geo, 32 * DEG, geo.R);
+    const depNode: Pt = { x: 1470 + drift, y: 662 };
+    const holdPt: Pt = { x: lerp(portBot.x, depNode.x, 0.48), y: lerp(portBot.y, depNode.y, 0.48) };
+    P.stroke(pal.wire, 0.38 * p, P.HW);
+    P.line(portBot.x, portBot.y, holdPt.x - 14, holdPt.y - 3);
+    c.setLineDash([3, 5]);
+    P.stroke(pal.wire, 0.26 * p, P.HW);
+    P.line(holdPt.x + 14, holdPt.y + 3, lerp(holdPt.x + 14, depNode.x - 10, p), lerp(holdPt.y + 3, depNode.y, p));
+    c.setLineDash([]);
+    P.stroke(pal.wire, 0.44 * p, P.HW);
+    P.circle(depNode.x, depNode.y, 9.5 * lerp(0.6, 1, p));
+    P.text('prod deploy', depNode.x + 20, depNode.y, { size: SMALL, color: pal.muted, alpha: 0.76 * p });
+    // Amber hold collar
+    P.fill(pal.paper, 0.96 * p);
+    P.disc(holdPt.x, holdPt.y, 13 * lerp(0.55, 1, p));
+    P.stroke(pal.accent, 0.82 * p, P.HW * 1.1);
+    P.circle(holdPt.x, holdPt.y, 13 * lerp(0.55, 1, p));
+    P.fill(pal.ink, 0.85 * p);
+    P.disc(holdPt.x, holdPt.y, 4.2 * lerp(0.55, 1, p));
+    P.text('hold', holdPt.x + 20, holdPt.y - 20, { size: 18, color: pal.accentInk, alpha: 0.82 * p });
+
+    // 3d. Lower-left boundary checkpoint ticks (ck-01 / ck-02) echoing rewind.
+    const ckAngles = [142 * DEG, 160 * DEG];
+    for (let j = 0; j < ckAngles.length; j++) {
+      const a = ckAngles[j];
+      const p0 = polar(geo, a, geo.R + 6);
+      const p1 = polar(geo, a, geo.R + (j === 1 ? 18 : 12) * p);
+      P.stroke(pal.ink, (j === 1 ? 0.72 : 0.34) * p, j === 1 ? P.BW * 0.9 : P.HW);
+      P.line(p0.x, p0.y, p1.x, p1.y);
+    }
+    const ckLbl = polar(geo, 160 * DEG, geo.R + 78);
+    P.text('ck-02', ckLbl.x, ckLbl.y, { align: 'center', size: SMALL, color: pal.muted, alpha: 0.72 * p });
+
+    // 5. Center outside control rail + `rules` label.
+    const railStart = geo.x + geo.R + 10;
+    const railEnd = ax - 48;
+    if (railEnd > railStart + 4) {
+      P.stroke(pal.wire, (0.24 + focus * 0.35) * p, P.HW);
+      c.setLineDash([3, 5]);
+      P.line(railStart, ay, railEnd, ay);
+      c.setLineDash([]);
+    }
+    this.rail(P, ax, ay, 92 * p, 60 * p, 9, p);
+    if (focus > 0.02) {
+      P.stroke(pal.accent, focus * 0.7 * p, P.HW * 1.1);
+      P.circle(ax, ay, AMBER_R + 11 + 5 * Math.sin(m * 3.5) * focus);
+    }
+    P.text('rules', ax, ay + 30, { align: 'center', color: pal.accentInk, alpha: p });
+  }
+
+  // =====================================================================================
   // The idle hero thumbnail: the living swarm inside its boundary, subtle 3:2:1 guard
   // echoes, the amber control locked outside, and three quiet boundary primitives
   // (vault swap, outside record, held deploy) — reacting fluidly to the mouse before play.
   // =====================================================================================
-  drawPoster(P: Painter, motionT: number, fieldImg: HTMLCanvasElement | null, pointer?: StagePointer | null) {
+  drawPoster(
+    P: Painter,
+    motionT: number,
+    fieldImg: HTMLCanvasElement | null,
+    pointer?: StagePointer | null,
+    pointerState?: SwarmPointerState | null,
+  ) {
     this.pal = P.pal;
+    this.lastMode = 'poster';
+    this.launchedFromPoster = false;
     const pal = P.pal;
     const c = P.ctx;
     const m = motionT;
@@ -2942,7 +3261,6 @@ export class OverviewSculpture implements SculptureFilm {
     const lean = Math.max(0, Math.sin(Math.min(1, local / 1.7) * Math.PI)) ** 2 * ambient;
     if (lean > 0.004) {
       mem.flex.bulges.push({ a: 0, w: 0.2, amp: 4.8 * lean });
-      mem.flex.ripples.push({ a: 0, t0: n * period + 1.7, amp: 2.8 * ambient, d: 5, w: 15 });
     }
 
     const s = this.sw[0];
@@ -2968,146 +3286,20 @@ export class OverviewSculpture implements SculptureFilm {
     evalSwarm(s.seeds, s.frame, s.x, s.y);
 
     // Interactive biological cursor physics: swirl inside, curious surge + bulge outside, tauten on rules.
-    const rxn = reactSwarmToPointer(POSTER.x, POSTER.y, POSTER.R, s.x, s.y, s.seeds, mem.flex, pointer, controlPt);
+    const rxn = reactSwarmToPointer(POSTER.x, POSTER.y, POSTER.R, s.x, s.y, s.seeds, mem.flex, pointer, controlPt, NP, pointerState);
 
     // 1. Calm fixed outside field + optical cursor dot spotlight (clipped outside the computer moat).
     this.paintField(P, fieldImg, 1);
     paintPointerField(P, pointer, [{ x: POSTER.x, y: POSTER.y, R: POSTER.R }], rxn.controlFocus);
 
-    // 2. Whisper-thin outer concentric guard arcs echoing the #silo 3:2:1 mark around the boundary.
-    const guardBoost = rxn.controlFocus * 0.22;
-    const slowRot = m * 0.018 * this.calm;
-    c.lineCap = 'round';
-    for (let j = 0; j < 2; j++) {
-      const mk = MARK[j];
-      const [st, sw] = arcAngles(mk, 1, slowRot * (j === 0 ? 1 : -1.25));
-      const rArc = POSTER.R + (j === 0 ? 52 : 26) - rxn.controlFocus * (j === 0 ? 7 : 4);
-      P.stroke(mix(pal.wire, pal.accentInk, rxn.controlFocus * 0.65), (j === 0 ? 0.17 : 0.24) + guardBoost, P.HW);
-      c.beginPath();
-      c.arc(POSTER.x, POSTER.y, rArc, st, st + sw);
-      c.stroke();
-    }
-    c.lineCap = 'butt';
-
-    // 3. Three quiet outside boundary primitives balanced across the right half of the frame.
-    // 3a. Upper conduit: vault swap at the boundary rim -> api.github.com.
-    const portTop = polar(POSTER, -32 * DEG, POSTER.R);
-    const ghNode: Pt = { x: 1470, y: 242 };
-    const vaultPt: Pt = { x: portTop.x + 28, y: portTop.y - 122 };
-
-    P.stroke(pal.wire, 0.45, P.HW);
-    P.line(portTop.x, portTop.y, ghNode.x - 10, ghNode.y);
-    P.stroke(pal.wire, 0.52, P.HW);
-    P.circle(ghNode.x, ghNode.y, 9.5);
-    P.text('api.github.com', ghNode.x + 20, ghNode.y, { size: SMALL, color: pal.muted, alpha: 0.85 });
-
-    // Vault square-dot above the upper port with vertical hairline link.
-    P.stroke(pal.wire, 0.36, P.HW);
-    c.setLineDash([2.5, 4]);
-    P.line(vaultPt.x, vaultPt.y + 13, portTop.x, portTop.y - 8);
-    c.setLineDash([]);
-    P.fill(pal.paper, 0.96);
-    c.fillRect(vaultPt.x - 12, vaultPt.y - 12, 24, 24);
-    P.stroke(pal.ink, 0.68, P.HW);
-    c.strokeRect(vaultPt.x - 12, vaultPt.y - 12, 24, 24);
-    P.circle(vaultPt.x, vaultPt.y, 3.8);
-    P.text('vault', vaultPt.x + 22, vaultPt.y, { size: SMALL, color: pal.muted, alpha: 0.78 });
-
-    // Gentle cycling placeholder-to-key pulse gliding from the rim to api.github.com.
-    const cyc = (m * 0.145) % 1;
-    const dockPulse = seg(cyc, 0.0, 0.16) * (1 - seg(cyc, 0.24, 0.38));
-    const glide = eIO(seg(cyc, 0.14, 0.78));
-    const tokX = lerp(portTop.x, ghNode.x - 12, glide);
-    const tokY = lerp(portTop.y, ghNode.y, glide);
-    const tokA = seg(cyc, 0.04, 0.14) * (1 - seg(cyc, 0.8, 0.92));
-    if (tokA > 0.01) {
-      P.fill(pal.accent, tokA);
-      P.disc(tokX, tokY, 4.4);
-      if (dockPulse > 0.01) {
-        P.stroke(pal.accent, dockPulse * 0.65, P.HW);
-        P.circle(portTop.x, portTop.y, 8 + 14 * (1 - dockPulse));
-      }
-    }
-    const okPulse = seg(cyc, 0.76, 0.84) * (1 - seg(cyc, 0.9, 0.99));
-    if (okPulse > 0.01) {
-      P.stroke(pal.ok, okPulse * 0.8, P.HW);
-      P.circle(ghNode.x, ghNode.y, 9.5 + 8 * (1 - okPulse));
-      P.text('200', ghNode.x, ghNode.y - 24, { align: 'center', size: 17, color: pal.ok, alpha: okPulse * 0.85 });
-    }
-    P.fill(pal.accent, 0.9);
-    P.disc(portTop.x, portTop.y, 4.2);
-
-    // 3b. Middle-right: calm immutable outside record spine behind/beyond the rules rail.
-    const spineX = 1368;
-    const spineTop = 368;
-    const spineBot = 540;
-    const gr = c.createLinearGradient(0, spineTop, 0, spineBot);
-    const ink = pal.ink;
-    gr.addColorStop(0, `rgba(${ink[0]},${ink[1]},${ink[2]},0)`);
-    gr.addColorStop(0.2, `rgba(${ink[0]},${ink[1]},${ink[2]},0.36)`);
-    gr.addColorStop(0.8, `rgba(${ink[0]},${ink[1]},${ink[2]},0.36)`);
-    gr.addColorStop(1, `rgba(${ink[0]},${ink[1]},${ink[2]},0)`);
-    c.globalAlpha = 1;
-    c.strokeStyle = gr;
-    c.lineWidth = P.HW;
-    P.line(spineX, spineTop, spineX, spineBot);
-
-    const ticks: readonly [number, number, string | null, boolean][] = [
-      [392, 14, null, false],
-      [414, 24, 'src/auth.ts', false],
-      [434, 11, null, false],
-      [454, 20, 'record', false],
-      [476, 13, null, false],
-      [498, 22, 'ci.yml', true],
-      [518, 12, null, false],
-    ];
-    for (let i = 0; i < ticks.length; i++) {
-      const [ty, len, lbl, warn] = ticks[i];
-      const breathe = 0.72 + 0.28 * Math.sin(m * 1.1 - i * 0.75);
-      P.stroke(warn ? pal.bad : pal.ink, (lbl ? 0.7 : 0.36) * breathe, lbl ? P.BW * 0.85 : P.HW);
-      P.line(spineX, ty, spineX + len, ty);
-      if (lbl) {
-        P.text(lbl, spineX + 34, ty, {
-          size: 18,
-          color: warn ? pal.bad : pal.muted,
-          alpha: (warn ? 0.82 : 0.72) * (0.85 + 0.15 * breathe),
-        });
-      }
-    }
-
-    // 3c. Lower conduit: deterministic hold collar on prod deploy.
-    const portBot = polar(POSTER, 32 * DEG, POSTER.R);
-    const depNode: Pt = { x: 1470, y: 662 };
-    const holdPt: Pt = { x: lerp(portBot.x, depNode.x, 0.48), y: lerp(portBot.y, depNode.y, 0.48) };
-    P.stroke(pal.wire, 0.38, P.HW);
-    P.line(portBot.x, portBot.y, holdPt.x - 14, holdPt.y - 3);
-    c.setLineDash([3, 5]);
-    P.stroke(pal.wire, 0.26, P.HW);
-    P.line(holdPt.x + 14, holdPt.y + 3, depNode.x - 10, depNode.y);
-    c.setLineDash([]);
-    P.stroke(pal.wire, 0.44, P.HW);
-    P.circle(depNode.x, depNode.y, 9.5);
-    P.text('prod deploy', depNode.x + 20, depNode.y, { size: SMALL, color: pal.muted, alpha: 0.76 });
-    // Amber hold collar
-    P.fill(pal.paper, 0.96);
-    P.disc(holdPt.x, holdPt.y, 13);
-    P.stroke(pal.accent, 0.82, P.HW * 1.1);
-    P.circle(holdPt.x, holdPt.y, 13);
-    P.fill(pal.ink, 0.85);
-    P.disc(holdPt.x, holdPt.y, 4.2);
-    P.text('hold', holdPt.x + 20, holdPt.y - 20, { size: 18, color: pal.accentInk, alpha: 0.82 });
-
-    // 3d. Lower-left boundary checkpoint ticks (ck-01 / ck-02) echoing rewind.
-    const ckAngles = [142 * DEG, 160 * DEG];
-    for (let j = 0; j < ckAngles.length; j++) {
-      const a = ckAngles[j];
-      const p0 = polar(POSTER, a, POSTER.R + 6);
-      const p1 = polar(POSTER, a, POSTER.R + (j === 1 ? 18 : 12));
-      P.stroke(pal.ink, j === 1 ? 0.72 : 0.34, j === 1 ? P.BW * 0.9 : P.HW);
-      P.line(p0.x, p0.y, p1.x, p1.y);
-    }
-    const ckLbl = polar(POSTER, 160 * DEG, POSTER.R + 78);
-    P.text('ck-02', ckLbl.x, ckLbl.y, { align: 'center', size: SMALL, color: pal.muted, alpha: 0.72 });
+    // 2 & 3. Outer guard arcs, boundary primitives, and control rail.
+    this.drawPosterChrome(P, m, {
+      progress: 1,
+      dir: 'in',
+      geo: POSTER,
+      amber: controlPt,
+      controlFocus: rxn.controlFocus,
+    });
 
     // 4. Living biological swarm & flexing computer membrane.
     this.paintSwarms(P);
@@ -3122,18 +3314,7 @@ export class OverviewSculpture implements SculptureFilm {
       c.lineCap = 'butt';
     }
 
-    // 5. Center outside control rail + glowing amber rules bead.
-    P.stroke(pal.wire, 0.24 + rxn.controlFocus * 0.35, P.HW);
-    c.setLineDash([3, 5]);
-    P.line(POSTER.x + POSTER.R + 10, POSTER.y, ax - 48, POSTER.y);
-    c.setLineDash([]);
-    this.rail(P, ax, POSTER.y, 92, 60, 9, 1);
-    if (rxn.controlFocus > 0.02) {
-      P.stroke(pal.accent, rxn.controlFocus * 0.7, P.HW * 1.1);
-      P.circle(ax, POSTER.y, AMBER_R + 11 + 5 * Math.sin(m * 3.5) * rxn.controlFocus);
-    }
     P.text('main', POSTER.x, POSTER.y - POSTER.R + 40, { align: 'center', color: pal.muted });
-    P.text('rules', ax, POSTER.y + 30, { align: 'center', color: pal.accentInk });
 
     this.amber.x = ax;
     this.amber.y = POSTER.y;
@@ -3143,7 +3324,12 @@ export class OverviewSculpture implements SculptureFilm {
   }
 }
 
+/** Raw sculpture instance for seamless single-canvas switching in TrilogyEngine. */
+export function createOverviewSculpture(options: StageCanvasOptions): SculptureFilm {
+  return new OverviewSculpture({ exportMode: options.exportMode });
+}
+
 /** The Product overview stage: one transparent 2D canvas over the page's own paper. */
 export function createOverviewStage(container: HTMLElement, options: StageCanvasOptions): StageCanvasController | null {
-  return createSculptureStage(container, options, new OverviewSculpture({ exportMode: options.exportMode }));
+  return createSculptureStage(container, options, createOverviewSculpture(options));
 }

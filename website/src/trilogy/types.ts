@@ -140,6 +140,21 @@ export interface StageCanvasController {
   renderPoster(motionT: number): void;
   /** Updates pointer coordinates over the idle poster (ignored during playback/export). */
   setPointer?(pt: { x: number; y: number } | null): void;
+  /** Smoothly morphs to a new sculpture film on the same persistent canvas. */
+  swapSculpture?(
+    next: import('./sculpture/stage').SculptureFilm,
+    opts: { showPoster: boolean; t: number; motionT: number; transitionDur: number },
+  ): void;
+  /** Smoothly animates from the live idle poster into playback at `t`. */
+  launchFromPoster?(t: number, motionT: number, transitionDur: number): void;
+  /** Smoothly morphs hero geometry and chrome from the current frame to a new timestamp `t`. */
+  seekTo?(t: number, motionT: number, transitionDur: number): void;
+  /** Cancels an active transition (e.g., switching from click-morph into live drag-scrubbing). */
+  cancelTransition?(): void;
+  /** Clears poster-launch opening continuity when seeking directly. */
+  clearLaunchContinuity?(): void;
+  /** True while a tab-switch, play-launch, or seek-morph animation is in progress. */
+  isTransitioning?(): boolean;
   setTheme(mode: ThemeMode): void;
   setReducedMotion(reduced: boolean): void;
   /** On-screen size of the 1920 x 1080 stage, as a fraction of it, so the canvas matches real pixels. */
@@ -161,5 +176,7 @@ export interface FilmModule {
   poster?: (root: HTMLElement, E: StageEngineApi) => void;
   /** Optional continuous canvas stage; when the browser supports it, it draws the whole film instead of the scenes. */
   createStage?: (container: HTMLElement, options: StageCanvasOptions) => StageCanvasController | null;
+  /** Optional sculpture instance factory enabling seamless single-canvas morphing across films. */
+  createSculpture?: (options: StageCanvasOptions) => import('./sculpture/stage').SculptureFilm;
   scenes: Record<string, SceneBuilder>;
 }

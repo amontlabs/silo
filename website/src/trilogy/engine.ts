@@ -517,14 +517,27 @@ export class TrilogyEngine {
     }
   }
 
-  load(film: FilmModule, initialTime = film.previewTime, options: { showPoster?: boolean } = {}) {
+  load(
+    film: FilmModule,
+    initialTime = film.previewTime,
+    options: { showPoster?: boolean; motionT?: number; transitionDur?: number } = {},
+  ) {
     this.cancelPrewarm();
-    this.disposeStage();
+    const canSwap = Boolean(!this.exportMode && this.stage?.swapSculpture && this.stageLayer && film.createSculpture);
+    if (!canSwap) {
+      this.disposeStage();
+    }
     this.film = film;
     this.theme = activeTheme();
     this.palette = this.readComputedPalette(this.theme);
     this.root.classList.toggle('is-blueprint', film.blueprint);
-    this.stageEl.innerHTML = '';
+
+    if (canSwap) {
+      for (const b of this.built) b.layer.remove();
+      this.posterLayer?.remove();
+    } else {
+      this.stageEl.innerHTML = '';
+    }
     this.posterLayer = null;
     this.showingPoster = false;
 
@@ -537,7 +550,7 @@ export class TrilogyEngine {
     this.styleCache = new WeakMap();
     this.circleCache = new WeakMap();
 
-    if (film.createStage) {
+    if (!canSwap && film.createStage) {
       const layer = document.createElement('div');
       layer.className = 'st-canvas-layer';
       this.stageEl.appendChild(layer);
@@ -564,7 +577,11 @@ export class TrilogyEngine {
       return { meta, layer, camEl, update: null, visible: false };
     });
 
-    if (!this.exportMode && options.showPoster && (film.poster || this.stage)) {
+    const showPoster = Boolean(!this.exportMode && options.showPoster && (film.poster || this.stage));
+    const motionT = options.motionT ?? initialTime;
+    const transitionDur = this.reducedMotion ? 0 : options.transitionDur ?? 0.62;
+
+    if (showPoster) {
       const layer = document.createElement('div');
       layer.className = 'st-scene-layer is-active';
       layer.dataset.scene = 'poster';
@@ -572,8 +589,15 @@ export class TrilogyEngine {
       camEl.className = 'st-scene-cam';
       layer.appendChild(camEl);
       this.stageEl.appendChild(layer);
-      if (this.stage) {
-        this.stage.renderPoster(initialTime);
+      if (canSwap && this.stage?.swapSculpture && film.createSculpture) {
+        this.stage.swapSculpture(film.createSculpture({ theme: this.theme, exportMode: false }), {
+          showPoster: true,
+          t: initialTime,
+          motionT,
+          transitionDur,
+        });
+      } else if (this.stage) {
+        this.stage.renderPoster(motionT);
       } else if (film.poster) {
         film.poster(camEl, this.api);
       }
@@ -582,13 +606,99 @@ export class TrilogyEngine {
       this.posterLayer = layer;
       this.showingPoster = true;
       this.lastT = initialTime;
-      this.lastMotionT = initialTime;
+      this.lastMotionT = motionT;
+    } else if (canSwap && this.stage?.swapSculpture && film.createSculpture) {
+      const t = clamp(initialTime, 0, film.timeline.totalDuration);
+      this.stage.swapSculpture(film.createSculpture({ theme: this.theme, exportMode: false }), {
+        showPoster: false,
+        t,
+        motionT,
+        transitionDur: this.reducedMotion ? 0 : options.transitionDur ?? 0.4,
+      });
+      this.syncCanvasSceneLayer(t);
+      this.lastT = t;
+      this.lastMotionT = motionT;
     } else {
       // Build only the initial active scene synchronously so film switching stays under 16ms;
       // remaining scenes pre-warm one-by-one during idle time (or right before they enter).
-      this.renderAt(initialTime);
+      this.renderAt(initialTime, motionT);
     }
     this.schedulePrewarm();
+  }
+
+  private syncCanvasSceneLayer(t: number) {
+    const activeMeta = this.sceneAt(t);
+    for (let i = 0; i < this.built.length; i++) {
+      const b = this.built[i];
+      const isCurrent = activeMeta ? b.meta.id === activeMeta.id : i === 0;
+      if (isCurrent && !b.visible) {
+        b.layer.classList.add('is-active');
+        this.setOp(b.layer, 1);
+        b.visible = true;
+      } else if (!isCurrent && b.visible) {
+        b.layer.classList.remove('is-active');
+        this.setOp(b.layer, 0);
+        b.visible = false;
+      }
+    }
+  }
+
+  hasCanvasStage(): boolean {
+    return Boolean(this.stage);
+  }
+
+  isTransitioning(): boolean {
+    return Boolean(this.stage?.isTransitioning?.());
+  }
+
+  /** Smoothly launches playback from the live idle poster into `t` with a quick geometric settle. */
+  launchFromPoster(rawT: number, rawMotionT?: number, transitionDur = 0.38) {
+    const film = this.film;
+    if (!film) return;
+    if (!this.showingPoster || !this.stage?.launchFromPoster || this.exportMode) {
+      this.renderAt(rawT, rawMotionT);
+      return;
+    }
+    if (this.posterLayer) {
+      this.posterLayer.classList.remove('is-active');
+      this.setOp(this.posterLayer, 0);
+    }
+    this.showingPoster = false;
+    const t = clamp(rawT, 0, film.timeline.totalDuration);
+    const motionT = rawMotionT ?? t;
+    this.lastT = t;
+    this.lastMotionT = motionT;
+    this.stage.launchFromPoster(t, motionT, this.reducedMotion ? 0 : transitionDur);
+    this.syncCanvasSceneLayer(t);
+  }
+
+  /** Smoothly morphs the live canvas from the current frame to a new timestamp `rawT`. */
+  seekSmooth(rawT: number, rawMotionT?: number, transitionDur = 0.36) {
+    const film = this.film;
+    if (!film) return;
+    if (!this.stage?.seekTo || this.exportMode) {
+      this.renderAt(rawT, rawMotionT);
+      return;
+    }
+    if (this.showingPoster && this.posterLayer) {
+      this.posterLayer.classList.remove('is-active');
+      this.setOp(this.posterLayer, 0);
+      this.showingPoster = false;
+    }
+    const t = clamp(rawT, 0, film.timeline.totalDuration);
+    const motionT = rawMotionT ?? t;
+    this.lastT = t;
+    this.lastMotionT = motionT;
+    this.stage.seekTo(t, motionT, this.reducedMotion ? 0 : transitionDur);
+    this.syncCanvasSceneLayer(t);
+  }
+
+  cancelTransition() {
+    this.stage?.cancelTransition?.();
+  }
+
+  clearLaunchContinuity() {
+    this.stage?.clearLaunchContinuity?.();
   }
 
   destroy() {
@@ -691,20 +801,7 @@ export class TrilogyEngine {
 
     if (this.stage) {
       this.stage.renderAt(t, motionT);
-      const activeMeta = this.sceneAt(t);
-      for (let i = 0; i < this.built.length; i++) {
-        const b = this.built[i];
-        const isCurrent = activeMeta ? b.meta.id === activeMeta.id : i === 0;
-        if (isCurrent && !b.visible) {
-          b.layer.classList.add('is-active');
-          this.setOp(b.layer, 1);
-          b.visible = true;
-        } else if (!isCurrent && b.visible) {
-          b.layer.classList.remove('is-active');
-          this.setOp(b.layer, 0);
-          b.visible = false;
-        }
-      }
+      this.syncCanvasSceneLayer(t);
       return;
     }
 
