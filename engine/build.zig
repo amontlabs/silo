@@ -48,6 +48,8 @@ const modules = [_]Mod{
     // The checks.
     .{ .name = "source_check", .root = "check/source_check.zig", .imports = &.{}, .libc = false },
     .{ .name = "sim", .root = "sim/sim.zig", .imports = &.{"engine"}, .libc = false },
+    .{ .name = "matcher", .root = "src/receipts/matcher/matcher.zig", .imports = &.{}, .libc = false, .step = "test-matcher", .about = "The report-to-fact matcher: the audit's synthetic runs and the trial MatcherRing's cases" },
+    .{ .name = "matcher_sim", .root = "sim/matcher_sim.zig", .imports = &.{"matcher"}, .libc = false, .step = "test-matcher-sim", .about = "The matcher's simulator's fixed seeds, scripted traces and planted faults" },
     .{ .name = "loop_sim", .root = "sim/loop_sim.zig", .imports = &.{ "engine", "io", "recorder", "receipts", "loop" }, .step = "test-loop-sim", .about = "The loop's simulator's fixed seeds and planted faults" },
     // What the suites share; its own code is tested through them, and it holds no test.
     .{ .name = "support", .root = "test/support.zig", .imports = &.{ "engine", "io", "loop", "drivers", "client" }, .tested = false },
@@ -185,6 +187,14 @@ pub fn build(b: *std.Build) void {
     const stride = b.option(u64, "stride", "The loop's simulator strikes every stride-th call of its scripted history (default 1)") orelse 1;
     run_loop_sim.addArgs(&.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{@min(seeds, 4)}), b.fmt("{d}", .{loop_steps}), b.fmt("{d}", .{stride}) });
     b.step("loop-sim", "Run the loop's simulator: every call of its history struck, random histories, the secret's two values").dependOn(&run_loop_sim.step);
+
+    // The matcher's simulator: the kernel ring, the disk source, the boundary and the matcher,
+    // with two runs, one hostile, over a range of seeds, then every planted fault caught.
+    const matcher_sim_exe = b.addExecutable(.{ .name = "matcher-sim", .root_module = moduleOf(made, "matcher_sim") });
+    const run_matcher_sim = b.addRunArtifact(matcher_sim_exe);
+    const matcher_steps = b.option(u64, "matcher_steps", "Steps of each history of the matcher's simulator (default 400)") orelse 400;
+    run_matcher_sim.addArgs(&.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{@max(seeds, 64)}), b.fmt("{d}", .{matcher_steps}) });
+    b.step("matcher-sim", "Run the matcher's simulator: MatcherRing's laws over a range of seeds, and every planted fault caught").dependOn(&run_matcher_sim.step);
 
     // `silo-engine`, the engine's program.
     const engine_exe = b.addExecutable(.{ .name = "silo-engine", .root_module = moduleOf(made, "main_engine") });
