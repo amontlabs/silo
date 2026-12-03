@@ -18,18 +18,18 @@ dropped, never ends. The C API sets it with krun_block_device_set_done_hook,
 called with the user pointer of the write hook and the kind as before_write
 gets it (0 write, 1 write-zeroes, 2 discard).
 ---
- bindings/libkrun-via-libc/ffier-krun.json |  34 ++++
- include/libkrun.h                         |  18 +++
+ bindings/libkrun-via-libc/ffier-krun.json |  37 +++++
+ include/libkrun.h                         |  21 +++
  src/devices/src/virtio/block/device.rs    |  14 ++
- src/devices/src/virtio/block/worker.rs    | 183 +++++++++++++++++++---
- src/libkrun/src/api/device_builders.rs    |  81 +++++++++-
- 5 files changed, 304 insertions(+), 26 deletions(-)
+ src/devices/src/virtio/block/worker.rs    | 189 +++++++++++++++++++---
+ src/libkrun/src/api/device_builders.rs    |  84 +++++++++-
+ 5 files changed, 319 insertions(+), 26 deletions(-)
 
 diff --git a/bindings/libkrun-via-libc/ffier-krun.json b/bindings/libkrun-via-libc/ffier-krun.json
-index 371337ba..00cfa5ce 100644
+index 371337ba..52d297d0 100644
 --- a/bindings/libkrun-via-libc/ffier-krun.json
 +++ b/bindings/libkrun-via-libc/ffier-krun.json
-@@ -2724,6 +2724,40 @@
+@@ -2724,6 +2724,43 @@
              "c_convention": "out_param"
            },
            "ffi_name": "krun_block_device_set_written_hook"
@@ -40,12 +40,15 @@ index 371337ba..00cfa5ce 100644
 +            " Call `done(user, kind, offset, len, ok)` when each change the write hook let through has",
 +            " ended, before the guest is told.",
 +            "",
-+            " It runs on the device's worker thread, with the `user` given to `set_write_hook`, once for",
-+            " every write (kind 0), write-zeroes (1) and discard (2) for which the write hook returned 0",
-+            " or 1, with the range the write hook was given. `ok` is false when the operation failed:",
-+            " the disk may then hold only a part of the change. It is not called for a change the write",
-+            " hook refused, nor for a discard it dropped (a return of 2). It is how a hook that waits",
-+            " for the changes in flight to land learns that each one has.",
++            " It runs on the device's worker thread, with the `user` given to `set_write_hook`, once",
++            " after every request that goes on to its I/O: a write (kind 0), write-zeroes (1) or discard",
++            " (2) for which the write hook returned 0, or returned 1 with a written hook",
++            " (`set_written_hook`) set. The range is the one the write hook was given. `ok` is false",
++            " when the operation failed: the disk may then hold only a part of the change. It is not",
++            " called for a change the write hook refused (an error return, or a return of 1 with no",
++            " written hook, which fails the request before any I/O), nor for a discard it dropped (a",
++            " return of 2). It is how a hook that waits for the changes in flight to land learns that",
++            " each one has.",
 +            "",
 +            " # Safety",
 +            "",
@@ -71,10 +74,10 @@ index 371337ba..00cfa5ce 100644
        ],
        "cfg": {
 diff --git a/include/libkrun.h b/include/libkrun.h
-index 5637fdbd..bf7e567c 100644
+index 5637fdbd..113ce93d 100644
 --- a/include/libkrun.h
 +++ b/include/libkrun.h
-@@ -838,6 +838,24 @@ typedef KrunResult (*krun_block_device_set_write_hook_fn)(KrunBlockDevice handle
+@@ -838,6 +838,27 @@ typedef KrunResult (*krun_block_device_set_write_hook_fn)(KrunBlockDevice handle
   */
  KrunResult krun_block_device_set_written_hook(KrunBlockDevice handle, const void* written, KrunError* err_out);
  typedef KrunResult (*krun_block_device_set_written_hook_fn)(KrunBlockDevice handle, const void* written, KrunError* err_out);
@@ -82,12 +85,15 @@ index 5637fdbd..bf7e567c 100644
 + * Call `done(user, kind, offset, len, ok)` when each change the write hook let through has
 + * ended, before the guest is told.
 + *
-+ * It runs on the device's worker thread, with the `user` given to `set_write_hook`, once for
-+ * every write (kind 0), write-zeroes (1) and discard (2) for which the write hook returned 0
-+ * or 1, with the range the write hook was given. `ok` is false when the operation failed:
-+ * the disk may then hold only a part of the change. It is not called for a change the write
-+ * hook refused, nor for a discard it dropped (a return of 2). It is how a hook that waits
-+ * for the changes in flight to land learns that each one has.
++ * It runs on the device's worker thread, with the `user` given to `set_write_hook`, once
++ * after every request that goes on to its I/O: a write (kind 0), write-zeroes (1) or discard
++ * (2) for which the write hook returned 0, or returned 1 with a written hook
++ * (`set_written_hook`) set. The range is the one the write hook was given. `ok` is false
++ * when the operation failed: the disk may then hold only a part of the change. It is not
++ * called for a change the write hook refused (an error return, or a return of 1 with no
++ * written hook, which fails the request before any I/O), nor for a discard it dropped (a
++ * return of 2). It is how a hook that waits for the changes in flight to land learns that
++ * each one has.
 + *
 + * # Safety
 + *
@@ -139,7 +145,7 @@ index 4d0aa705..298bd8af 100644
      /// written. Each piece of at most 1 MiB is copied once from guest memory into a buffer of this
      /// thread, written to the disk from that buffer, and handed to the hook from the same buffer:
 diff --git a/src/devices/src/virtio/block/worker.rs b/src/devices/src/virtio/block/worker.rs
-index 0087f2ee..764bd9f7 100644
+index 0087f2ee..99cbb83c 100644
 --- a/src/devices/src/virtio/block/worker.rs
 +++ b/src/devices/src/virtio/block/worker.rs
 @@ -537,12 +537,15 @@ impl BlockWorker {
@@ -246,14 +252,14 @@ index 0087f2ee..764bd9f7 100644
          fn with(refuse: bool, want_bytes: bool) -> Self {
 -            Self::build(refuse, want_bytes, false)
 +            Self::build(refuse, want_bytes, false, true)
-         }
- 
--        fn build(refuse: bool, want_bytes: bool, drop_changes: bool) -> Self {
++        }
++
 +        /// A disk the hook lets every change through to and the host cannot write to.
 +        fn failing(want_bytes: bool) -> Self {
 +            Self::build(false, want_bytes, false, false)
-+        }
-+
+         }
+ 
+-        fn build(refuse: bool, want_bytes: bool, drop_changes: bool) -> Self {
 +        fn build(refuse: bool, want_bytes: bool, drop_changes: bool, writable: bool) -> Self {
              let backing = TempFile::new().unwrap();
              let content: Vec<u8> = (0..DISK_SECTORS * 512).map(|i| (i / 512) as u8).collect();
@@ -278,7 +284,7 @@ index 0087f2ee..764bd9f7 100644
              });
              let disk = DiskProperties::new(
                  Arc::new(RwLock::new(FormatAccess::new(raw))),
-@@ -1395,6 +1416,118 @@ mod write_hook_tests {
+@@ -1395,6 +1416,124 @@ mod write_hook_tests {
          assert_eq!(f.image(), before);
      }
  
@@ -391,6 +397,12 @@ index 0087f2ee..764bd9f7 100644
 +            f.request(VIRTIO_BLK_T_OUT, DISK_SECTORS, Body::Data(vec![0xaa; 512])),
 +            IOERR
 +        );
++        assert_eq!(
++            f.request(VIRTIO_BLK_T_WRITE_ZEROES, 0, range(DISK_SECTORS - 1, 2)),
++            IOERR
++        );
++        assert_eq!(f.request(VIRTIO_BLK_T_DISCARD, 0, range(0, u32::MAX)), IOERR);
++        assert!(f.seen().is_empty());
 +        assert!(done(&f).is_empty());
 +    }
 +
@@ -398,7 +410,7 @@ index 0087f2ee..764bd9f7 100644
      fn only_a_discard_can_be_dropped() {
          let f = Fixture::dropping();
 diff --git a/src/libkrun/src/api/device_builders.rs b/src/libkrun/src/api/device_builders.rs
-index 9c494c8c..5ead3a27 100644
+index 9c494c8c..377c936e 100644
 --- a/src/libkrun/src/api/device_builders.rs
 +++ b/src/libkrun/src/api/device_builders.rs
 @@ -1592,6 +1592,7 @@ pub struct BlockDevice {
@@ -452,7 +464,7 @@ index 9c494c8c..5ead3a27 100644
              user,
          });
          self.write_hook = None;
-@@ -1761,11 +1777,38 @@ impl BlockDevice {
+@@ -1761,11 +1777,41 @@ impl BlockDevice {
          });
          Ok(())
      }
@@ -460,12 +472,15 @@ index 9c494c8c..5ead3a27 100644
 +    /// Call `done(user, kind, offset, len, ok)` when each change the write hook let through has
 +    /// ended, before the guest is told.
 +    ///
-+    /// It runs on the device's worker thread, with the `user` given to `set_write_hook`, once for
-+    /// every write (kind 0), write-zeroes (1) and discard (2) for which the write hook returned 0
-+    /// or 1, with the range the write hook was given. `ok` is false when the operation failed:
-+    /// the disk may then hold only a part of the change. It is not called for a change the write
-+    /// hook refused, nor for a discard it dropped (a return of 2). It is how a hook that waits
-+    /// for the changes in flight to land learns that each one has.
++    /// It runs on the device's worker thread, with the `user` given to `set_write_hook`, once
++    /// after every request that goes on to its I/O: a write (kind 0), write-zeroes (1) or discard
++    /// (2) for which the write hook returned 0, or returned 1 with a written hook
++    /// (`set_written_hook`) set. The range is the one the write hook was given. `ok` is false
++    /// when the operation failed: the disk may then hold only a part of the change. It is not
++    /// called for a change the write hook refused (an error return, or a return of 1 with no
++    /// written hook, which fails the request before any I/O), nor for a discard it dropped (a
++    /// return of 2). It is how a hook that waits for the changes in flight to land learns that
++    /// each one has.
 +    ///
 +    /// # Safety
 +    ///
@@ -492,7 +507,7 @@ index 9c494c8c..5ead3a27 100644
      pub fn set_write_observer(&mut self, hook: Arc<dyn devices::virtio::BlockWriteHook>) {
          self.c_write_hook = None;
          self.write_hook = Some(hook);
-@@ -1774,6 +1817,7 @@ impl BlockDevice {
+@@ -1774,6 +1820,7 @@ impl BlockDevice {
      fn take_write_hook(&mut self) -> Option<Arc<dyn devices::virtio::BlockWriteHook>> {
          if let Some(mut hook) = self.c_write_hook.take() {
              hook.written = self.c_written_hook;
@@ -500,7 +515,7 @@ index 9c494c8c..5ead3a27 100644
              return Some(Arc::new(hook));
          }
          self.write_hook.take()
-@@ -2558,6 +2602,41 @@ mod block_write_hook_tests {
+@@ -2558,6 +2605,41 @@ mod block_write_hook_tests {
          assert_eq!(seen.load(Ordering::Relaxed), 106);
      }
  
