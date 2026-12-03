@@ -530,9 +530,14 @@ const orphan_block = 57;
 /// `csum`, metadata checksums with the block's own, which is broken when `bad_sum`. Inode 27, a
 /// login file renamed over while a program held it open, is on the orphan file alone.
 fn orphanFileDisk(d: []u8, slots: []const u32, magic: u32, csum: bool, bad_sum: bool) void {
+    orphanFileDiskWith(d, slots, magic, csum, bad_sum, true);
+}
+
+/// As `orphanFileDisk`, with orphan_present set when `present`.
+fn orphanFileDiskWith(d: []u8, slots: []const u32, magic: u32, csum: bool, bad_sum: bool, present: bool) void {
     const sb = d[1024..2048];
     std.mem.writeInt(u32, sb[0x5C..0x60], ext4.le32(sb, 0x5C) | ext4.compat_orphan_file, .little);
-    std.mem.writeInt(u32, sb[0x64..0x68], ext4.le32(sb, 0x64) | ext4.ro_orphan_present, .little);
+    if (present) std.mem.writeInt(u32, sb[0x64..0x68], ext4.le32(sb, 0x64) | ext4.ro_orphan_present, .little);
     std.mem.writeInt(u32, sb[0x280..0x284], orphan_ino, .little);
     image.writeInode(d, orphan_ino, 0x8180, block_size, 1, orphan_block, 1, orphan_gen);
     image.setInodeUsed(d, orphan_ino, true);
@@ -588,6 +593,61 @@ test "an orphan file with a wrong magic, a wrong checksum or an inode past the f
         const d = try testImage();
         defer testing.allocator.free(d);
         orphanFileDisk(d, c.slots, c.magic, c.csum, c.bad_sum);
+        try testing.expectError(c.err, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+    }
+}
+
+test "an orphan file that is empty, has a hole, or whose size is not its blocks fails the scrub" {
+    const Shape = enum { empty, part_block, hole, short_map, past_size };
+    for (std.enums.values(Shape)) |shape| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        orphanFileDisk(d, &.{27}, ext4.orphan_block_magic, false, false);
+        image.setBlockUsed(d, orphan_block + 1, true);
+        switch (shape) {
+            .empty => image.writeInode(d, orphan_ino, 0x8180, 0, 1, 0, 0, orphan_gen),
+            .part_block => image.writeInode(d, orphan_ino, 0x8180, block_size - 8, 1, orphan_block, 1, orphan_gen),
+            // Its one block mapped at logical block 1: block 0 is a hole.
+            .hole => {
+                image.writeInode(d, orphan_ino, 0x8180, 2 * block_size, 1, orphan_block, 1, orphan_gen);
+                std.mem.writeInt(u32, inodeBytes(d, orphan_ino)[40 + 12 ..][0..4], 1, .little);
+            },
+            .short_map => image.writeInode(d, orphan_ino, 0x8180, 2 * block_size, 1, orphan_block, 1, orphan_gen),
+            .past_size => {
+                @memcpy(d[(orphan_block + 1) * block_size ..][0..block_size], d[orphan_block * block_size ..][0..block_size]);
+                image.writeInode(d, orphan_ino, 0x8180, block_size, 1, orphan_block, 2, orphan_gen);
+            },
+        }
+        if (scrubbed(&sim, d, &.{"SILOTOKEN-"})) |_| {
+            std.debug.print("shape {t}\n", .{shape});
+            return error.TestUnexpectedResult;
+        } else |err| try testing.expectEqual(error.Orphans, err);
+    }
+}
+
+test "an orphan file is checked even with no orphan in it, and a forged one fails the scrub" {
+    // A sound orphan file with orphan_present clear: read, and the scrub goes on.
+    {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        orphanFileDiskWith(d, &.{}, ext4.orphan_block_magic, true, false, false);
+        _ = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    }
+    // The inode the superblock names, a file of anything else: its blocks have no magic, or
+    // its checksums fail. Never passed over as an orphan file.
+    for ([_]struct { magic: u32, bad_sum: bool, err: anyerror }{
+        .{ .magic = 0, .bad_sum = false, .err = error.Orphans },
+        .{ .magic = ext4.orphan_block_magic, .bad_sum = true, .err = error.Checksum },
+    }) |c| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        orphanFileDiskWith(d, &.{}, c.magic, true, c.bad_sum, false);
         try testing.expectError(c.err, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
     }
 }

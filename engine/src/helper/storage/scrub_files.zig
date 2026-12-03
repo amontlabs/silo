@@ -72,6 +72,8 @@ pub const Fs = struct {
     sb: [1024]u8,
     /// The inodes on the orphan list.
     orphans: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// The orphan file, once `checkOrphanFile` found it whole; 0 before, or when there is none.
+    orphan_file: u32 = 0,
 
     pub fn init(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, reader: ext4.Reader, sb: []const u8) Error!Fs {
         return .{
@@ -322,14 +324,15 @@ pub const Fs = struct {
         }
     }
 
-    /// Punches the blocks of the files on the orphan list, then of those the orphan file names:
-    /// all of a file with no name left, those past the end of a file being truncated.
+    /// Punches the blocks of the files on the orphan list, then checks the orphan file and
+    /// punches those it names: all of a file with no name left, those past the end of a file
+    /// being truncated.
     pub fn emptyOrphans(self: *Fs) Error!void {
         const seen = &self.orphans;
         var ino = self.lastOrphan();
         var raw: Block = undefined;
         for (0..orphans_max) |_| {
-            if (ino == 0) return if (self.geo.orphan_present) self.emptyOrphanFile();
+            if (ino == 0) return if (self.geo.feature_compat & ext4.compat_orphan_file != 0) self.checkOrphanFile();
             if (ino > self.geo.inodes_count) return error.Orphans;
             if ((try seen.getOrPut(self.gpa, ino)).found_existing) return error.Orphans;
             // An orphan is an inode in use: allocated in its group's bitmap, with a mode. A free
@@ -348,47 +351,71 @@ pub const Fs = struct {
         return error.Orphans;
     }
 
-    /// Punches the blocks of the files the orphan file names, as `emptyOrphans` does for the
-    /// list. The orphan file is left as it is: the fork's kernel finishes those deletions at
-    /// mount. Its entries are written outside the journal, so one can still name an inode whose
-    /// deletion the journal replayed: a free inode is passed over.
-    fn emptyOrphanFile(self: *Fs) Error!void {
+    /// Checks the orphan file whole, and when it may hold entries (orphan_present) punches the
+    /// blocks of the files they name, as `emptyOrphans` does for the list. The orphan file is a
+    /// regular file in use whose size is a whole number of blocks, at most `orphan_blocks_max`,
+    /// each mapped from its first with no hole, each with the magic and, on a checksummed
+    /// filesystem, its own checksum. Only once all of that holds is it the orphan file that
+    /// `fileOrderPass` leaves alone. The orphan file is left as it is: the fork's kernel finishes
+    /// those deletions at mount. Its entries are written outside the journal, so one can still
+    /// name an inode whose deletion the journal replayed: a free inode is passed over.
+    fn checkOrphanFile(self: *Fs) Error!void {
+        const ino = self.geo.orphan_ino;
         var raw: Block = undefined;
-        const of = try self.load(self.geo.orphan_ino, &raw);
-        if (!try self.allocated(self.geo.orphan_ino) or of.inode.mode == 0) return error.Orphans;
+        const of = try self.load(ino, &raw);
+        if (!try self.allocated(ino) or of.inode.mode == 0) return error.Orphans;
         switch (of.inode.kind()) {
             .file => {},
             .dir, .link, .other => return error.Orphans,
         }
+        if (of.inode.size == 0 or of.inode.size % block_size != 0) return error.Orphans;
+        const blocks = of.inode.size / block_size;
+        if (blocks > orphan_blocks_max) return error.Orphans;
         // The extents are copied out: punching an orphan reads its own into `self.exts`.
         const exts = try self.gpa.dupe(ext4.Extent, try self.extentsOf(&of.inode));
         defer self.gpa.free(exts);
-        var blocks: u64 = 0;
+        var next: u64 = 0;
+        for (exts) |e| {
+            if (e.lblk != next) return error.Orphans;
+            next += e.len;
+        }
+        if (next != blocks) return error.Orphans;
         var ob: Block = undefined;
         for (exts) |e| {
             for (0..e.len) |k| {
-                blocks += 1;
-                if (blocks > orphan_blocks_max) return error.Orphans;
                 const pblk = e.pblk + k;
                 try self.reader.get(pblk, &ob);
                 if (ext4.le32(&ob, ext4.orphan_block_magic_at) != ext4.orphan_block_magic) return error.Orphans;
-                if (self.sums and !meta_csum.orphanBlockOk(self.seed, self.geo.orphan_ino, of.inode.generation, pblk, &ob)) return error.Checksum;
-                for (0..ext4.orphan_block_slots) |slot| {
-                    const ino = ext4.le32(&ob, slot * 4);
-                    if (ino == 0) continue;
-                    if (ino > self.geo.inodes_count) return error.Orphans;
-                    if (self.orphans.contains(ino)) continue;
-                    if (self.orphans.count() >= orphans_max) return error.Orphans;
-                    if (!try self.allocated(ino)) continue;
-                    const f = try self.load(ino, &raw);
-                    if (f.inode.mode == 0) continue;
-                    try self.orphans.put(self.gpa, ino, {});
-                    const from = if (f.inode.links == 0) 0 else f.inode.size / block_size + @intFromBool(f.inode.size % block_size != 0);
-                    switch (f.inode.kind()) {
-                        .file, .dir => try self.punchFrom(&f.inode, from),
-                        .link, .other => {},
-                    }
-                }
+                if (self.sums and !meta_csum.orphanBlockOk(self.seed, ino, of.inode.generation, pblk, &ob)) return error.Checksum;
+            }
+        }
+        self.orphan_file = ino;
+        if (!self.geo.orphan_present) return;
+        for (exts) |e| {
+            for (0..e.len) |k| {
+                try self.reader.get(e.pblk + k, &ob);
+                try self.emptyOrphanBlock(&ob);
+            }
+        }
+    }
+
+    /// Punches the blocks of the files one block of the orphan file names.
+    fn emptyOrphanBlock(self: *Fs, ob: *const Block) Error!void {
+        var raw: Block = undefined;
+        for (0..ext4.orphan_block_slots) |slot| {
+            const ino = ext4.le32(ob, slot * 4);
+            if (ino == 0) continue;
+            if (ino > self.geo.inodes_count) return error.Orphans;
+            if (self.orphans.contains(ino)) continue;
+            if (self.orphans.count() >= orphans_max) return error.Orphans;
+            if (!try self.allocated(ino)) continue;
+            const f = try self.load(ino, &raw);
+            if (f.inode.mode == 0) continue;
+            try self.orphans.put(self.gpa, ino, {});
+            const from = if (f.inode.links == 0) 0 else f.inode.size / block_size + @intFromBool(f.inode.size % block_size != 0);
+            switch (f.inode.kind()) {
+                .file, .dir => try self.punchFrom(&f.inode, from),
+                .link, .other => {},
             }
         }
     }
@@ -408,8 +435,9 @@ pub const Fs = struct {
             for (0..self.geo.ipg) |i| {
                 if (bitmap[i / 8] & (@as(u8, 1) << @intCast(i % 8)) == 0) continue;
                 const ino: u32 = @intCast(gi * self.geo.ipg + i + 1);
-                // The orphan file's blocks hold inode numbers under a checksum, and no token.
-                if (ino == self.geo.orphan_ino) continue;
+                // The orphan file, once checked whole, holds inode numbers under a checksum and no
+                // token: its blocks are not rewritten.
+                if (ino == self.orphan_file) continue;
                 const f = try self.load(ino, &raw);
                 switch (f.inode.kind()) {
                     .file => {},
