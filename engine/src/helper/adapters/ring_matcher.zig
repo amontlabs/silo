@@ -546,7 +546,14 @@ pub const Bridge = struct {
                 self.stats.disk_gaps += 1;
                 // A gap of a transaction names it; one of a block written in place reaches the
                 // next commit, by which the disk holds it.
-                self.lostCommit(if (g.commit != 0) g.commit else self.nextCommit(), false);
+                // A transaction the observer gave up, or passed over to follow the log again, will
+                // never be said applied: it counts as delivered, a gap. Any other gap is of a
+                // block, a structure or a table, in a transaction still to come.
+                const abandoned = g.commit != 0 and switch (g.reason) {
+                    .transaction, .replayed_transaction, .resync => true,
+                    .journal, .metadata_outside_journal, .structure, .name_too_long, .table_full, .evicted, .partial_block, .zeroes_unread => false,
+                };
+                self.lostCommit(if (g.commit != 0) g.commit else self.nextCommit(), abandoned);
             },
         }
     }

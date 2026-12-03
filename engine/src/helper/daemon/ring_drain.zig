@@ -356,8 +356,11 @@ pub const Reader = struct {
     /// With a budget of one slot and a range pinned: whether the next drain looks at the pins.
     retire_turn: [rings]bool = .{ false, false },
     /// The first slot `finishCount` passed over with no pin left to keep it: the tail stays
-    /// before it until `bumpGeneration`, once the guest that may still write it is gone.
+    /// before it until it and every such slot after it are committed, once every pin is let go,
+    /// or until `bumpGeneration`, once the guest that may still write them is gone.
     overflow_pin: [rings]?u64 = .{ null, null },
+    /// The end of the last range passed over with no pin: `overflow_pin` is let go there.
+    overflow_end: [rings]u64 = .{ 0, 0 },
     torn_hook: TornHook = if (@import("builtin").is_test) null else {},
 
     pub fn init(region: Region) LayoutError!Reader {
@@ -519,6 +522,21 @@ pub const Reader = struct {
             }
             pin.committed += 1;
         }
+        // With every pin let go, the slots passed over with none are let go as they are
+        // committed, in order.
+        if (r.pins[ri].len == 0) {
+            while (r.overflow_pin[ri]) |o| {
+                if (o >= r.overflow_end[ri]) {
+                    r.overflow_pin[ri] = null;
+                    break;
+                }
+                if (used >= budget) break;
+                used += 1;
+                r.stats.probes += 1;
+                if (!r.isCommitted(region, ri, o)) break;
+                r.overflow_pin[ri] = o + 1;
+            }
+        }
         return used;
     }
 
@@ -544,7 +562,14 @@ pub const Reader = struct {
         const slots: u64 = if (staged) |st| 1 + st.pieces else 1;
         const from: u64 = if (staged) |st| st.seq else r.cursor[ri];
         r.overflow_pin[ri] = if (r.overflow_pin[ri]) |o| @min(o, from) else from;
-        if (staged) |st| r.carryDrops(ri, &st.rec, @fromBackingInt(@intCast(ri)));
+        r.overflow_end[ri] = @max(r.overflow_end[ri], from + slots);
+        if (staged) |st| {
+            r.carryDrops(ri, &st.rec, @fromBackingInt(@intCast(ri)));
+        } else {
+            // A header never read, whose drops no pin will recover: at least one more.
+            r.carried_more[ri] = true;
+            r.stats.gaps_more += 1;
+        }
         r.stats.evicted += 1;
         r.stats.evicted_slots += slots;
         r.passed_over[ri] += slots;
@@ -700,6 +725,7 @@ pub const Reader = struct {
             storeRelease(region, at, (head & 0x00ff_ffff_ffff_ffff) | (@as(u64, r.generation) << 56));
             r.pins[ri] = .{};
             r.overflow_pin[ri] = null;
+            r.overflow_end[ri] = 0;
             r.publish(region, ri);
         }
         return r.generation;
@@ -1459,8 +1485,10 @@ test "with no pin left, the end of a count reads on past a hole, counts it once 
     const loss = reader.finishCount(&buf, seen.sink());
     try testing.expectEqual(@as(usize, 1), seen.len);
     try testing.expectEqual(@as(u32, 9), seen.records[0].pid);
-    // Slot 64 is said once, by the record after it.
+    // Slot 64 is said once, by the record after it, as at least one record: its header was
+    // never read, and the drops it may carry with it.
     try testing.expectEqual(@as(u64, 1), seen.records[0].passed_over_before);
+    try testing.expect(seen.records[0].gap_more);
     try testing.expectEqual(@as(u64, 0), loss[1].records);
     try testing.expectEqual(@as(u64, pins_cap + 2), reader.cursor[1]);
     try testing.expectEqual(@as(?u64, pins_cap), reader.overflow_pin[1]);
@@ -1476,7 +1504,16 @@ test "with no pin left, the end of a count reads on past a hole, counts it once 
     try testing.expectEqual(@as(usize, 0), reader.pins[1].len);
     try testing.expectEqual(@as(u64, pins_cap), rd(u64, &buf, ring_ctl_off + ring_ctl_size + tail_off));
     try testing.expectEqual(@as(usize, 1), seen.len);
-    // Once the old guest is gone, the tail moves to the cursor.
+    // The restore was refused and the old guest goes on: its paused vCPU commits slot 64 late.
+    // The slot is let go and the tail moves on.
+    var late64: [rec_size]u8 = @splat(0);
+    wr(u16, &late64, 8, @backingInt(Kind.write));
+    p.put(1, pins_cap, &late64);
+    _ = reader.drain(&buf, .file, 4, seen.sink());
+    try testing.expectEqual(@as(?u64, null), reader.overflow_pin[1]);
+    try testing.expectEqual(@as(u64, pins_cap + 2), rd(u64, &buf, ring_ctl_off + ring_ctl_size + tail_off));
+    try testing.expectEqual(@as(usize, 1), seen.len);
+    // A later restore's `bumpGeneration` finds nothing kept.
     _ = reader.bumpGeneration(&buf);
     try testing.expectEqual(@as(?u64, null), reader.overflow_pin[1]);
     try testing.expectEqual(@as(u64, pins_cap + 2), rd(u64, &buf, ring_ctl_off + ring_ctl_size + tail_off));

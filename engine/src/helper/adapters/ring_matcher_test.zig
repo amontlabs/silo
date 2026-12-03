@@ -957,3 +957,23 @@ test "a gap of no commit applied never makes a commit delivered" {
     r.b.flushFacts();
     try testing.expectEqual(@as(types.Tid, 6), (try r.m.counts.infoConst(0)).delivered);
 }
+
+test "a transaction the observer gave up is delivered as a gap, and a restore at it goes on" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    const moment: types.Moment = .{ .count = 0, .kernel = 0, .kernel_at_line = 0, .commit = 0, .boundary = 0 };
+    try r.m.checkpoint(moment);
+    r.b.onDiskEvent(.{ .commit = 3 });
+    r.b.flushFacts();
+    // A block of a table, in a transaction still to come: delivered stays at 3.
+    r.b.onDiskEvent(.{ .gap = .{ .reason = .table_full, .commit = 4 } });
+    r.b.flushFacts();
+    try testing.expectEqual(@as(types.Tid, 3), (try r.m.counts.infoConst(0)).delivered);
+    // Transaction 4 refused and given up: no commit of it will come.
+    r.b.onDiskEvent(.{ .gap = .{ .reason = .transaction, .commit = 4 } });
+    r.b.flushFacts();
+    try testing.expect(r.m.counts.diskGapUpTo(0, 4));
+    try testing.expectEqual(@as(types.Tid, 4), (try r.m.counts.infoConst(0)).delivered);
+    _ = try r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, 4);
+}
