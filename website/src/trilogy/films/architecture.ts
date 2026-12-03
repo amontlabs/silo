@@ -1,4 +1,4 @@
-import { createArchitectureStage } from '../sculpture/architecture';
+import { createArchitectureSculpture, createArchitectureStage } from '../sculpture/architecture';
 import type { FilmModule, SceneMeta, StageEngineApi, SubtitleCue, TimelineData } from '../types';
 
 export const ARCHITECTURE_TIMELINE: TimelineData = {
@@ -644,6 +644,7 @@ export const architectureFilm: FilmModule = {
   previewTime: 35.0,
   idleAnimated: true,
   createStage: createArchitectureStage,
+  createSculpture: createArchitectureSculpture,
   poster(host: HTMLElement, E: StageEngineApi) {
     host.innerHTML = `
       <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px;">

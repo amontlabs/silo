@@ -17,6 +17,8 @@ export interface TextOptions {
   face?: 'mono' | 'sans';
   /** Paper halo so a label reads over points and lines. */
   halo?: boolean;
+  /** Optional continuous ambient clock for caret blink while timeline time `t` is paused. */
+  blinkT?: number;
 }
 
 /**
@@ -159,7 +161,7 @@ export class Painter {
     this.text(str.slice(0, n), x, y, o);
     if (n < str.length) {
       const w = this.measure(str.slice(0, n), o.size ?? 22, o.weight ?? 400);
-      const blink = Math.floor((t - t0) * 4) % 2 === 0 ? 1 : 0.35;
+      const blink = Math.floor(((o.blinkT ?? t) - t0) * 4) % 2 === 0 ? 1 : 0.35;
       this.fill(o.color ?? this.pal.ink, (o.alpha ?? 1) * blink);
       const h = (o.size ?? 22) * 0.62;
       this.ctx.fillRect(x + w + 2, y - h / 2, (o.size ?? 22) * 0.5, h);

@@ -1,9 +1,21 @@
 import type { StageCanvasController, StageCanvasOptions, StagePointer } from '../types';
-import { paintPointerField, reactSwarmToPointer } from './interactive';
+import { SwarmPointerState, paintPointerField, reactSwarmToPointer } from './interactive';
 import { Flex } from './membrane';
 import { DEG, TAU, bump, clamp, click, eIO, eO, hash01, lerp, seat, seg, smooth, win, type Pt } from './math';
 import { Painter, type TextOptions } from './paint';
-import { createSculptureStage, type SculptureFilm } from './stage';
+import {
+  createSculptureStage,
+  type CollarSnap,
+  type DrawPassOptions,
+  type EngineSnap,
+  type LaunchTarget,
+  type MemSnap,
+  type PosterChromeState,
+  type PosterMeta,
+  type SculptureFilm,
+  type SculpturePose,
+  type SwarmSnap,
+} from './stage';
 import { NP, SwarmClock, evalSwarm, makeSeeds, type SwarmFrame, type SwarmSeeds } from './swarm';
 import { MARK, arcAngles, css, mix, strokeOf, type RGB } from './tokens';
 
@@ -374,6 +386,15 @@ export class ArchitectureSculpture implements SculptureFilm {
   private readonly srcTarget: Pt[];
   private readonly srcScatter: Pt[];
   private calm = 1;
+  private launchedFromPoster = false;
+  private liveT = 0;
+  private livePhiOffset = 0;
+  private livePrimaryPhiOffset = 0;
+  private lastAmbientDelta = 0;
+  private lastMode: 'poster' | 'film' = 'poster';
+  private lastT = 0;
+  private lastMotionT = 0;
+  private readonly ones = new Float32Array(NP).fill(1);
 
   constructor(private readonly options: ArchitectureOptions) {
     const rank = this.seedsA.rank;
@@ -391,6 +412,37 @@ export class ArchitectureSculpture implements SculptureFilm {
 
   setCalm(reduced: boolean) {
     this.calm = reduced ? 0.6 : 1;
+  }
+
+  setLaunchedFromPoster(live: boolean) {
+    this.launchedFromPoster = live;
+  }
+
+  private isPrimaryFrozen(t: number) {
+    for (const [a, b] of FREEZES) if (t >= a && t <= b) return true;
+    return false;
+  }
+
+  private stepLiveMotion(t: number, motionT?: number) {
+    const m = motionT ?? t;
+    this.liveT = m;
+    if (this.options.exportMode) {
+      this.livePhiOffset = 0;
+      this.livePrimaryPhiOffset = 0;
+      this.lastAmbientDelta = 0;
+      return;
+    }
+    const amb = Math.max(0, m - t);
+    if (amb + 1e-6 < this.lastAmbientDelta) {
+      this.livePhiOffset = 0;
+      this.livePrimaryPhiOffset = 0;
+    } else if (amb > this.lastAmbientDelta) {
+      const dAmb = Math.min(0.1, amb - this.lastAmbientDelta);
+      const step = dAmb * energy(t) * this.calm;
+      this.livePhiOffset += step;
+      if (!this.isPrimaryFrozen(t)) this.livePrimaryPhiOffset += step;
+    }
+    this.lastAmbientDelta = amb;
   }
 
   // ---------- clocks and layouts ----------
@@ -458,7 +510,7 @@ export class ArchitectureSculpture implements SculptureFilm {
     const mV = this.mem[0];
     mV.on = true;
     mV.set(gV);
-    const s0 = TAU * eIO(seg(t, 0, 1.1));
+    const s0 = this.launchedFromPoster ? TAU : TAU * eIO(seg(t, 0, 1.1));
     mV.start = -Math.PI / 2 - s0 / 2;
     mV.sweep = s0;
     // The paper moat reaches out to the helper: nothing of the outside touches either ring.
@@ -481,7 +533,7 @@ export class ArchitectureSculpture implements SculptureFilm {
     const tint = seg(t, 0.5, 1.5) * (1 - 0.55 * seg(t, 5.51, 6.58)) * (1 - seg(t, 20.09, 21.41));
     A.base = tint > 0.001 ? mix(pal.ink, pal.bad, 0.55 * tint) : null;
     A.alpha =
-      seg(t, 0, 0.8) *
+      (this.launchedFromPoster ? 1 : seg(t, 0, 0.8)) *
       (1 - 0.55 * win(t, FREEZES[0][0], FREEZES[0][0] + 0.15, FREEZES[0][1] - 0.05, FREEZES[0][1] + 0.4)) *
       (1 - 0.6 * win(t, FREEZES[1][0], FREEZES[1][0] + 0.15, FREEZES[1][1] - 0.05, FREEZES[1][1] + 0.4)) *
       (1 - seg(t, GLIDE0 + 0.1, GLIDE0 + 0.5));
@@ -489,7 +541,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       cx: gV.x,
       cy: gV.y,
       R: gV.R,
-      phi: this.phi(t),
+      phi: this.phi(t) + this.livePrimaryPhiOffset,
       phase: 0,
       flow: this.flow(t),
       lim: 0.965,
@@ -536,7 +588,7 @@ export class ArchitectureSculpture implements SculptureFilm {
         cx: g.x,
         cy: g.y,
         R: g.R * lerp(0.35, 1, eO(seg(t, t0 + 0.1, t0 + 1.0))),
-        phi: this.clock.at(t) * this.calm + phOff,
+        phi: this.clock.at(t) * this.calm + this.livePhiOffset + phOff,
         phase: 1.3 + phOff,
         flow: this.flow(t),
         lim: 0.94,
@@ -653,14 +705,20 @@ export class ArchitectureSculpture implements SculptureFilm {
   // =====================================================================================
   // Drawing
   // =====================================================================================
-  draw(P: Painter, t: number, fieldImg: HTMLCanvasElement | null) {
+  draw(P: Painter, t: number, fieldImg: HTMLCanvasElement | null, motionT?: number, opts?: DrawPassOptions) {
     t = clamp(t, 0, END + 2);
+    this.lastMode = 'film';
+    this.lastT = t;
+    this.lastMotionT = motionT ?? t;
+    this.stepLiveMotion(t, motionT);
     this.compose(t, P.pal);
-    this.paintField(P, fieldImg, seg(t, 0, 0.8) * (1 - seg(t, GLIDE0 + 0.15, GLIDE1)));
-    this.paintSwarms(P);
-    this.paintMembranes(P);
-    this.paintHelper(P, t);
-    this.paintEngine(P, t);
+    if (!opts?.skipHero) {
+      this.paintField(P, fieldImg, (this.launchedFromPoster ? 1 : seg(t, 0, 0.8)) * (1 - seg(t, GLIDE0 + 0.15, GLIDE1)));
+      this.paintSwarms(P);
+      this.paintMembranes(P);
+      this.paintHelper(P, t);
+      this.paintEngine(P, t);
+    }
     this.frontUid(P, t);
     this.frontProofs(P, t);
     this.frontSeparation(P, t);
@@ -793,7 +851,7 @@ export class ArchitectureSculpture implements SculptureFilm {
 
   private paintHelper(P: Painter, t: number) {
     const g = this.helperGeo(t);
-    const s = TAU * eIO(seg(t, 0.3, 1.4));
+    const s = this.launchedFromPoster ? TAU : TAU * eIO(seg(t, 0.3, 1.4));
     if (s <= 1e-3) return;
     const gap = this.helperGap(t);
     let start = gap > 1e-4 ? HGAP_C + gap / 2 : -Math.PI / 2 - s / 2;
@@ -856,8 +914,8 @@ export class ArchitectureSculpture implements SculptureFilm {
       c.arc(g.x, g.y, g.R - 8 * dbl, start, start + st.sweep);
       c.stroke();
       // the single thread turns round at an even pace, always just inside the second hairline,
-      // and fades with the square of the double, so it leaves ahead of the hairline
-      const ang = -Math.PI / 2 + t * 52 * DEG * this.calm;
+      // and fades with the square of the double, so it leaves ahead of the hairline (stays alive while paused)
+      const ang = -Math.PI / 2 + this.liveT * 52 * DEG * this.calm;
       const sa = st.alpha * dbl * dbl * seg(t, 139.62, 140.25) * (t > GLIDE0 ? 1 - seg(t, GLIDE0, GLIDE0 + FOLD) : 1);
       P.stroke(pal.ink, 0.8 * sa, P.BW);
       const r1 = g.R - 8 * dbl - 9;
@@ -964,7 +1022,7 @@ export class ArchitectureSculpture implements SculptureFilm {
 
   // ---------- the computer's name at its inner top ----------
   private frontUid(P: Painter, t: number) {
-    const a = seg(t, 0.5, 1.1) * (1 - seg(t, 53.0, 53.6));
+    const a = (this.launchedFromPoster ? 1 : seg(t, 0.5, 1.1)) * (1 - seg(t, 53.0, 53.6));
     if (a <= 0) return;
     const g = this.vmGeo(t);
     this.lbl(P, 'main', g.x, g.y - g.R + 38, a, { align: 'center', color: mix(P.pal.muted, P.pal.bad, 0.5 * win(t, 0.5, 1.5, 5.4, 6.58)) });
@@ -1513,7 +1571,7 @@ export class ArchitectureSculpture implements SculptureFilm {
         const x = lerp(LANE_END, xm - 40, eIO(ru));
         this.bead(P, x, y, 3.8, pal.ink, sa);
         for (let k = 0; k < 3; k++) {
-          const ang = t * 5 + (k * TAU) / 3;
+          const ang = this.liveT * 5 + (k * TAU) / 3;
           const caught = x < COMB_X + 10;
           const sx = caught ? COMB_X + 12 + k * 3 : x + Math.cos(ang) * 9;
           const sy = caught ? y - 6 + k * 6 : y + Math.sin(ang) * 9;
@@ -1626,7 +1684,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       c.stroke();
       this.lbl(P, 'gap', NOTCH_X, TRACK_Y + 34, ka * seg(t, 124.17, 124.51), { align: 'center', color: pal.accentInk });
       // a report bead orbits the ring before it is sent
-      const orbit = t * 2.2;
+      const orbit = this.liveT * 2.2;
       this.bead(P, KRING.x + Math.cos(orbit) * KRING.R, KRING.y + Math.sin(orbit) * KRING.R, 2.6, pal.ink, ka * seg(t, 113.81, 114.32));
       const speed = 300;
       for (let k = 0; k < 22; k++) {
@@ -1840,7 +1898,7 @@ export class ArchitectureSculpture implements SculptureFilm {
         head = k;
         const y = SPINE_Y0 + k * SPINE_PITCH;
         const len = (12 + 14 * hash01(k + 400)) * cu;
-        const breathe = 0.75 + 0.25 * Math.sin(t * 1.1 - k * 0.75);
+        const breathe = 0.75 + 0.25 * Math.sin(this.liveT * 1.1 - k * 0.75);
         P.stroke(pal.ink, 0.6 * sa * breathe, P.HW);
         P.line(SPINE_X, y, SPINE_X + len, y);
         if (k > 0) {
@@ -2092,7 +2150,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       c.setLineDash([]);
       this.lbl(P, 'recipe.toml', bx0, by0 - 26, ra);
       for (let j = 0; j < 4; j++) {
-        P.typeText(STANZA[j], STANZA_X, STANZA_Y[j], STANZA_T[j], 60, t, { size: 17, color: pal.ink, alpha: ra * 0.9 });
+        P.typeText(STANZA[j], STANZA_X, STANZA_Y[j], STANZA_T[j], 60, t, { size: 17, color: pal.ink, alpha: ra * 0.9, blinkT: this.liveT });
       }
       const su = seg(t, 212.2, 213.9);
       if (su > 0 && su < 1) {
@@ -2321,10 +2379,383 @@ export class ArchitectureSculpture implements SculptureFilm {
   }
 
   // =====================================================================================
+  // Morph & launch hooks: shared pose capture, parametric poster chrome, and live targets.
+  // =====================================================================================
+  capturePose(): SculpturePose {
+    const snapMem = (m: MemBuf): MemSnap | null =>
+      m.on && m.alpha > 0.003 && m.sweep > 1e-3
+        ? {
+            x: m.x,
+            y: m.y,
+            R: m.R,
+            alpha: m.alpha,
+            sweep: m.sweep,
+            start: m.start,
+            lw: m.lw,
+            round: m.round,
+            color: m.color,
+          }
+        : null;
+    const snapSwarm = (s: SwarmBuf): SwarmSnap | null =>
+      s.on && s.alpha > 0.003
+        ? {
+            x: s.x,
+            y: s.y,
+            size: s.size,
+            alpha: s.alpha,
+            uniform: 0,
+            sn: s.seeds.sn,
+            baseColor: s.base,
+          }
+        : null;
+
+    const isPoster = this.lastMode === 'poster';
+    const t = this.lastT;
+    const sway = 1.6 * Math.sin(this.lastMotionT * 0.8) * this.calm;
+
+    let collar: CollarSnap | null = null;
+    if (isPoster) {
+      collar = { x: PV.x, y: PV.y, R: PH, alpha: 0.62, sweep: TAU, start: 0, ticks: 1 };
+    } else {
+      const gH = this.helperGeo(t);
+      const s = this.launchedFromPoster ? TAU : TAU * eIO(seg(t, 0.3, 1.4));
+      if (s > 1e-3) {
+        const gap = this.helperGap(t);
+        let start = gap > 1e-4 ? HGAP_C + gap / 2 : -Math.PI / 2 - s / 2;
+        let sweep = gap > 1e-4 ? TAU - gap : s;
+        let alpha = 0.62;
+        let lw = 0;
+        let ticks = 0.18 * (1 - seg(t, GLIDE0, GLIDE0 + FOLD)) * (t > T_S6[0] ? 1 - seg(t, T_S6[0], T_S6[0] + 0.8) : 1);
+        let round = false;
+        if (t >= GLIDE0 + FOLD) {
+          const open = eIO(seg(t, OPEN0, OPEN1));
+          const sg = eIO(seg(t, STROKE0, STROKE1));
+          [start, sweep] = arcAngles(MARK[1], open, ROT_SIGN[1] * markRot(t));
+          lw = lerp(0, strokeOf(K_MARK), sg);
+          alpha = lerp(0.62, 1, sg);
+          ticks = 0;
+          round = open > 0.001;
+        }
+        collar = { x: gH.x, y: gH.y, R: gH.R, alpha, sweep, start, ticks, lw, round };
+      }
+    }
+
+    let engine: EngineSnap | null = null;
+    if (!isPoster) {
+      const st = this.engineState(t);
+      if (st.alpha > 0.003 && st.sweep > 1e-3) {
+        const gE = this.engineGeo(t);
+        const dbl = this.engineDouble(t);
+        const handAngle = -Math.PI / 2 + this.liveT * 52 * DEG * this.calm;
+        if (t >= GLIDE0 + FOLD) {
+          const open = eIO(seg(t, OPEN0, OPEN1));
+          const sg = eIO(seg(t, STROKE0, STROKE1));
+          const [a0, sw] = arcAngles(MARK[2], open, ROT_SIGN[2] * markRot(t));
+          engine = {
+            x: gE.x,
+            y: gE.y,
+            R: gE.R,
+            alpha: 1,
+            sweep: sw,
+            start: a0,
+            dbl: 0,
+            handAlpha: 0,
+            handAngle,
+            lw: lerp(0, strokeOf(K_MARK), sg),
+            round: open > 0.001,
+          };
+        } else {
+          const handAlpha = st.alpha * dbl * dbl * seg(t, 139.62, 140.25) * (t > GLIDE0 ? 1 - seg(t, GLIDE0, GLIDE0 + FOLD) : 1);
+          engine = {
+            x: gE.x,
+            y: gE.y,
+            R: gE.R,
+            alpha: 0.86 * st.alpha,
+            sweep: st.sweep,
+            start: -Math.PI / 2 - st.sweep / 2,
+            dbl,
+            handAlpha,
+            handAngle,
+          };
+        }
+      }
+    }
+
+    const m0 = this.mem[0];
+    return {
+      kind: this.lastMode,
+      mem: snapMem(m0),
+      extraMems: [snapMem(this.mem[1]), snapMem(this.mem[2])],
+      collar,
+      engine,
+      label: isPoster
+        ? { text: 'main', x: PV.x, y: PV.y - PV.R + 40, alpha: 1 }
+        : t < 53.6
+          ? { text: 'main', x: m0.x, y: m0.y - m0.R + 38, alpha: 1 }
+          : null,
+      swarm: snapSwarm(this.sw[0]),
+      extraSwarms: [snapSwarm(this.sw[1]), snapSwarm(this.sw[2])],
+      amber: isPoster ? { x: PZ.x + sway, y: PZ.y, r: AMBER_R, alpha: 1 } : null,
+      fieldAlpha: isPoster ? 1 : (this.launchedFromPoster ? 1 : seg(t, 0, 0.8)) * (1 - seg(t, GLIDE0 + 0.15, GLIDE1)),
+      moats: this.moats.map((m) => ({ ...m })),
+    };
+  }
+
+  evalPosterPose(motionT: number, outX: Float32Array, outY: Float32Array): PosterMeta {
+    const m = motionT;
+    const sway = 1.6 * Math.sin(m * 0.8) * this.calm;
+    evalSwarm(
+      this.seedsA,
+      {
+        cx: PV.x,
+        cy: PV.y,
+        R: PV.R,
+        phi: m * 0.56 * this.calm,
+        phase: 0,
+        flow: 0.062,
+        lim: 0.965,
+        band: 0.075,
+        stretch: 1,
+      },
+      outX,
+      outY,
+    );
+    return {
+      mem: { ...PV },
+      collar: { R: PH, ticks: 1, alpha: 0.62 },
+      amber: { x: PZ.x + sway, y: PZ.y, r: AMBER_R },
+      label: { text: 'main', yOff: 40 },
+      primaryMoatR: PH + 18,
+      extraMoats: [{ x: PZ.x, y: PZ.y, r: PZ.R + 20, a: 1 }],
+      seeds: this.seedsA,
+      controlPt: { x: PZ.x, y: PZ.y },
+    };
+  }
+
+  evalLaunchTarget(t: number, motionT: number, outX: Float32Array, outY: Float32Array): LaunchTarget {
+    this.stepLiveMotion(t, motionT);
+    const gV = this.vmGeo(t);
+    const gH = this.helperGeo(t);
+    evalSwarm(
+      this.seedsA,
+      {
+        cx: gV.x,
+        cy: gV.y,
+        R: gV.R,
+        phi: this.phi(t) + this.livePrimaryPhiOffset,
+        phase: 0,
+        flow: this.flow(t),
+        lim: 0.965,
+        band: 0.075,
+        stretch: 1,
+      },
+      outX,
+      outY,
+    );
+    return {
+      mem: { x: gV.x, y: gV.y, R: gV.R, alpha: 1, sweep: TAU, start: 0 },
+      collar: { x: gH.x, y: gH.y, R: gH.R, alpha: 0.62, sweep: TAU, start: 0, ticks: 0.18 },
+      label: { text: 'main', x: gV.x, y: gV.y - gV.R + 38, alpha: 1 },
+      swarmSize: this.ones,
+      swarmAlpha: 1,
+      seeds: this.seedsA,
+      fieldAlpha: 1,
+      moats: [{ x: gV.x, y: gV.y, r: Math.max(gV.R + 22, gH.R + 18), a: 1 }],
+    };
+  }
+
+  drawPosterChrome(P: Painter, motionT: number, st: PosterChromeState) {
+    const p = clamp(st.progress);
+    if (p <= 0.003) return;
+    const pal = P.pal;
+    const c = P.ctx;
+    const m = motionT;
+    const geo = st.geo;
+    const collarR = geo.R + (PH - PV.R);
+    const focus = st.controlFocus;
+    const drift = (1 - p) * (st.dir === 'out' ? 26 : -24);
+
+    // the helper: rigid, with its vernier, whatever the swarm does
+    if (!st.skipCollar) {
+      const sw = TAU * eIO(seg(p, 0, 0.86));
+      this.collar(P, { x: geo.x, y: geo.y, R: collarR }, 0.62 * p, {
+        start: -Math.PI / 2 - sw / 2,
+        sweep: sw,
+        ticks: p,
+      });
+    }
+    this.radialLbl(P, 'helper', geo, 135 * DEG, collarR + 22, 0.85 * p);
+
+    // upper edge: gvproxy, the TLS prism and a key that only exists outside
+    const U0 = polar(geo, -26 * DEG, collarR);
+    const prismX = P_PRISM.x + drift;
+    const apiX = P_API.x + drift;
+    const prL = { x: prismX - 40, y: P_PRISM.y };
+    const prR = { x: prismX + 40, y: P_PRISM.y };
+    P.stroke(pal.ink, 0.5 * p, P.HW);
+    P.line(U0.x, U0.y, lerp(U0.x, prL.x, p), lerp(U0.y, prL.y, p));
+    P.line(prR.x, prR.y, lerp(prR.x, apiX - 8, p), P_API.y);
+    c.setLineDash([2, 4]);
+    P.stroke(pal.ink, 0.4 * p, P.HW);
+    P.line(prL.x, prL.y, prR.x, prR.y);
+    c.setLineDash([]);
+    P.stroke(pal.ink, 0.7 * p, P.HW * 1.1);
+    this.diamond(P, prismX, P_PRISM.y, 40 * lerp(0.75, 1, p), 34 * lerp(0.75, 1, p), eO(seg(p, 0.08, 0.92)));
+    this.node(P, apiX, P_API.y, 5, pal.muted, 0.9 * p);
+    this.lbl(P, 'api.anthropic.com', apiX + 16, P_API.y, 0.85 * p);
+    this.lbl(P, 'gvproxy', U0.x + 34, U0.y + 26, 0.72 * p, { size: 18 });
+    // a probe at the host network, refused
+    const stX = 1040 + drift;
+    const denom = Math.max(1, prL.x - U0.x);
+    const st0 = { x: stX, y: lerp(U0.y, prL.y, clamp((stX - U0.x) / denom, 0, 1)) };
+    c.setLineDash([2.5, 5]);
+    P.stroke(pal.wire, 0.5 * p, P.HW);
+    P.line(st0.x, st0.y - 4, st0.x, 272);
+    c.setLineDash([]);
+    this.bar(P, st0.x, 266, Math.PI / 2, 9 * p, pal.bad, 0.85 * p);
+    this.lbl(P, '192.168.64.1', st0.x, 244, 0.68 * p, { align: 'center', size: 18 });
+    // the placeholder leaves the VM, becomes the key at the rim, and is read only in the prism
+    const cyc = (m * 0.14) % 1;
+    const inner = polar(geo, -26 * DEG, geo.R - 30);
+    const tokA = seg(cyc, 0.02, 0.1) * (1 - seg(cyc, 0.86, 0.96)) * p;
+    if (tokA > 0.01) {
+      let x: number;
+      let y: number;
+      let swapped = false;
+      if (cyc < 0.28) {
+        const u = eIO(seg(cyc, 0.02, 0.28));
+        x = lerp(inner.x, U0.x, u);
+        y = lerp(inner.y, U0.y, u);
+      } else if (cyc < 0.84) {
+        const u = eIO(seg(cyc, 0.32, 0.84));
+        x = lerp(U0.x, apiX - 10, u);
+        y = lerp(U0.y, P_API.y, u);
+        swapped = cyc > 0.3;
+      } else {
+        x = apiX - 10;
+        y = P_API.y;
+        swapped = true;
+      }
+      if (swapped) this.bead(P, x, y, 4.4, pal.accent, tokA);
+      else {
+        P.stroke(pal.ink, tokA, P.HW * 1.2);
+        P.circle(x, y, 4.2);
+      }
+      const sw = seg(cyc, 0.28, 0.32) * (1 - seg(cyc, 0.36, 0.5)) * p;
+      if (sw > 0.01) {
+        P.stroke(pal.accent, 0.7 * sw, P.HW);
+        P.circle(U0.x, U0.y, 8 + 16 * (1 - sw));
+      }
+      const ok = seg(cyc, 0.82, 0.86) * (1 - seg(cyc, 0.9, 0.99)) * p;
+      if (ok > 0.01) {
+        P.stroke(pal.ok, 0.8 * ok, P.HW);
+        P.circle(apiX, P_API.y, 5 + 9 * (1 - ok));
+      }
+    }
+
+    // lower edge: virtio-blk into the journal, its checkpoints and a 0 B copy-on-write fork
+    const L0 = polar(geo, 26 * DEG, collarR);
+    const railY = L0.y;
+    const railEnd = 1330 + drift;
+    P.stroke(pal.ink, 0.5 * p, P.HW);
+    P.line(L0.x, railY, lerp(L0.x, railEnd, p), railY);
+    this.lbl(P, 'virtio-blk', L0.x + 22, railY + 26, 0.72 * p, { size: 18 });
+    for (let k = 0; k < 9; k++) {
+      const x = 1060 + k * 30 + drift;
+      const breathe = 0.75 + 0.25 * Math.sin(m * 0.9 - k * 0.6);
+      const tall = k === 3 || k === 7;
+      P.stroke(pal.ink, (tall ? 0.85 : 0.38) * breathe * p, tall ? P.BW : P.HW);
+      P.line(x, railY - (tall ? 12 : 6) * p, x, railY + (tall ? 12 : 6) * p);
+    }
+    this.lbl(P, 'ck-01', 1150 + drift, railY - 30, 0.75 * p, { align: 'center', size: 18 });
+    this.lbl(P, 'ck-02', 1270 + drift, railY - 30, 0.75 * p, { align: 'center', size: 18 });
+    c.setLineDash([2, 5]);
+    P.stroke(pal.ink, 0.3 * p, P.HW);
+    c.beginPath();
+    c.ellipse(1210 + drift, railY + 14, 60 * lerp(0.7, 1, p), 34 * lerp(0.7, 1, p), 0, 0, Math.PI);
+    c.stroke();
+    c.setLineDash([]);
+    this.lbl(P, '0 B', 1210 + drift, railY + 66, 0.6 * p, { align: 'center', size: 18 });
+
+    // the Zig core: detached, empty inside, linked to the helper only by its epoch
+    const zR = PZ.R * lerp(0.58, 1, eO(p));
+    const zX = PZ.x + drift * 0.4;
+    const ex0 = geo.x + collarR + 6;
+    const ex1 = zX - zR - 6;
+    if (ex1 > ex0 + 4) {
+      if (focus > 0.02) {
+        P.stroke(pal.accent, (0.35 + 0.5 * focus) * p, P.HW * (1 + 0.4 * focus));
+        P.line(ex0, PZ.y, ex1, PZ.y);
+      }
+      c.setLineDash([3, 6]);
+      P.stroke(pal.wire, 0.6 * (1 - focus) * p, P.HW);
+      P.line(ex0, PZ.y, ex1, PZ.y);
+      c.setLineDash([]);
+      this.lbl(P, 'epoch 4', (ex0 + ex1) / 2, PZ.y - 24, 0.8 * p, {
+        align: 'center',
+        color: mix(pal.muted, pal.accentInk, 0.4 + 0.6 * focus),
+      });
+    }
+    P.stroke(pal.ink, 0.86 * p, P.HW * 1.2);
+    P.circle(zX, PZ.y, zR);
+    P.stroke(pal.ink, 0.6 * p, P.HW);
+    P.circle(zX, PZ.y, Math.max(4, zR - 8));
+    // its own detent: an amber bead seated on a precision rail inside
+    P.stroke(pal.ink, 0.5 * p, P.HW);
+    P.line(zX - 30 * p, PZ.y, zX + 30 * p, PZ.y);
+    this.detent(P, zX, PZ.y, Math.PI / 2, 13 * p, 0.7 * p);
+    if (focus > 0.02) {
+      P.stroke(pal.accent, 0.55 * focus * p, P.HW * 1.1);
+      P.circle(zX, PZ.y, zR + 12 + 3 * Math.sin(m * 3.2) * focus);
+    }
+    this.lbl(P, 'Zig core', zX, PZ.y + zR + 30, 0.9 * p, { align: 'center', color: pal.ink });
+
+    // the hash-chained record beside it
+    const spineX = P_SPINE + drift;
+    if (spineX - 4 > zX + zR + 6) {
+      P.stroke(pal.ink, 0.45 * p, P.HW);
+      P.line(zX + zR + 6, PZ.y, spineX - 4, PZ.y);
+    }
+    const top = 340;
+    const bot = 600;
+    const gr = c.createLinearGradient(0, top, 0, bot);
+    gr.addColorStop(0, css(pal.ink, 0));
+    gr.addColorStop(0.15, css(pal.ink, 0.45 * p));
+    gr.addColorStop(0.85, css(pal.ink, 0.45 * p));
+    gr.addColorStop(1, css(pal.ink, 0));
+    c.globalAlpha = 1;
+    c.strokeStyle = gr;
+    c.lineWidth = P.HW;
+    P.line(spineX, top, spineX, bot);
+    for (let k = 0; k < 10; k++) {
+      const y = 362 + k * 24;
+      const breathe = 0.72 + 0.28 * Math.sin(m * 1.1 - k * 0.75);
+      P.stroke(pal.ink, 0.55 * breathe * p, P.HW);
+      P.line(spineX, y, spineX + (10 + 14 * hash01(k + 400)) * p, y);
+      if (k > 0) {
+        P.stroke(pal.ink, 0.18 * p, P.HW);
+        c.beginPath();
+        c.arc(spineX - 1, y - 12, 8, Math.PI / 2, (3 * Math.PI) / 2);
+        c.stroke();
+      }
+    }
+    this.lbl(P, 'record', spineX, top - 18, 0.75 * p, { align: 'center' });
+  }
+
+  // =====================================================================================
   // The idle poster: the VM inside its helper collar, its two edges to the right, and the
   // detached Zig core keeping the record, all in gentle motion and answering the pointer.
   // =====================================================================================
-  drawPoster(P: Painter, motionT: number, fieldImg: HTMLCanvasElement | null, pointer?: StagePointer | null) {
+  drawPoster(
+    P: Painter,
+    motionT: number,
+    fieldImg: HTMLCanvasElement | null,
+    pointer?: StagePointer | null,
+    pointerState?: SwarmPointerState | null,
+  ) {
+    this.lastMode = 'poster';
+    this.launchedFromPoster = false;
+    this.lastMotionT = motionT;
     const pal = P.pal;
     const c = P.ctx;
     const m = motionT;
@@ -2347,7 +2778,6 @@ export class ArchitectureSculpture implements SculptureFilm {
     const la = -26 * DEG;
     if (lean > 0.004) {
       mem.flex.bulges.push({ a: la, w: 0.2, amp: 4.4 * lean });
-      mem.flex.ripples.push({ a: la, t0: n * period + 1.9, amp: 2.6 * ambient, d: 5, w: 15 });
     }
 
     const s = this.sw[0];
@@ -2371,7 +2801,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       offset: (a) => mem.flex.at(a),
     };
     evalSwarm(s.seeds, s.frame, s.x, s.y);
-    const rxn = reactSwarmToPointer(PV.x, PV.y, PV.R, s.x, s.y, s.seeds, mem.flex, pointer, { x: PZ.x, y: PZ.y });
+    const rxn = reactSwarmToPointer(PV.x, PV.y, PV.R, s.x, s.y, s.seeds, mem.flex, pointer, { x: PZ.x, y: PZ.y }, NP, pointerState);
     const focus = rxn.controlFocus;
 
     this.moats.push({ x: PV.x, y: PV.y, r: PH + 18, a: 1 });
@@ -2387,95 +2817,14 @@ export class ArchitectureSculpture implements SculptureFilm {
       focus,
     );
 
-    // the helper: rigid, with its vernier, whatever the swarm does
-    this.collar(P, { x: PV.x, y: PV.y, R: PH }, 0.62, { ticks: 1 });
-    this.radialLbl(P, 'helper', PV, 135 * DEG, PH + 22, 0.85);
-
-    // upper edge: gvproxy, the TLS prism and a key that only exists outside
-    const U0 = polar(PV, -26 * DEG, PH);
-    const prL = { x: P_PRISM.x - 40, y: P_PRISM.y };
-    const prR = { x: P_PRISM.x + 40, y: P_PRISM.y };
-    P.stroke(pal.ink, 0.5, P.HW);
-    P.line(U0.x, U0.y, prL.x, prL.y);
-    P.line(prR.x, prR.y, P_API.x - 8, P_API.y);
-    c.setLineDash([2, 4]);
-    P.stroke(pal.ink, 0.4, P.HW);
-    P.line(prL.x, prL.y, prR.x, prR.y);
-    c.setLineDash([]);
-    P.stroke(pal.ink, 0.7, P.HW * 1.1);
-    this.diamond(P, P_PRISM.x, P_PRISM.y, 40, 34);
-    this.node(P, P_API.x, P_API.y, 5, pal.muted, 0.9);
-    this.lbl(P, 'api.anthropic.com', P_API.x + 16, P_API.y, 0.85);
-    this.lbl(P, 'gvproxy', U0.x + 34, U0.y + 26, 0.72, { size: 18 });
-    // a probe at the host network, refused
-    const st0 = { x: 1040, y: lerp(U0.y, prL.y, (1040 - U0.x) / (prL.x - U0.x)) };
-    c.setLineDash([2.5, 5]);
-    P.stroke(pal.wire, 0.5, P.HW);
-    P.line(st0.x, st0.y - 4, st0.x, 272);
-    c.setLineDash([]);
-    this.bar(P, st0.x, 266, Math.PI / 2, 9, pal.bad, 0.85);
-    this.lbl(P, '192.168.64.1', st0.x, 244, 0.68, { align: 'center', size: 18 });
-    // the placeholder leaves the VM, becomes the key at the rim, and is read only in the prism
-    const cyc = (m * 0.14) % 1;
-    const inner = polar(PV, -26 * DEG, PV.R - 30);
-    const tokA = seg(cyc, 0.02, 0.1) * (1 - seg(cyc, 0.86, 0.96));
-    if (tokA > 0.01) {
-      let x: number;
-      let y: number;
-      let swapped = false;
-      if (cyc < 0.28) {
-        const u = eIO(seg(cyc, 0.02, 0.28));
-        x = lerp(inner.x, U0.x, u);
-        y = lerp(inner.y, U0.y, u);
-      } else if (cyc < 0.84) {
-        const u = eIO(seg(cyc, 0.32, 0.84));
-        x = lerp(U0.x, P_API.x - 10, u);
-        y = lerp(U0.y, P_API.y, u);
-        swapped = cyc > 0.3;
-      } else {
-        x = P_API.x - 10;
-        y = P_API.y;
-        swapped = true;
-      }
-      if (swapped) this.bead(P, x, y, 4.4, pal.accent, tokA);
-      else {
-        P.stroke(pal.ink, tokA, P.HW * 1.2);
-        P.circle(x, y, 4.2);
-      }
-      const sw = seg(cyc, 0.28, 0.32) * (1 - seg(cyc, 0.36, 0.5));
-      if (sw > 0.01) {
-        P.stroke(pal.accent, 0.7 * sw, P.HW);
-        P.circle(U0.x, U0.y, 8 + 16 * (1 - sw));
-      }
-      const ok = seg(cyc, 0.82, 0.86) * (1 - seg(cyc, 0.9, 0.99));
-      if (ok > 0.01) {
-        P.stroke(pal.ok, 0.8 * ok, P.HW);
-        P.circle(P_API.x, P_API.y, 5 + 9 * (1 - ok));
-      }
-    }
-
-    // lower edge: virtio-blk into the journal, its checkpoints and a 0 B copy-on-write fork
-    const L0 = polar(PV, 26 * DEG, PH);
-    const railY = L0.y;
-    P.stroke(pal.ink, 0.5, P.HW);
-    P.line(L0.x, railY, 1330, railY);
-    this.lbl(P, 'virtio-blk', L0.x + 22, railY + 26, 0.72, { size: 18 });
-    for (let k = 0; k < 9; k++) {
-      const x = 1060 + k * 30;
-      const breathe = 0.75 + 0.25 * Math.sin(m * 0.9 - k * 0.6);
-      const tall = x === 1150 || x === 1270;
-      P.stroke(pal.ink, (tall ? 0.85 : 0.38) * breathe, tall ? P.BW : P.HW);
-      P.line(x, railY - (tall ? 12 : 6), x, railY + (tall ? 12 : 6));
-    }
-    this.lbl(P, 'ck-01', 1150, railY - 30, 0.75, { align: 'center', size: 18 });
-    this.lbl(P, 'ck-02', 1270, railY - 30, 0.75, { align: 'center', size: 18 });
-    c.setLineDash([2, 5]);
-    P.stroke(pal.ink, 0.3, P.HW);
-    c.beginPath();
-    c.ellipse(1210, railY + 14, 60, 34, 0, 0, Math.PI);
-    c.stroke();
-    c.setLineDash([]);
-    this.lbl(P, '0 B', 1210, railY + 66, 0.6, { align: 'center', size: 18 });
+    const sway = 1.6 * Math.sin(m * 0.8) * this.calm;
+    this.drawPosterChrome(P, m, {
+      progress: 1,
+      dir: 'in',
+      geo: PV,
+      amber: { x: PZ.x + sway, y: PZ.y },
+      controlFocus: focus,
+    });
 
     // the living swarm and its flexing membrane
     this.paintSwarms(P);
@@ -2488,66 +2837,16 @@ export class ArchitectureSculpture implements SculptureFilm {
       c.lineCap = 'butt';
     }
     this.lbl(P, 'main', PV.x, PV.y - PV.R + 40, 1, { align: 'center' });
-
-    // the Zig core: detached, empty inside, linked to the helper only by its epoch
-    const ex0 = PV.x + PH + 6;
-    const ex1 = PZ.x - PZ.R - 6;
-    if (focus > 0.02) {
-      P.stroke(pal.accent, 0.35 + 0.5 * focus, P.HW * (1 + 0.4 * focus));
-      P.line(ex0, PZ.y, ex1, PZ.y);
-    }
-    c.setLineDash([3, 6]);
-    P.stroke(pal.wire, 0.6 * (1 - focus), P.HW);
-    P.line(ex0, PZ.y, ex1, PZ.y);
-    c.setLineDash([]);
-    this.lbl(P, 'epoch 4', (ex0 + ex1) / 2, PZ.y - 24, 0.8, { align: 'center', color: mix(pal.muted, pal.accentInk, 0.4 + 0.6 * focus) });
-    P.stroke(pal.ink, 0.86, P.HW * 1.2);
-    P.circle(PZ.x, PZ.y, PZ.R);
-    P.stroke(pal.ink, 0.6, P.HW);
-    P.circle(PZ.x, PZ.y, PZ.R - 8);
-    // its own detent: an amber bead seated on a precision rail inside
-    P.stroke(pal.ink, 0.5, P.HW);
-    P.line(PZ.x - 30, PZ.y, PZ.x + 30, PZ.y);
-    this.detent(P, PZ.x, PZ.y, Math.PI / 2, 13, 0.7);
-    const sway = 1.6 * Math.sin(m * 0.8) * this.calm;
     this.bead(P, PZ.x + sway, PZ.y, AMBER_R + focus * 1.2, pal.accent, 1);
-    if (focus > 0.02) {
-      P.stroke(pal.accent, 0.55 * focus, P.HW * 1.1);
-      P.circle(PZ.x, PZ.y, PZ.R + 12 + 3 * Math.sin(m * 3.2) * focus);
-    }
-    this.lbl(P, 'Zig core', PZ.x, PZ.y + PZ.R + 30, 0.9, { align: 'center', color: pal.ink });
-
-    // the hash-chained record beside it
-    P.stroke(pal.ink, 0.45, P.HW);
-    P.line(PZ.x + PZ.R + 6, PZ.y, P_SPINE - 4, PZ.y);
-    const top = 340;
-    const bot = 600;
-    const gr = c.createLinearGradient(0, top, 0, bot);
-    gr.addColorStop(0, css(pal.ink, 0));
-    gr.addColorStop(0.15, css(pal.ink, 0.45));
-    gr.addColorStop(0.85, css(pal.ink, 0.45));
-    gr.addColorStop(1, css(pal.ink, 0));
-    c.globalAlpha = 1;
-    c.strokeStyle = gr;
-    c.lineWidth = P.HW;
-    P.line(P_SPINE, top, P_SPINE, bot);
-    for (let k = 0; k < 10; k++) {
-      const y = 362 + k * 24;
-      const breathe = 0.72 + 0.28 * Math.sin(m * 1.1 - k * 0.75);
-      P.stroke(pal.ink, 0.55 * breathe, P.HW);
-      P.line(P_SPINE, y, P_SPINE + 10 + 14 * hash01(k + 400), y);
-      if (k > 0) {
-        P.stroke(pal.ink, 0.18, P.HW);
-        c.beginPath();
-        c.arc(P_SPINE - 1, y - 12, 8, Math.PI / 2, (3 * Math.PI) / 2);
-        c.stroke();
-      }
-    }
-    this.lbl(P, 'record', P_SPINE, top - 18, 0.75, { align: 'center' });
   }
+}
+
+/** Raw sculpture instance for seamless single-canvas switching in TrilogyEngine. */
+export function createArchitectureSculpture(options: StageCanvasOptions): SculptureFilm {
+  return new ArchitectureSculpture({ exportMode: options.exportMode });
 }
 
 /** The Technical overview stage: one transparent 2D canvas over the page's own paper. */
 export function createArchitectureStage(container: HTMLElement, options: StageCanvasOptions): StageCanvasController | null {
-  return createSculptureStage(container, options, new ArchitectureSculpture({ exportMode: options.exportMode }));
+  return createSculptureStage(container, options, createArchitectureSculpture(options));
 }
