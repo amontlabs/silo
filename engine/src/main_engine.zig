@@ -138,13 +138,35 @@ fn parseArgs(it: anytype) Args {
 
 const usage = "usage: silo-engine [--data <dir>] [--keychain-in-memory] [--driver local|helper] [--helper <path>] [--base-disk <path>] [--libkrun <path>] [--gvproxy <path>] [--kernel <path>] [--launchd]";
 
-/// The `silo` program beside `silo-engine`, for the SSH entries' proxy: null when the engine was
-/// started by a path with no directory.
+/// The `silo` program beside `silo-engine`, for the SSH entries' proxy: beside the program as the
+/// system names it, whatever path it was started by, else beside `argv0` when that names it by an
+/// absolute path; null when neither does.
 fn siloBeside(buf: *sys.PathBuf, argv0: []const u8) ?[]const u8 {
-    const dir = std.fs.path.dirname(argv0) orelse return null;
+    var exe_buf: sys.PathBuf = undefined;
+    const exe = selfPath(&exe_buf) orelse argv0;
+    return siloBesideOf(buf, exe);
+}
+
+fn siloBesideOf(buf: *sys.PathBuf, exe: []const u8) ?[]const u8 {
+    const dir = std.fs.path.dirname(exe) orelse return null;
     if (!std.fs.path.isAbsolute(dir)) return null;
     const p = sys.pathZ(buf, "{s}/silo", .{dir}) catch return null;
     return p;
+}
+
+/// The path of this program as the system names it, links resolved; null when it cannot say.
+fn selfPath(buf: *sys.PathBuf) ?[]const u8 {
+    var raw: sys.PathBuf = undefined;
+    if (sys.is_darwin) {
+        var size: u32 = raw.len;
+        if (std.c._NSGetExecutablePath(&raw, &size) != 0) return null;
+    } else {
+        const n = std.c.readlink("/proc/self/exe", &raw, raw.len);
+        if (n <= 0 or n >= raw.len) return null;
+        raw[@intCast(n)] = 0;
+    }
+    const given = std.mem.sliceTo(&raw, 0);
+    return sys.realpath(raw[0..given.len :0], buf) catch null;
 }
 
 /// Makes the process safe before it opens a file or holds a secret. Descriptors 0, 1 and 2 are
@@ -387,11 +409,18 @@ test "the driver's flags: a value missing, a flag in a value's place, a driver u
     try testing.expectEqualDeep(Args{ .unknown = "--helpers" }, parsed(&.{"--helpers"}));
 }
 
-test "the silo program is looked for beside the engine, only by an absolute path" {
+test "the silo program is looked for beside the engine as the system names it, or its absolute argv0" {
     var buf: sys.PathBuf = undefined;
-    try testing.expectEqualStrings("/a/bin/silo", siloBeside(&buf, "/a/bin/silo-engine").?);
-    try testing.expect(siloBeside(&buf, "silo-engine") == null);
-    try testing.expect(siloBeside(&buf, "bin/silo-engine") == null);
+    try testing.expectEqualStrings("/a/bin/silo", siloBesideOf(&buf, "/a/bin/silo-engine").?);
+    try testing.expect(siloBesideOf(&buf, "silo-engine") == null);
+    try testing.expect(siloBesideOf(&buf, "bin/silo-engine") == null);
+    // Started through `$PATH`, by its name alone: the program's own path still names its folder.
+    var exe_buf: sys.PathBuf = undefined;
+    const exe = selfPath(&exe_buf).?;
+    try testing.expect(std.fs.path.isAbsolute(exe));
+    var want_buf: sys.PathBuf = undefined;
+    const want = try sys.pathZ(&want_buf, "{s}/silo", .{std.fs.path.dirname(exe).?});
+    try testing.expectEqualStrings(want, siloBeside(&buf, "silo-engine").?);
 }
 
 test "the engine's process can write no core file, nor raise its limit to write one" {

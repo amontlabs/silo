@@ -567,7 +567,7 @@ pub const HelperDriver = struct {
             .delete_secret => |*e| self.deleteSecret(client, e),
             .create_checkpoint => |e| self.checkpoint(client, @backingInt(e.computer), @backingInt(e.checkpoint)),
             .restore_checkpoint => |e| self.restoreCheckpoint(client, job, e),
-            .fork_computer => |*e| self.forkComputer(job, e),
+            .fork_computer => |*e| self.forkComputer(client, job, e),
             .open_link => |*e| self.openLink(e),
             .open_port => |*e| self.openPort(client, job, e),
             .close_port => |e| self.closePort(client, job, @backingInt(e.port)),
@@ -760,7 +760,15 @@ pub const HelperDriver = struct {
             const launched = self.launch(dir, id, gen) catch return self.giveUp(dir, l, effect, null);
             pid = launched.pid;
             lifeline = launched.lifeline;
-            switch (try self.waitBooted(client, id, l.generation, &pid)) {
+            const waited = self.waitBooted(client, id, l.generation, &pid) catch |err| switch (err) {
+                error.Stopping => {
+                    // The driver is let go before the helper booted: the helper it launched is
+                    // ended, and the start, issued again, launches another.
+                    abandonLaunch(pid, lifeline);
+                    return error.Stopping;
+                },
+            };
+            switch (waited) {
                 .booted => {},
                 .timed_out => {
                     if (lifeline) |fd| sys.close(fd);
@@ -768,7 +776,9 @@ pub const HelperDriver = struct {
                 },
             }
         }
-        // The helper runs: every secret attached is handed to it before the start is done.
+        // The helper booted: from here on it is watched, whatever comes of the rest.
+        self.watch(id, gen, pid, lifeline);
+        // Every secret attached is handed to it before the start is done.
         for (job.snap.secrets) |*s| {
             if (s.missing) continue;
             const asked = try self.askSecret(client, id, s, l.policy.epoch);
@@ -776,10 +786,13 @@ pub const HelperDriver = struct {
                 .ok => {},
                 .err, .status, .absent, .lost => {
                     // A computer that runs without a secret it was given is not started: its
-                    // helper is stopped, and the start given up.
-                    self.watch(id, gen, pid, lifeline);
-                    _ = try self.stopHelper(client, id);
-                    return self.giveUp(dir, l, effect, null);
+                    // helper is stopped, and the start given up. One that would not stop is
+                    // killed by the give-up.
+                    const still: ?c.pid_t = switch (try self.stopHelper(client, id)) {
+                        .stopped => null,
+                        .still_running => pid,
+                    };
+                    return self.giveUp(dir, l, effect, still);
                 },
             }
         }
@@ -787,10 +800,33 @@ pub const HelperDriver = struct {
             .none, .run => {},
             .pause => switch (try self.ask(client, id, .pause)) {
                 .ok => {},
-                .err, .status, .absent, .lost => {},
+                .err, .status, .absent, .lost => return self.unpaused(client, dir, id, gen),
             },
         }
-        self.watch(id, gen, pid, lifeline);
+        return .ok;
+    }
+
+    /// A restore of a paused computer whose new helper did not pause: the computer is never left
+    /// running as if paused. Its helper is stopped, and its exit, of the generation the swap
+    /// launched, reaches the sink before the restore's result: the swap ran, and the core lands
+    /// the computer stopped.
+    fn unpaused(self: *HelperDriver, client: *control.Client, dir: [:0]const u8, id: u64, gen: u32) Stopping!Outcome {
+        switch (try self.stopHelper(client, id)) {
+            .stopped => {},
+            .still_running => return .gave_up,
+        }
+        if (readLease(dir)) |current| {
+            var l = current;
+            l.run = false;
+            lease_mod.write(dir, &l) catch return .gave_up;
+        } else |err| switch (err) {
+            error.NotFound, error.Damaged => return .gave_up,
+        }
+        const sink = self.sink orelse return .gave_up;
+        sink.observe(.{ .computer_exited = .{ .computer = @fromBackingInt(id), .helper_gen = gen } }) catch |err| switch (err) {
+            // An exit always has its place.
+            error.Full => return .gave_up,
+        };
         return .ok;
     }
 
@@ -1099,9 +1135,13 @@ pub const HelperDriver = struct {
         const dir = self.computerDir(&dir_buf, id) orelse return failed;
         var l = readLease(dir) catch return failed;
         const effect: u64 = @backingInt(job.row.id);
-        // The swap is this effect's own: once the lease holds it, it ran.
+        const save: u64 = @backingInt(e.save);
+        // The swap is this effect's own: once the lease holds it, it ran. Between the swap and
+        // the lease, the marker says whose swap it is, so that a restart does not run it again.
         if (l.disk != effect) {
-            const swapped = self.swap(dir, @backingInt(e.checkpoint), @backingInt(e.save));
+            const mine = if (readRestoreMark(dir)) |mark| mark.effect == effect and mark.save == save else false;
+            if (!mine) markRestore(dir, effect, save) catch return failed;
+            const swapped = self.swap(dir, @backingInt(e.checkpoint), save, mine);
             switch (swapped) {
                 .ok => {},
                 .failed, .gave_up => return swapped,
@@ -1118,17 +1158,26 @@ pub const HelperDriver = struct {
         self.leasePolicy(&l, job, if (job.snap.policy) |p| p.epoch else l.policy.epoch) catch return failed;
         self.leaseSecrets(&l, job.snap.secrets) catch return failed;
         lease_mod.write(dir, &l) catch return failed;
+        var mark_buf: sys.PathBuf = undefined;
+        const mark = sys.pathZ(&mark_buf, "{s}/{s}", .{ dir, restore_mark_name }) catch return failed;
+        sys.unlink(mark) catch return failed;
         return switch (job.snap.restart) {
             .none => .ok,
             .run, .pause => self.bootAndHand(client, job, dir, &l, effect, job.snap.restart),
         };
     }
 
-    fn swap(self: *HelperDriver, dir: [:0]const u8, target: u64, save: u64) Outcome {
+    /// Swaps the disk for checkpoint `target`. `mine`: this effect marked the swap before a
+    /// restart, so a swap of `save` that committed, finished now or before, is its own.
+    fn swap(self: *HelperDriver, dir: [:0]const u8, target: u64, save: u64, mine: bool) Outcome {
         var posix = storage.io.PosixStorageIo.init(dir) catch return failed;
         defer posix.deinit();
         const s = posix.storage();
-        _ = storage.restore.recover(s) catch |err| return storageFailure(err);
+        const recovered = storage.restore.recover(s) catch |err| return storageFailure(err);
+        if (mine) {
+            if (recovered) |r| if (r == save) return .ok;
+            if (storage.restore.finished(s, save) catch |err| return storageFailure(err)) return .ok;
+        }
         const chain = storage.chain.Chain.load(s) catch |err| return storageFailure(err);
         if (std.mem.indexOfScalar(u64, chain.deltaIds(), target) == null) return .{ .failed = .unknown_checkpoint };
         var store = storage.Store.init(self.gpa, s, .{}, .{ .kept = chain.deltaIds() }) catch |err| return storageFailure(err);
@@ -1140,7 +1189,7 @@ pub const HelperDriver = struct {
         return .ok;
     }
 
-    fn forkComputer(self: *HelperDriver, job: *Job, e: *const core.effects.ForkComputer) Outcome {
+    fn forkComputer(self: *HelperDriver, client: *control.Client, job: *Job, e: *const core.effects.ForkComputer) Stopping!Outcome {
         const source: u64 = @backingInt(e.source);
         const fork: u64 = @backingInt(e.fork);
         const first = self.stripe(source);
@@ -1161,18 +1210,20 @@ pub const HelperDriver = struct {
         var disk_buf: sys.PathBuf = undefined;
         const disk = sys.pathZ(&disk_buf, "{s}/{s}", .{ dst, storage.chain.disk_name }) catch return failed;
         if (!exists(disk)) {
-            // A running source's store is its helper's, and the helper's `fork` names no
-            // checkpoint: a fork is made here, of a stopped source, from the checkpoint asked.
-            switch (self.life(source)) {
-                .gone => {},
-                .alive => return failed,
-                .unknown => return .gave_up,
-            }
-            const made = self.forkStopped(src, dst, @backingInt(e.checkpoint), fork);
-            switch (made) {
+            // A running or paused source's store is its helper's: the helper makes the fork's
+            // disk in the fork's folder. A stopped source's is made here.
+            const by_helper: ?Outcome = switch (try self.ask(client, source, .{ .fork = .{ .target_id = @backingInt(e.checkpoint), .dest_dir = dst } })) {
+                .ok => null,
+                .err, .status => failed,
+                .absent, .lost => switch (self.life(source)) {
+                    .gone => self.forkStopped(src, dst, @backingInt(e.checkpoint), fork),
+                    .alive, .unknown => Outcome.gave_up,
+                },
+            };
+            if (by_helper) |made| switch (made) {
                 .ok => {},
                 .failed, .gave_up => return made,
-            }
+            };
         }
         if (readLease(dst)) |_| {} else |err| switch (err) {
             error.NotFound => {
@@ -1270,7 +1321,11 @@ pub const HelperDriver = struct {
         };
         defer client.close();
         client.send(cmd) catch return .lost;
+        // A helper that says things unasked without end never holds the command past its time.
+        const deadline = deadlineIn(self.config.cmd_timeout_ms);
         while (true) {
+            if (self.stopped()) return error.Stopping;
+            if (passed(deadline)) return .lost;
             const r = client.next() catch return .lost;
             switch (r) {
                 .ok => return .ok,
@@ -1474,24 +1529,55 @@ pub const HelperDriver = struct {
         return null;
     }
 
+    /// Who a place of `watched` held when the monitor looked, to act on it with the lock let go
+    /// and check, once it is taken again, that the place still holds that helper.
+    const Seen = struct { at: usize, computer: u64, generation: u32 };
+
     fn monitorMain(self: *HelperDriver) void {
         var fds: [watch_max]socket.PollFd = undefined;
         var at: [watch_max]usize = undefined;
+        var places: [watch_max]Seen = undefined;
+        var connected: [watch_max]?sys.Fd = undefined;
+        var lives: [watch_max]Life = undefined;
         while (!self.stopped()) {
-            var n: usize = 0;
+            // Who is watched, and who has no connection yet.
+            var m: usize = 0;
             self.watch_mutex.lock();
             for (&self.watched, 0..) |*w, i| {
                 if (!w.used) continue;
-                if (w.fd == null) self.connectWatched(w);
-                if (w.fd) |fd| {
-                    fds[n] = .{ .fd = fd, .events = socket.poll_in, .revents = 0 };
-                    at[n] = i;
-                    n += 1;
-                }
+                places[m] = .{ .at = i, .computer = w.computer, .generation = w.generation };
+                connected[m] = if (w.fd) |fd| fd else null;
+                m += 1;
             }
             self.watch_mutex.unlock();
+            // Connections are opened and locks probed with the lock let go: neither holds up a
+            // worker that watches or lets go of a helper.
+            for (places[0..m], connected[0..m]) |p, *conn| {
+                conn.* = if (conn.* == null) self.connectTo(p.computer) else null;
+            }
+            for (places[0..m], lives[0..m]) |p, *l| l.* = self.life(p.computer);
+
+            var n: usize = 0;
+            self.watch_mutex.lock();
+            for (places[0..m], connected[0..m]) |p, conn| {
+                const fresh = conn orelse continue;
+                const w = &self.watched[p.at];
+                if (w.used and w.computer == p.computer and w.generation == p.generation and w.fd == null) {
+                    w.fd = fresh;
+                    w.len = 0;
+                } else sys.close(fresh);
+            }
+            for (&self.watched, 0..) |*w, i| {
+                const fd = if (w.used) w.fd orelse continue else continue;
+                fds[n] = .{ .fd = fd, .events = socket.poll_in, .revents = 0 };
+                at[n] = i;
+                n += 1;
+            }
+            self.watch_mutex.unlock();
+
             const timeout: c_int = @intCast(@min(self.config.poll_ms, 1000));
             if (n == 0) sys.sleepMs(self.config.poll_ms) else _ = c.poll(&fds, @intCast(n), timeout);
+
             self.watch_mutex.lock();
             for (fds[0..n], at[0..n]) |p, i| {
                 if (p.revents == 0) continue;
@@ -1500,29 +1586,39 @@ pub const HelperDriver = struct {
                 if (w.fd == null or w.fd.? != p.fd) continue;
                 self.readWatched(w, i);
             }
-            for (&self.watched) |*w| {
-                if (!w.used) continue;
-                switch (self.life(w.computer)) {
-                    .gone => self.exited(w),
-                    .alive, .unknown => {},
-                }
-            }
+            // A helper seen gone before the wait is reported only if its place still holds it:
+            // one watched again since, of a later generation, is not taken for gone.
+            for (places[0..m], lives[0..m]) |p, l| switch (l) {
+                .gone => {
+                    const w = &self.watched[p.at];
+                    if (w.used and w.computer == p.computer and w.generation == p.generation) self.exited(w);
+                },
+                .alive, .unknown => {},
+            };
             self.watch_mutex.unlock();
         }
     }
 
-    /// Opens the monitor's connection to a watched helper, with `ping`: where what it says
-    /// unasked comes.
-    fn connectWatched(self: *HelperDriver, w: *Watched) void {
+    /// The monitor's connection to computer `id`'s helper, opened with `ping`: where what it
+    /// says unasked comes. Null when it does not listen.
+    fn connectTo(self: *HelperDriver, id: u64) ?sys.Fd {
         var buf: [socket.path_len_max + 1]u8 = undefined;
-        const path = control.socketPath(&buf, self.config.data_dir, w.computer) catch return;
-        const fd = socket.connect(path) catch return;
-        if (!socket.peerIs(fd, sys.geteuid())) return sys.close(fd);
+        const path = control.socketPath(&buf, self.config.data_dir, id) catch return null;
+        const fd = socket.connect(path) catch return null;
+        if (!socket.peerIs(fd, sys.geteuid())) {
+            sys.close(fd);
+            return null;
+        }
         socket.setTimeouts(fd, self.config.cmd_timeout_ms);
-        socket.sendAll(fd, "{\"ping\":{}}\n") catch return sys.close(fd);
-        sys.setNonBlocking(fd) catch return sys.close(fd);
-        w.fd = fd;
-        w.len = 0;
+        socket.sendAll(fd, "{\"ping\":{}}\n") catch {
+            sys.close(fd);
+            return null;
+        };
+        sys.setNonBlocking(fd) catch {
+            sys.close(fd);
+            return null;
+        };
+        return fd;
     }
 
     fn readWatched(self: *HelperDriver, w: *Watched, i: usize) void {
@@ -1585,6 +1681,46 @@ fn releaseWatched(w: *Watched) void {
     if (w.lifeline) |fd| sys.close(fd);
     if (w.pid) |p| reapQuietly(p);
     w.* = .{};
+}
+
+/// The file that names the restore whose swap is out: its effect and its save, until the lease
+/// holds the effect.
+pub const restore_mark_name = "restore.effect";
+
+pub const RestoreMark = struct { effect: u64, save: u64 };
+
+/// Writes the mark of restore `effect`, with save `save`, durably, before its swap.
+pub fn markRestore(dir: [:0]const u8, effect: u64, save: u64) error{ WriteFailed, NameTooLong }!void {
+    var bytes: [16]u8 = undefined;
+    std.mem.writeInt(u64, bytes[0..8], effect, .little);
+    std.mem.writeInt(u64, bytes[8..16], save, .little);
+    return sys.writeFileAtomic(dir, restore_mark_name, &bytes);
+}
+
+/// The mark of a restore whose swap is out; null when there is none, or it does not read.
+fn readRestoreMark(dir: [:0]const u8) ?RestoreMark {
+    var buf: sys.PathBuf = undefined;
+    const path = sys.pathZ(&buf, "{s}/{s}", .{ dir, restore_mark_name }) catch return null;
+    const fd = sys.open(path, .read) catch return null;
+    defer sys.close(fd);
+    var bytes: [17]u8 = undefined;
+    const n = sys.preadFull(fd, &bytes, 0) catch return null;
+    if (n != 16) return null;
+    return .{ .effect = std.mem.readInt(u64, bytes[0..8], .little), .save = std.mem.readInt(u64, bytes[8..16], .little) };
+}
+
+/// Ends a helper launched for a start that is let go before it booted: its lifeline closed, the
+/// child this driver spawned killed and reaped.
+fn abandonLaunch(pid: ?c.pid_t, lifeline: ?sys.Fd) void {
+    if (lifeline) |fd| sys.close(fd);
+    const p = pid orelse return;
+    spawn.killChild(p) catch |err| switch (err) {
+        // Already reaped by the wait: nothing is left of it.
+        error.KillFailed => return,
+    };
+    _ = spawn.wait(p) catch |err| switch (err) {
+        error.WaitFailed => {},
+    };
 }
 
 /// Reaps an ended child without waiting; one still running is left.

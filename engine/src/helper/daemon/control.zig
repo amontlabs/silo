@@ -105,6 +105,8 @@ pub const Command = union(enum) {
     @"resume": void,
     checkpoint: struct { id: u64 },
     restore: struct { checkpoint_id: u64 },
+    /// A fork of the computer from its checkpoint `target_id`, its disk made in the fork's own
+    /// folder `dest_dir`.
     fork: struct { target_id: u64, dest_dir: []const u8 },
     open_port: struct { port_id: u64, link_url: []const u8 },
     close_port: struct { port_id: u64 },

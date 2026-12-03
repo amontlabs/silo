@@ -265,6 +265,8 @@ const Fake = struct {
     checkpoint_reply: control.Reply = .ok,
     open_port_reply: control.Reply = .ok,
     wipe_reply: control.Reply = .ok,
+    pause_reply: control.Reply = .ok,
+    fork_reply: control.Reply = .ok,
 
     // What the helper was asked.
     counts: std.EnumArray(CommandTag, usize) = .initFill(0),
@@ -283,6 +285,9 @@ const Fake = struct {
     port: u64 = 0,
     port_url: [256]u8 = undefined,
     port_url_len: usize = 0,
+    fork_checkpoint: u64 = 0,
+    fork_dir: [256]u8 = undefined,
+    fork_dir_len: usize = 0,
 
     /// Starts the helper up, and its loop of connections.
     fn start(f: *Fake) !void {
@@ -497,7 +502,14 @@ const Fake = struct {
                 f.port_url_len = o.link_url.len;
             },
             .close_port => |k| f.port = k.port_id,
-            .pause, .@"resume", .restore, .fork, .connect, .stop => {},
+            .fork => |k| {
+                r = f.fork_reply;
+                f.fork_checkpoint = k.target_id;
+                @memcpy(f.fork_dir[0..k.dest_dir.len], k.dest_dir);
+                f.fork_dir_len = k.dest_dir.len;
+            },
+            .pause => r = f.pause_reply,
+            .@"resume", .restore, .connect, .stop => {},
         }
         var out: [1024]u8 = undefined;
         const line = control_json.writeLine(&out, r) catch |err| switch (err) {
@@ -895,7 +907,7 @@ test "pause, resume, a checkpoint by the running helper, a stop, a checkpoint of
     try testing.expect(holds(text, "\nHost main\n"));
 }
 
-test "a fork of a running source fails: its store is its helper's" {
+test "a fork of a running source is made by its helper, from the checkpoint asked, in the fork's own folder" {
     var b: Bench = undefined;
     try b.make(.{});
     defer b.deinit();
@@ -904,7 +916,55 @@ test "a fork of a running source fails: its store is its helper's" {
     try b.fake(&f, 1);
     defer f.stop();
     try b.world.computer(2, "fork", .setting_up, .open, 0);
-    try testing.expectEqual(failed, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(2), .name = try api.ComputerName.init("fork") } }));
+    try testing.expectEqual(ok, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(2), .name = try api.ComputerName.init("fork") } }));
+    var buf: sys.PathBuf = undefined;
+    const fork_dir = try computerDir(&buf, b.tmp.path(), 2);
+    try testing.expectEqual(@as(u64, 7), f.fork_checkpoint);
+    try testing.expectEqualStrings(fork_dir, f.fork_dir[0..f.fork_dir_len]);
+    try testing.expectEqual(@as(u32, 0o700), (try sys.stat(fork_dir)).mode & 0o777);
+    try testing.expectEqual(@as(u64, 2), (try b.leaseOf(2)).computer);
+    var ssh_buf: sys.PathBuf = undefined;
+    const text = try readAll(try sys.pathZ(&ssh_buf, "{s}/ssh/config", .{b.tmp.path()}));
+    defer testing.allocator.free(text);
+    try testing.expect(holds(text, "\nHost fork\n"));
+    // A fork the helper does not make fails, and no lease is written for it.
+    f.fork_reply = .{ .err = .{ .code = .failed } };
+    try b.world.computer(3, "other", .setting_up, .open, 0);
+    try testing.expectEqual(failed, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(3), .name = try api.ComputerName.init("other") } }));
+    try testing.expectError(error.NotFound, b.leaseOf(3));
+    try testing.expectEqual(@as(usize, 2), f.asked(.fork));
+}
+
+test "a restore whose swap committed before the engine stopped, its lease not yet written, is the same request" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "main", .open);
+    try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .label = null, .trigger = .asked } }));
+    try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(8), .label = null, .trigger = .before_restore } }));
+    // The swap runs and commits; the engine stops before the lease takes the restore's effect.
+    var buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&buf, b.tmp.path(), 1);
+    try helper.markRestore(dir, 80, 8);
+    {
+        var posix = try storage.io.PosixStorageIo.init(dir);
+        defer posix.deinit();
+        const s = posix.storage();
+        const chain = try storage.chain.Chain.load(s);
+        var store = try storage.Store.init(testing.allocator, s, .{}, .{ .kept = chain.deltaIds() });
+        defer store.deinit();
+        try storage.restore.run(&store, 7, 8);
+    }
+    try testing.expectEqual(@as(u64, 0), (try b.leaseOf(1)).disk);
+    // Issued again after the restart: the swap is not run twice, and the lease takes it.
+    try b.world.operation(80, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .before = .stopped, .save = .{ .checkpoint = @fromBackingInt(8), .taken = true }, .helper_gen = 2 } });
+    const restore: EffectRow = .{ .id = @fromBackingInt(80), .op = @fromBackingInt(80), .effect = .{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .save = @fromBackingInt(8), .helper_gen = 2 } } };
+    try testing.expectEqual(ok, try b.runRow(&restore));
+    try testing.expectEqual(@as(u64, 80), (try b.leaseOf(1)).disk);
+    var mark_buf: sys.PathBuf = undefined;
+    try testing.expect(!exists(try sys.pathZ(&mark_buf, "{s}/{s}", .{ dir, helper.restore_mark_name })));
+    // Another restore that names the same save is not taken for this one's swap.
+    try testing.expectEqual(Outcome{ .failed = .unknown_checkpoint }, try b.run(.{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(99), .save = @fromBackingInt(8), .helper_gen = 3 } }));
 }
 
 test "a port opens with its sign-in's link, a port taken is port_busy, a port closes, and a link opens in the browser" {
@@ -1150,4 +1210,46 @@ test "on a Mac: a launchd helper's job is written and bootstrapped through launc
     const after = try readAll(log_path);
     defer testing.allocator.free(after);
     try testing.expect(std.mem.count(u8, after, "bootout gui/") >= 2);
+}
+
+test "on a Mac: a restore of a paused computer whose new helper does not pause stops it, and reports its exit before the result" {
+    if (!sys.is_darwin) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    var script_buf: sys.PathBuf = undefined;
+    const script = try b.tmp.sub(&script_buf, "silo-helper");
+    var text_buf: [512]u8 = undefined;
+    const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$@\" > {s}/args\nexit 0\n", .{b.tmp.path()});
+    try sys.writeFileAtomic(b.tmp.path(), "silo-helper", text);
+    try sys.chmod(script, 0o700);
+    b.driver.config.helper_bin = script;
+    try b.setUp(1, "main", .open);
+    b.computerRow(0).state = .starting;
+    b.sink.setLive(&.{cid(1)});
+    var args_buf: sys.PathBuf = undefined;
+    const args_path = try b.tmp.sub(&args_buf, "args");
+    var f: Fake = .{ .data = b.tmp.path(), .id = 1, .relaunch = true, .needs = args_path, .needs_generation = true };
+    try f.loop();
+    defer f.stop();
+    try testing.expectEqual(ok, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
+    try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .label = null, .trigger = .asked } }));
+    try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(5), .label = null, .trigger = .before_restore } }));
+    // The computer was paused; its next helper refuses to pause.
+    f.pause_reply = .{ .err = .{ .code = .failed } };
+    b.computerRow(0).state = .restoring;
+    try b.world.operation(90, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .before = .paused, .save = .{ .checkpoint = @fromBackingInt(5), .taken = true }, .helper_gen = 2 } });
+    const restore: EffectRow = .{ .id = @fromBackingInt(90), .op = @fromBackingInt(90), .effect = .{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(4), .save = @fromBackingInt(5), .helper_gen = 2 } } };
+    b.seen = .{};
+    try testing.expectEqual(ok, try b.runRow(&restore));
+    // The exit of the helper the swap launched came first: the core lands the computer stopped,
+    // never paused with a helper that runs.
+    try testing.expectEqual(@as(?u32, 2), b.seen.exitOf(1));
+    try testing.expectEqual(@as(usize, 1), f.asked(.pause));
+    try testing.expect(!f.isUp());
+    const l = try b.leaseOf(1);
+    try testing.expect(!l.run);
+    try testing.expectEqual(@as(u64, 90), l.disk);
+    try testing.expect(b.driver.watching(1) == null);
 }
