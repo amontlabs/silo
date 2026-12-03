@@ -14,6 +14,7 @@ const managed = @import("managed.zig");
 const prep = @import("prep.zig");
 const serve = @import("serve.zig");
 const signin_mod = @import("managed_signin.zig");
+const ring_map = @import("ring_map.zig");
 
 const c = std.c;
 const sys = io.sys;
@@ -47,6 +48,10 @@ const Fake = struct {
     /// The report rings the machine gives, laid out as the guest's kernel lays them out, or none.
     /// `reset` leaves it: a test that sets it clears it.
     var ring: ?[]align(8) u8 = null;
+    /// Rings whose pages the machine's loop unmaps as it ends, as libkrun's does, after it writes
+    /// `last_reports` records in them: the guest's last. `reset` leaves them.
+    var unmap_on_run: ?*Rings = null;
+    var last_reports: u32 = 0;
     var cmdline_buf: [512]u8 = undefined;
     var cmdline_len: usize = 0;
     var disk_buf: [1024]u8 = undefined;
@@ -275,6 +280,10 @@ const Fake = struct {
     fn vmm_run(v: krun.KrunVmm) callconv(.c) void {
         runs += 1;
         while (!shutdown_asked.load(.acquire)) sys.sleepMs(2);
+        if (unmap_on_run) |rings| {
+            for (0..last_reports) |i| rings.write(200 + i, managed.root_devs[0], 1);
+            rings.unmap();
+        }
         if (net_fd >= 0) _ = c.close(net_fd);
         net_fd = -1;
         free(v);
@@ -1622,10 +1631,18 @@ const Rings = struct {
     buf: []align(8) u8,
     n: u32,
     seq: [2]u32 = .{ 0, 0 },
+    /// The pages mapped for it, as libkrun maps the guest's memory: whole pages of their own.
+    mapped: []align(std.heap.page_size_min) u8,
+    unmapped: bool = false,
 
     fn make(n: u32) !Rings {
         const ring_drain = daemon.ring_drain;
-        const buf = try gpa.alignedAlloc(u8, .@"8", ring_drain.data_off_min + 2 * @as(usize, n) * ring_drain.rec_size);
+        const len = ring_drain.data_off_min + 2 * @as(usize, n) * ring_drain.rec_size;
+        const mapped_len = std.mem.alignForward(usize, len, std.heap.pageSize());
+        const raw = c.mmap(null, mapped_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        if (raw == c.MAP_FAILED) return error.OutOfMemory;
+        const mapped: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(raw));
+        const buf: []align(8) u8 = mapped[0..len];
         @memset(buf, 0);
         std.mem.writeInt(u64, buf[0..8], ring_drain.magic, .little);
         std.mem.writeInt(u32, buf[8..12], ring_drain.version, .little);
@@ -1635,11 +1652,18 @@ const Rings = struct {
         std.mem.writeInt(u64, buf[64..72], ring_drain.data_off_min + @as(u64, n) * ring_drain.rec_size, .little);
         std.mem.writeInt(u64, buf[72..80], n, .little);
         std.mem.writeInt(u64, buf[80..88], n, .little);
-        return .{ .buf = buf, .n = n };
+        return .{ .buf = buf, .n = n, .mapped = mapped[0..mapped_len] };
+    }
+
+    /// Unmaps the rings' pages, as libkrun does when its loop ends.
+    fn unmap(self: *Rings) void {
+        if (self.unmapped) return;
+        _ = c.munmap(self.mapped.ptr, self.mapped.len);
+        self.unmapped = true;
     }
 
     fn free(self: *Rings) void {
-        gpa.free(self.buf);
+        self.unmap();
     }
 
     /// A write of file `ino` on device `dev` in transaction `tid`, on the file ring, committed.
@@ -1664,17 +1688,12 @@ const Rings = struct {
     }
 };
 
-/// Report rings as the guest's kernel lays them out at boot, with nothing in them yet.
-fn emptyRings() ![]align(8) u8 {
-    return (try Rings.make(64)).buf;
-}
-
 test "a commit the disk source gives gets its opinion written to opinions.jsonl" {
     var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
     defer w.remove();
-    const rings = try emptyRings();
-    defer gpa.free(rings);
-    Fake.ring = rings;
+    var rings = try Rings.make(64);
+    defer rings.free();
+    Fake.ring = rings.buf;
     defer Fake.ring = null;
     var run: Running = undefined;
     try run.start(&w, 1);
@@ -1790,9 +1809,12 @@ test "once the machine has run, the helper holds no ring, and its last facts sti
     defer run.end();
     try testing.expect(run.r.region != null);
     try run.stopMachine();
-    // libkrun frees the guest's memory, the rings in it, as its loop returns.
-    try testing.expect(run.r.region == null);
-    try testing.expect(run.r.reader == null);
+    // libkrun frees the guest's memory, the rings in it, as its loop returns: on macOS the helper
+    // reads its own mapping of them, elsewhere none.
+    run.r.bridge_mutex.lock();
+    const held = run.r.region != null;
+    run.r.bridge_mutex.unlock();
+    try testing.expectEqual(ring_map.owned, held);
     // A commit then is still decided and written, with no ring read.
     const obs = run.r.obs orelse return error.TestUnexpectedResult;
     obs.sink.emit(obs.sink.ctx, changed(23, 1));
@@ -1800,4 +1822,35 @@ test "once the machine has run, the helper holds no ring, and its last facts sti
     try run.finish();
     var text: [4096]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, try opinionsText(&w, &text), "\"fact_index\":0") != null);
+}
+
+test "the guest's last reports are read though libkrun unmaps the rings as its loop ends" {
+    if (!ring_map.owned) return;
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var rings = try Rings.make(64);
+    defer rings.free();
+    Fake.ring = rings.buf;
+    Fake.unmap_on_run = &rings;
+    Fake.last_reports = 5;
+    defer {
+        Fake.ring = null;
+        Fake.unmap_on_run = null;
+        Fake.last_reports = 0;
+    }
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    try run.stopMachine();
+    // The rings' loop goes on reading them, from the helper's own mapping.
+    var waited: u32 = 0;
+    const got = while (true) : (waited += 1) {
+        run.r.bridge_mutex.lock();
+        const n = run.r.matcher.?.report_len;
+        run.r.bridge_mutex.unlock();
+        if (n == 5 or waited == 200) break n;
+        sys.sleepMs(10);
+    };
+    try testing.expectEqual(@as(u32, 5), got);
+    try run.finish();
 }

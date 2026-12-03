@@ -40,6 +40,7 @@ const process = @import("process.zig");
 const net_mod = @import("managed_net.zig");
 const signin_mod = @import("managed_signin.zig");
 const ssh_mod = @import("managed_ssh.zig");
+const ring_map = @import("ring_map.zig");
 const record_mod = @import("managed_record.zig");
 
 const c = std.c;
@@ -209,8 +210,12 @@ pub const Runner = struct {
     krun_log: Fd = -1,
     pty: ?process.Pty = null,
     console_log: Fd = -1,
+    /// The report rings and their reader. Once the threads run, read and set under
+    /// `bridge_mutex` only.
     reader: ?ring_drain.Reader = null,
     region: ?ring_drain.Region = null,
+    /// On macOS, the helper's own mapping of the rings, which `region` is in: unmapped at its end.
+    ring_alias: ?ring_map.Alias = null,
 
     // Threads and sockets.
     wake: ?sys.Wake = null,
@@ -440,7 +445,16 @@ pub const Runner = struct {
         const vm = if (r.vm) |*v| v else return error.NoMachine;
         r.handle = try vm.handle(null);
         if (vm.ringSlice()) |region| {
-            r.region = region;
+            if (ring_map.owned) {
+                // The helper's own mapping of the rings, or none: never libkrun's, which goes
+                // when its loop ends while the helper's loops may still read it.
+                if (ring_map.alias(region)) |a| {
+                    r.ring_alias = a;
+                    r.region = a.region;
+                }
+            } else {
+                r.region = region;
+            }
         } else |err| switch (err) {
             // A machine with no ring reports nothing: the matcher hears only the disk.
             error.NoRing, error.Unaligned, error.TooSmall, error.TooLarge => {},
@@ -493,11 +507,14 @@ pub const Runner = struct {
         vm.run() catch |err| switch (err) {
             error.EventLoopExited, error.AlreadyRun => {},
         };
-        // libkrun has freed the guest's memory, and the rings in it: nothing reads them again.
-        r.bridge_mutex.lock();
-        r.region = null;
-        r.reader = null;
-        r.bridge_mutex.unlock();
+        // libkrun has unmapped the guest's memory, and the rings in it. The helper's own mapping
+        // stays until its end; with none, nothing reads the rings again.
+        if (!ring_map.owned) {
+            r.bridge_mutex.lock();
+            r.region = null;
+            r.reader = null;
+            r.bridge_mutex.unlock();
+        }
         r.stopping.store(true, .release);
         r.mutex.lock();
         r.phase = .exited;
@@ -542,6 +559,13 @@ pub const Runner = struct {
         // bridge reaches the matcher, the matcher finishes, and what that decides is written,
         // while the rings' memory, the link and the opinions are all still there.
         r.lastOpinions();
+        // Nothing reads the rings any more: the helper's own mapping of them goes.
+        r.bridge_mutex.lock();
+        r.region = null;
+        r.reader = null;
+        r.bridge_mutex.unlock();
+        if (r.ring_alias) |a| ring_map.unmap(a);
+        r.ring_alias = null;
         if (r.signals_caught) process.releaseStopSignals();
         if (r.net_started) r.net.stop();
         r.net_started = false;
@@ -647,9 +671,12 @@ pub const Runner = struct {
     fn ringLoop(r: *Runner) void {
         while (!r.stopping.load(.acquire)) {
             r.sleepOrWake(20);
-            if (r.stopping.load(.acquire)) return;
+            if (r.stopping.load(.acquire)) break;
             r.drain();
         }
+        // Once more as the machine stops: the guest's last reports, from the helper's own
+        // mapping of the rings where there is one.
+        r.drain();
     }
 
     /// At the end, once nothing writes to the rings or the disk: the rings drained, the bridge's
@@ -659,8 +686,8 @@ pub const Runner = struct {
         if (!r.bridge_ready) return;
         r.bridge_mutex.lock();
         defer r.bridge_mutex.unlock();
-        // The rings are drained only when the machine never ran: once `run` returned they are
-        // gone with the guest's memory, and `region` with them.
+        // The rings are read from the helper's own mapping on macOS, which stays until the end;
+        // elsewhere only when the machine never ran, as `run` drops them when libkrun's loop ends.
         r.drainRingsLocked();
         r.bridge.flushFacts();
         r.noteOpinions();
@@ -672,7 +699,6 @@ pub const Runner = struct {
     }
 
     fn drain(r: *Runner) void {
-        if (r.region == null) return;
         r.bridge_mutex.lock();
         defer r.bridge_mutex.unlock();
         r.drainRingsLocked();
@@ -1151,6 +1177,7 @@ test "a computer's MAC address is locally administered, unicast, and its own" {
 }
 
 test {
+    _ = ring_map;
     _ = ssh_mod;
     _ = net_mod;
     _ = signin_mod;
