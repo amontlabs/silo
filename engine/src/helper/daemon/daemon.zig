@@ -19,6 +19,7 @@
 //! - `signin`: a sign-in's one-shot callback port;
 //! - `secrets`: the secret values the helper holds;
 //! - `control`: the engine's line to the helper, and SSH's way in;
+//! - `krun`: libkrun, opened at run time, and the machine it builds and runs;
 //! - `Helper`, here: a helper's lifecycle, rules 2 and 3.
 //!
 //! A helper's lifecycle:
@@ -49,6 +50,7 @@ pub const signin = @import("signin.zig");
 pub const secrets = @import("secrets.zig");
 pub const control = @import("control.zig");
 pub const control_json = @import("control_json.zig");
+pub const krun = @import("krun.zig");
 
 const sys = io.sys;
 const Lease = lease.Lease;
@@ -213,6 +215,7 @@ test {
     _ = secrets;
     _ = control;
     _ = control_json;
+    _ = krun;
 }
 
 const testing = std.testing;
