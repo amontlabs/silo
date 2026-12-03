@@ -2,11 +2,12 @@
 //! monitors that wait for what the helper sends unasked, and `silo proxy`'s `connect`.
 //!
 //! Each connection is served by `control.Session` on a thread of its own, at most `conns_max` at
-//! once; one past that is closed as soon as it is taken. A connection that sent `ping` is a
-//! monitor: every event the helper sends unasked (`link_requested`, `port_finished`) goes to each
-//! monitor, never waiting on one that does not read. Reads wait as long as the peer stays: a
-//! monitor sends nothing between events. `stop` ends every connection and returns once each
-//! thread has.
+//! once; one past that is closed as soon as it is taken. A connection becomes a monitor once the
+//! answer to its `ping` is sent: every event the helper sends unasked (`link_requested`,
+//! `port_finished`) then goes to each monitor, never waiting on one that does not read. A reply
+//! and an event to one connection are written under its own lock, so neither cuts the other.
+//! Reads wait as long as the peer stays: a monitor sends nothing between events. `stop` ends every
+//! connection and returns once each thread has.
 
 const std = @import("std");
 const io = @import("io");
@@ -29,26 +30,47 @@ pub const Target = struct {
     command_fn: *const fn (ctx: *anyopaque, conn: *Conn, cmd: *const control.Command) control.Reply,
     /// A new connection to `port` of the computer; null refuses.
     connect_fn: *const fn (ctx: *anyopaque, port: u16) ?Fd,
+    /// The write end of the engine's lifeline, handed over once; null refuses.
+    lifeline_fn: ?*const fn (ctx: *anyopaque) ?Fd = null,
 };
 
 pub const Conn = struct {
     server: *Server,
     fd: Fd,
-    /// Sent `ping`: it gets every event sent unasked.
+    /// The answer to its `ping` was sent: it gets every event sent unasked.
     monitor: std.atomic.Value(bool) = .init(false),
+    /// Held across every write to `fd`: the session's replies and the server's events.
+    write_mutex: sys.Mutex = .{},
     /// The session's thread has returned: the connection can be joined and freed.
     done: std.atomic.Value(bool) = .init(false),
     end: control.End = .failed,
     thread: std.Thread = undefined,
     session: control.Session = .{},
 
-    /// Marks the connection a monitor, as `ping` does.
-    pub fn watch(conn: *Conn) void {
-        conn.monitor.store(true, .release);
+    fn handler(conn: *Conn) control.Handler {
+        return .{
+            .ctx = conn,
+            .command_fn = command,
+            .connect_fn = connect,
+            .lifeline_fn = if (conn.server.target.lifeline_fn != null) lifeline else null,
+            .replied_fn = replied,
+        };
     }
 
-    fn handler(conn: *Conn) control.Handler {
-        return .{ .ctx = conn, .command_fn = command, .connect_fn = connect };
+    fn lifeline(ctx: *anyopaque) ?Fd {
+        const conn: *Conn = @ptrCast(@alignCast(ctx));
+        const t = conn.server.target;
+        const f = t.lifeline_fn orelse return null;
+        return f(t.ctx);
+    }
+
+    /// A `ping` answered: from now on the connection gets every event, each after that answer.
+    fn replied(ctx: *anyopaque, cmd: *const control.Command) void {
+        const conn: *Conn = @ptrCast(@alignCast(ctx));
+        switch (cmd.*) {
+            .ping => conn.monitor.store(true, .release),
+            else => {},
+        }
     }
 
     fn command(ctx: *anyopaque, cmd: *const control.Command) control.Reply {
@@ -102,16 +124,20 @@ pub const Server = struct {
         s.wake.signal();
         if (s.thread) |t| t.join();
         s.thread = null;
+        // Every connection leaves the slots under the lock, so no event is written to one being
+        // freed; each is then ended and joined outside it, since a session may wait for it.
+        var ending: [conns_max]?*Conn = @splat(null);
         s.mutex.lock();
-        for (&s.slots) |*slot| {
+        for (&s.slots, &ending) |*slot, *e| {
             const conn = slot.* orelse continue;
             _ = c.shutdown(conn.fd, 2);
+            e.* = conn;
+            slot.* = null;
         }
         s.mutex.unlock();
-        for (&s.slots) |*slot| {
-            const conn = slot.* orelse continue;
+        for (ending) |e| {
+            const conn = e orelse continue;
             s.free(conn);
-            slot.* = null;
         }
         s.listener.close();
         s.wake.deinit();
@@ -129,6 +155,8 @@ pub const Server = struct {
         for (s.slots) |slot| {
             const conn = slot orelse continue;
             if (!conn.monitor.load(.acquire) or conn.done.load(.acquire)) continue;
+            conn.write_mutex.lock();
+            defer conn.write_mutex.unlock();
             if (!sendNow(conn.fd, line)) _ = c.shutdown(conn.fd, 2);
         }
     }
@@ -185,6 +213,7 @@ pub const Server = struct {
             return;
         };
         conn.* = .{ .server = s, .fd = fd };
+        conn.session.write_lock = &conn.write_mutex;
         conn.thread = std.Thread.spawn(.{}, Conn.run, .{conn}) catch {
             s.gpa.destroy(conn);
             s.turned_away += 1;

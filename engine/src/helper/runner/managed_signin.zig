@@ -34,6 +34,9 @@ pub const callback_port: u32 = 2202;
 pub const ports_max = 4;
 /// What a forward's exchange waits for each read or write of the guest.
 const exchange_timeout_ms = 10_000;
+/// What a forward's exchange takes in all: a guest that sends its reply a byte at a time never
+/// holds the port's one thread longer.
+const exchange_total_ms = 15_000;
 /// What a link's sender has to write its frame.
 const frame_timeout_ms = 2_000;
 
@@ -155,6 +158,8 @@ pub const Port = struct {
 
     fn exchange(ctx: *anyopaque, request: []const u8, reply: listener.Reply) listener.ExchangeError!void {
         const p: *Port = @ptrCast(@alignCast(ctx));
+        const start_ns = sys.tryAwakeNs() catch return error.UpstreamFailed;
+        const deadline_ns = start_ns + exchange_total_ms * std.time.ns_per_ms;
         const fd = io.socket.connect(p.ports.callbackPath()) catch return error.UpstreamFailed;
         defer sys.close(fd);
         io.socket.setTimeouts(fd, exchange_timeout_ms);
@@ -168,6 +173,10 @@ pub const Port = struct {
         defer std.crypto.secureZero(u8, &buf);
         var any = false;
         while (true) {
+            const now = sys.tryAwakeNs() catch return error.UpstreamFailed;
+            if (now >= deadline_ns) return error.UpstreamFailed;
+            const left_ms: u32 = @intCast(@min((deadline_ns - now) / std.time.ns_per_ms + 1, exchange_timeout_ms));
+            io.socket.setTimeouts(fd, left_ms);
             const n = io.socket.recvSome(fd, &buf) catch return error.UpstreamFailed;
             const got = n orelse return error.UpstreamFailed;
             if (got == 0) break;

@@ -833,6 +833,8 @@ test "a checkpoint keeps the disk as it was, and a fork of it gets that disk, sc
     var dest2_buf: sys.PathBuf = undefined;
     const dest2 = try sys.pathZ(&dest2_buf, "{s}/computers/c-fork2", .{w.data()});
     try expectErr(.refused, try ask(run.r, .{ .fork = .{ .target_id = 7, .dest_dir = dest2 } }));
+    // The folder it made for the fork is gone with it.
+    try testing.expectError(error.NotFound, sys.stat(dest2));
     try run.stop();
 }
 
@@ -987,11 +989,7 @@ test "a server serves every connection at once, sends events to monitors alone, 
     const dir = try daemon.lock.TestDir.make();
     defer removeTree(dir.path());
     const T = struct {
-        fn command(_: *anyopaque, conn: *serve.Conn, cmd: *const control.Command) control.Reply {
-            switch (cmd.*) {
-                .ping => conn.watch(),
-                else => {},
-            }
+        fn command(_: *anyopaque, _: *serve.Conn, _: *const control.Command) control.Reply {
             return .ok;
         }
         fn connect(_: *anyopaque, _: u16) ?sys.Fd {
@@ -1034,4 +1032,163 @@ test "a server serves every connection at once, sends events to monitors alone, 
         cl.close();
         gpa.destroy(cl);
     }
+}
+
+fn heldValue(r: *managed.Runner, id: u64) ?[]const u8 {
+    return r.vault.get(&r.attached, id);
+}
+
+fn boundaryValue(r: *managed.Runner, placeholder: []const u8) ?[]const u8 {
+    const shared = r.net.shared orelse return null;
+    for (shared.policies.current.cfg.secrets) |s| {
+        if (std.mem.eql(u8, s.placeholder, placeholder)) return s.value;
+    }
+    return null;
+}
+
+test "a detach the boundary failed is no detach: its retry applies again, and only a success answers ok" {
+    var w = try World.make(1, try limited(1, &.{"api.anthropic.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = "value-five-0123456789" } }));
+    for ([_]managed.Net.ApplyError{ error.Failed, error.TimedOut }) |fault| {
+        run.r.net.test_fault = fault;
+        run.r.net.test_faults = 2;
+        try expectErr(.failed, try ask(run.r, .{ .detach_secret = .{ .id = 5 } }));
+        // The retry is a detach again, and fails again: never an ok while it is not done.
+        try expectErr(.failed, try ask(run.r, .{ .wipe_secret = .{ .id = 5 } }));
+        if (fault == error.Failed) {
+            // The boundary still holds the value: so does the helper, for the retry.
+            try testing.expectEqualStrings("value-five-0123456789", heldValue(run.r, 5).?);
+            try testing.expectEqualStrings("value-five-0123456789", boundaryValue(run.r, "silo-secret-0000000000000005").?);
+        } else {
+            // In force at the boundary but not acknowledged: the helper keeps it until a retry
+            // succeeds.
+            try testing.expect(heldValue(run.r, 5) != null);
+            try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = "value-five-0123456789" } }));
+        }
+    }
+    try expectOk(try ask(run.r, .{ .detach_secret = .{ .id = 5 } }));
+    try testing.expect(heldValue(run.r, 5) == null);
+    try testing.expect(boundaryValue(run.r, "silo-secret-0000000000000005") == null);
+    try run.stop();
+}
+
+test "a policy whose apply timed out is not applied: its retry applies again, and only a success answers ok" {
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    run.r.net.test_fault = error.TimedOut;
+    run.r.net.test_faults = 2;
+    try expectErr(.failed, try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .closed } }));
+    try testing.expectEqual(@as(u64, 1), (try status(run.r)).policy_epoch);
+    try expectErr(.failed, try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .closed } }));
+    try testing.expectEqual(@as(u64, 1), (try status(run.r)).policy_epoch);
+    try expectOk(try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .closed } }));
+    try testing.expectEqual(@as(u64, 2), (try status(run.r)).policy_epoch);
+    try testing.expectEqual(boundaryMode(.closed), run.r.net.shared.?.policies.current.cfg.mode);
+    try run.stop();
+}
+
+test "a new value for a secret the boundary refused leaves the old one held, at the helper and the boundary" {
+    var w = try World.make(1, try limited(1, &.{"api.anthropic.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = "first-value-0123456789" } }));
+    run.r.net.test_fault = error.Failed;
+    run.r.net.test_faults = 1;
+    try expectErr(.failed, try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = "second-value-0123456789" } }));
+    try testing.expectEqualStrings("first-value-0123456789", heldValue(run.r, 5).?);
+    try testing.expectEqualStrings("first-value-0123456789", boundaryValue(run.r, "silo-secret-0000000000000005").?);
+    try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = "second-value-0123456789" } }));
+    try testing.expectEqualStrings("second-value-0123456789", heldValue(run.r, 5).?);
+    try testing.expectEqualStrings("second-value-0123456789", boundaryValue(run.r, "silo-secret-0000000000000005").?);
+    try run.stop();
+}
+
+/// The pid of the gvproxy that runs now, once it is not `not`; null when none came in time.
+fn gvproxyOtherThan(r: *managed.Runner, not: ?c.pid_t) ?c.pid_t {
+    var tries: usize = 0;
+    while (tries < 500) : (tries += 1) {
+        r.mutex.lock();
+        const now = if (r.net.supervisor) |sup| sup.gv_pid else null;
+        const running = if (r.net.supervisor) |sup| sup.pid != null else false;
+        r.mutex.unlock();
+        if (running) {
+            if (now) |p| {
+                const other = if (not) |n| p != n else true;
+                if (other) return p;
+            }
+        }
+        sys.sleepMs(10);
+    }
+    return null;
+}
+
+fn processGone(pid: c.pid_t) bool {
+    var tries: usize = 0;
+    while (tries < 300) : (tries += 1) {
+        if (c.kill(pid, @fromBackingInt(@intCast(0))) != 0) return true;
+        sys.sleepMs(10);
+    }
+    return false;
+}
+
+test "each gvproxy started after its lifeline ended gets a fresh one, which the engine takes, and its cut ends that gvproxy" {
+    if (!is_darwin) return;
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    const first = gvproxyOtherThan(run.r, null) orelse return error.TestUnexpectedResult;
+    // The engine takes lifeline 1 over the control socket; the helper keeps no copy.
+    const line1 = try control.takeLifeline(run.r.socketPath(), sys.geteuid(), 5000);
+    try testing.expectError(error.Refused, control.takeLifeline(run.r.socketPath(), sys.geteuid(), 5000));
+    // A failed narrowing: the engine cuts it. gvproxy ends, and starts again on lifeline 2.
+    sys.close(line1);
+    try testing.expect(processGone(first));
+    const second = gvproxyOtherThan(run.r, first) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 2), run.r.net.lifelines_made);
+    // Its line holds: it is not started again and again.
+    sys.sleepMs(300);
+    try testing.expectEqual(second, gvproxyOtherThan(run.r, null).?);
+    try testing.expectEqual(@as(u32, 2), run.r.net.lifelines_made);
+    const line2 = try control.takeLifeline(run.r.socketPath(), sys.geteuid(), 5000);
+    try testing.expect(run.r.takeLifelineFd() == null);
+    // The cut of lifeline 2 ends the gvproxy started on it.
+    sys.close(line2);
+    try testing.expect(processGone(second));
+    const third = gvproxyOtherThan(run.r, second) orelse return error.TestUnexpectedResult;
+    try testing.expect(third != first);
+    try testing.expectEqual(@as(u32, 3), run.r.net.lifelines_made);
+    try run.stop();
+}
+
+test "the lifeline the engine gave at launch ends gvproxy, and the next one is the helper's to give" {
+    if (!is_darwin) return;
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var pipe: [2]c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&pipe));
+    Fake.reset();
+    var lib = krun.Lib.fromTable(Fake.table);
+    var opts = options(&w, 1);
+    opts.lifeline = pipe[0];
+    const r = try managed.Runner.create(gpa, &lib, opts);
+    try testing.expectEqual(managed.Claimed.boot, try r.claim());
+    try r.start();
+    // The engine holds the only write end: the helper has none to give.
+    try testing.expect(r.takeLifelineFd() == null);
+    const first = gvproxyOtherThan(r, null) orelse return error.TestUnexpectedResult;
+    sys.close(pipe[1]);
+    try testing.expect(processGone(first));
+    _ = gvproxyOtherThan(r, first) orelse return error.TestUnexpectedResult;
+    const line = r.takeLifelineFd() orelse return error.TestUnexpectedResult;
+    sys.close(line);
+    try testing.expect(r.requestStop());
+    r.deinit();
+    try lib.close();
 }

@@ -9,6 +9,7 @@
 //! memory, and the text wiped; the configuration wipes its values when it is freed.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const io = @import("io");
 const daemon = @import("helper_daemon");
 const boundary = @import("boundary");
@@ -76,19 +77,30 @@ pub const Net = struct {
     handoff_running: bool = false,
     /// The boundary's own count of configurations: only grows.
     epoch: u64 = 0,
+    /// The policy in force at the boundary: the helper's, or a newer one whose apply timed out
+    /// and is not acknowledged. Secrets are attached and detached under it.
+    in_force: lease.Policy = .{},
     /// The computer's end of the link, which libkrun takes; -1 once handed over.
     krun_link: Fd = -1,
     /// gvproxy's end of the link, kept for every start of gvproxy.
     gv_link: Fd = -1,
-    /// The read end of the engine's lifeline, which the guard watches.
+    /// The read end of the lifeline the next gvproxy's guard watches: the engine's, or one the
+    /// helper made once the one before ended.
     lifeline_read: Fd = -1,
     /// The write end of a lifeline the helper made itself, until the engine takes it.
     lifeline_write: ?Fd = null,
+    /// Lifelines the helper made, the first one included.
+    lifelines_made: u32 = 0,
     supervisor: ?Supervisor = null,
     dns_text: [32:0]u8 = @splat(0),
     handoff_path: sys.PathBuf = @splat(0),
     log_path: sys.PathBuf = @splat(0),
     mutex: sys.Mutex = .{},
+    /// Tests only: the next `test_faults` boundary applies fail with `test_fault`. A
+    /// `TimedOut` puts the configuration in force first, as one whose cut connections did not
+    /// leave in time does.
+    test_faults: u32 = 0,
+    test_fault: ApplyError = error.Failed,
 
     /// Starts the boundary with `policy` and `secrets`, Silo's resolver and the hand-off socket
     /// in `dir`, and gvproxy when `gv` is given. `lifeline` is the engine's: without one, the
@@ -99,6 +111,7 @@ pub const Net = struct {
         n.record = boundary.record.Record.open(n.gpa, rp, &n.computer_text) catch return error.RecordFailed;
         n.record_open = true;
         n.epoch += 1;
+        n.in_force = policy.*;
         const cfg = configOf(n.gpa, &n.computer_text, n.roots, n.epoch, policy, secrets) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadConfig, error.BadPlace, error.BadAddress => return error.BoundaryFailed,
@@ -130,11 +143,7 @@ pub const Net = struct {
         if (lifeline) |fd| {
             n.lifeline_read = fd;
         } else {
-            var p: [2]Fd = undefined;
-            if (c.pipe(&p) != 0) return error.LifelineFailed;
-            for (p) |fd| _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
-            n.lifeline_read = p[0];
-            n.lifeline_write = p[1];
+            n.newLifeline() catch return error.LifelineFailed;
         }
         _ = std.fmt.bufPrint(&n.dns_text, "127.0.0.1:{d}", .{n.dns.port}) catch return error.BadPath;
         const lp = sys.pathZ(&n.log_path, "{s}/gvproxy.log", .{dir}) catch return error.BadPath;
@@ -160,6 +169,41 @@ pub const Net = struct {
         return n.krun_link;
     }
 
+    /// A fresh lifeline: its read end for the next gvproxy's guard, in place of the one before,
+    /// and its write end for the engine to take, in place of one it never took.
+    fn newLifeline(n: *Net) error{PipeFailed}!void {
+        var p: [2]Fd = undefined;
+        if (c.pipe(&p) != 0) return error.PipeFailed;
+        for (p) |fd| _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+        if (n.supervisor) |*sup| sup.setEngineLine(p[0]) catch |err| switch (err) {
+            // Every gvproxy of a managed computer runs under its guard.
+            error.NoGuard => {},
+        };
+        if (n.lifeline_read >= 0) sys.close(n.lifeline_read);
+        n.lifeline_read = p[0];
+        n.mutex.lock();
+        defer n.mutex.unlock();
+        if (n.lifeline_write) |old| sys.close(old);
+        n.lifeline_write = p[1];
+        n.lifelines_made += 1;
+    }
+
+    /// Whether the lifeline the next gvproxy would get has ended: its write end is closed, by
+    /// the engine's cut (GvKill) or as an engine that stopped let it go. Nothing is ever written
+    /// on it, so readable is ended.
+    fn lifelineEnded(n: *Net) bool {
+        if (n.lifeline_read < 0) return false;
+        var fds = [_]io.socket.PollFd{.{ .fd = n.lifeline_read, .events = io.socket.poll_in, .revents = 0 }};
+        const ready = io.socket.pollMany(&fds, 0) catch return false;
+        return ready > 0 and fds[0].revents != 0;
+    }
+
+    /// A gvproxy about to start never starts on a lifeline that ended, which would end it at
+    /// once and start it again without end: it gets a fresh one.
+    fn freshenLifeline(n: *Net) error{PipeFailed}!void {
+        if (n.lifelineEnded()) try n.newLifeline();
+    }
+
     /// The write end of the lifeline the helper made, once: closing it ends gvproxy.
     pub fn takeLifeline(n: *Net) ?Fd {
         n.mutex.lock();
@@ -175,23 +219,74 @@ pub const Net = struct {
     /// returns. `TimedOut`: connections cut did not leave in time.
     pub fn applyBoundary(n: *Net, policy: *const lease.Policy, secrets: []const Secret) ApplyError!void {
         const shared = n.shared orelse return error.Failed;
+        var planted: ?ApplyError = null;
+        if (builtin.is_test and n.test_faults > 0) {
+            n.test_faults -= 1;
+            switch (n.test_fault) {
+                error.TimedOut => planted = error.TimedOut,
+                error.OutOfMemory, error.Refused, error.Failed => return n.test_fault,
+            }
+        }
+        // Older policies whose connections have left since are let go first.
+        n.sweep();
         n.epoch += 1;
         const cfg = configOf(n.gpa, &n.computer_text, n.roots, n.epoch, policy, secrets) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadConfig, error.BadPlace, error.BadAddress => return error.Refused,
         };
+        const wanted = policy.*;
         shared.policies.apply(cfg, apply_timeout_ms) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadSecrets => return error.Refused,
             error.NotNewer => return error.Failed,
-            error.TimedOut => return error.TimedOut,
+            error.TimedOut => {
+                // In force, though its cut connections have not all left.
+                n.in_force = wanted;
+                return error.TimedOut;
+            },
         };
+        n.in_force = wanted;
+        if (planted) |e| return e;
     }
 
     /// gvproxy's change for a new policy: started again when it crosses `closed` and the rest.
     pub fn applyGvproxy(n: *Net, applied: *lease.Policy, p: *const lease.Policy) error{Failed}!void {
         const sup = if (n.supervisor) |*s| s else return;
+        n.freshenLifeline() catch return error.Failed;
         _ = sup.applyPolicy(applied, p) catch return error.Failed;
+    }
+
+    /// Lets go of every older policy the boundary holds that no connection holds any more.
+    pub fn sweep(n: *Net) void {
+        const shared = n.shared orelse return;
+        shared.policies.sweep() catch |err| switch (err) {
+            // Let go at the next sweep.
+            error.OutOfMemory => {},
+        };
+    }
+
+    /// Older policies the boundary still holds for connections that have not left: a narrowing
+    /// whose apply timed out, until its cut connections are gone.
+    pub fn lingering(n: *Net) usize {
+        const shared = n.shared orelse return 0;
+        return shared.policies.lingering.items.len;
+    }
+
+    /// Whether gvproxy runs under the helper and ended: reaped, and with it what it confirmed and
+    /// every connection it held.
+    pub fn gvproxyEnded(n: *Net) bool {
+        const sup = if (n.supervisor) |*s| s else return false;
+        _ = sup.poll() catch return false;
+        return sup.pid == null;
+    }
+
+    /// Starts gvproxy again with the newer of `applied` and `leased` (GvLease), on a fresh
+    /// lifeline when the one before ended. A start that fails is tried again at the next tick.
+    pub fn startGvproxy(n: *Net, applied: *lease.Policy, leased: *const lease.Policy) void {
+        const sup = if (n.supervisor) |*s| s else return;
+        if (sup.pid != null) return;
+        n.freshenLifeline() catch return;
+        _ = sup.start(applied, leased) catch return;
     }
 
     /// Ends gvproxy, and with it the computer's network.
@@ -201,20 +296,6 @@ pub const Net = struct {
             // The child is already gone, or cannot be signalled: nothing more to end here.
             error.WaitFailed, error.KillFailed => {},
         };
-    }
-
-    /// What gvproxy's supervisor saw since the last tick: when gvproxy ended by itself, it is
-    /// started again with the newer of `applied` and the lease's policy (GvLease). True when the
-    /// policy the helper applies changed in the restart.
-    pub fn tick(n: *Net, dir: [:0]const u8, applied: *lease.Policy) bool {
-        const sup = if (n.supervisor) |*s| s else return false;
-        const ended = sup.poll() catch return false;
-        if (ended == null and sup.pid != null) return false;
-        const before = applied.epoch;
-        // A lease that cannot be read restarts gvproxy with what the helper applies.
-        const now = lease.read(dir) catch lease.Lease{ .computer = 0, .policy = applied.* };
-        _ = sup.start(applied, &now.policy) catch return false;
-        return applied.epoch != before;
     }
 
     /// Whether gvproxy runs now.

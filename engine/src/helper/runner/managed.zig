@@ -49,6 +49,7 @@ const ext4 = storage.ext4;
 
 pub const Fd = sys.Fd;
 pub const Gvproxy = net_mod.Gvproxy;
+pub const Net = net_mod.Net;
 
 /// The report ring's size.
 pub const ring_bytes: usize = 2 * 1024 * 1024;
@@ -255,8 +256,12 @@ pub const Runner = struct {
         try r.net.start(r.dir(), &r.helper.applied, &.{}, r.opts.gvproxy, r.opts.lifeline, &r.helper.leased.policy, &r.helper.applied);
         try r.buildMachine();
         try r.startControl();
-        r.phase = .booted;
-        r.helper.didBoot();
+        {
+            r.mutex.lock();
+            defer r.mutex.unlock();
+            r.phase = .booted;
+            r.helper.didBoot();
+        }
         r.threads[0] = try std.Thread.spawn(.{}, tickLoop, .{r});
         if (r.region != null) r.threads[1] = try std.Thread.spawn(.{}, ringLoop, .{r});
         if (r.pty != null) r.threads[2] = try std.Thread.spawn(.{}, consoleLoop, .{r});
@@ -388,7 +393,7 @@ pub const Runner = struct {
         r.server = .{
             .gpa = r.gpa,
             .listener = try control.Listener.open(r.socketPath()),
-            .target = .{ .ctx = r, .command_fn = command, .connect_fn = connect },
+            .target = .{ .ctx = r, .command_fn = command, .connect_fn = connect, .lifeline_fn = lifeline },
             .uid = sys.geteuid(),
         };
         r.server.start() catch |err| {
@@ -423,6 +428,9 @@ pub const Runner = struct {
             error.EventLoopExited, error.AlreadyRun => {},
         };
         r.stopping.store(true, .release);
+        r.mutex.lock();
+        r.phase = .exited;
+        r.mutex.unlock();
         return if (r.stop_asked.load(.acquire)) .stopped else .failed;
     }
 
@@ -448,12 +456,13 @@ pub const Runner = struct {
         r.stopping.store(true, .release);
         if (r.wake) |*w| w.signal();
         if (r.signals) |*w| w.signal();
-        if (r.serving) r.server.stop();
-        r.serving = false;
+        // The links and the ports send events through the server: they end first.
         if (r.links_running) r.links.stop();
         r.links_running = false;
         if (r.ports_ready) r.ports.closeAll();
         r.ports_ready = false;
+        if (r.serving) r.server.stop();
+        r.serving = false;
         for (&r.threads) |*t| {
             if (t.*) |th| th.join();
             t.* = null;
@@ -512,13 +521,28 @@ pub const Runner = struct {
             if (r.stopping.load(.acquire)) return;
             r.mutex.lock();
             defer r.mutex.unlock();
-            if (r.net.tick(r.dir(), &r.helper.applied)) r.applyBoundaryLocked() catch |err| switch (err) {
-                // gvproxy restarted with the lease's newer policy; the boundary keeps the one
-                // before until the next policy, and gvproxy's own `-closed` holds meanwhile.
-                error.OutOfMemory, error.Refused, error.TimedOut, error.Failed => {},
-            };
+            r.restartGvproxy();
             r.pauseOnFault();
         }
+    }
+
+    /// gvproxy that ended, started again (GvLease): with the newer of the policy the helper
+    /// applies and the lease's, which the boundary takes first, and on a fresh lifeline when the
+    /// one before ended. While a narrowing that timed out still has connections leaving, the
+    /// network stays off; when the boundary refuses the lease's policy, gvproxy waits for the
+    /// next tick.
+    fn restartGvproxy(r: *Runner) void {
+        r.net.sweep();
+        if (!r.net.gvproxyEnded()) return;
+        if (r.net.lingering() > 0) return;
+        const now = lease.read(r.dir()) catch lease.Lease{ .computer = r.opts.computer, .policy = r.helper.applied };
+        const newer = lease.newer(&r.helper.applied, &now.policy).*;
+        if (newer.epoch > r.helper.applied.epoch) {
+            var list: [lease.secrets_max]net_mod.Secret = undefined;
+            r.net.applyBoundary(&newer, r.secretList(&list, null, null)) catch return;
+            _ = r.helper.apply(&newer);
+        }
+        r.net.startGvproxy(&r.helper.applied, &now.policy);
     }
 
     fn pauseOnFault(r: *Runner) void {
@@ -615,11 +639,17 @@ pub const Runner = struct {
 
     // --- Commands.
 
-    fn command(ctx: *anyopaque, conn: *serve.Conn, cmd: *const control.Command) control.Reply {
+    fn command(ctx: *anyopaque, _: *serve.Conn, cmd: *const control.Command) control.Reply {
         const r: *Runner = @ptrCast(@alignCast(ctx));
         switch (cmd.*) {
-            .ping => {
-                conn.watch();
+            .ping => return .ok,
+            // The ports keep their own lock: a slow callback never holds up another command.
+            .open_port => |o| {
+                r.ports.open(o.port_id, o.link_url) catch return refused;
+                return .ok;
+            },
+            .close_port => |k| {
+                r.ports.close(k.port_id);
                 return .ok;
             },
             else => {},
@@ -646,18 +676,17 @@ pub const Runner = struct {
             .fork => |f| r.fork(f.target_id, f.dest_dir),
             // The engine restores while the helper is stopped.
             .restore => refused,
-            .open_port => |o| blk: {
-                r.ports.open(o.port_id, o.link_url) catch break :blk refused;
-                break :blk .ok;
-            },
-            .close_port => |k| blk: {
-                r.ports.close(k.port_id);
-                break :blk .ok;
-            },
+            // Taken before the lock, by `command`.
+            .open_port, .close_port => refused,
             .stop => if (r.requestStop()) .ok else failed,
-            // Answered by `connect`, never here.
-            .connect => refused,
+            // Answered by `connect_fn` and `lifeline_fn`, never here.
+            .connect, .lifeline => refused,
         };
+    }
+
+    fn lifeline(ctx: *anyopaque) ?Fd {
+        const r: *Runner = @ptrCast(@alignCast(ctx));
+        return r.takeLifelineFd();
     }
 
     fn connect(ctx: *anyopaque, port: u16) ?Fd {
@@ -668,46 +697,57 @@ pub const Runner = struct {
         return io.socket.connect(path) catch null;
     }
 
+    /// A policy the boundary failed to apply: the helper still applies the one before, so a
+    /// retry applies it again. A narrowing whose cut connections did not leave ends the network.
+    fn boundaryFailed(r: *Runner, err: net_mod.Net.ApplyError) control.Reply {
+        switch (err) {
+            error.TimedOut => r.net.killGvproxy(),
+            error.OutOfMemory, error.Failed => {},
+            error.Refused => return refused,
+        }
+        return failed;
+    }
+
     fn applyPolicy(r: *Runner, a: *const control.ApplyPolicy) control.Reply {
         const p = a.policy() orelse return .{ .err = .{ .code = .bad_command } };
         if (p.epoch <= r.helper.applied.epoch) return .ok;
-        const before = r.helper.applied;
-        r.helper.applied = p;
         // The boundary first: every connection the policy no longer allows is cut before the
-        // helper says it applies it (ConnsCut).
-        r.applyBoundaryLocked() catch |err| switch (err) {
-            error.TimedOut => {
-                // Connections cut did not leave: the computer's network ends instead.
-                r.net.killGvproxy();
-                return failed;
-            },
-            error.OutOfMemory, error.Refused, error.Failed => {
-                r.helper.applied = before;
-                return failed;
-            },
-        };
-        var gv_applied = before;
+        // helper says it applies it (ConnsCut). Until then the helper applies the one before.
+        var list: [lease.secrets_max]net_mod.Secret = undefined;
+        r.net.applyBoundary(&p, r.secretList(&list, null, null)) catch |err| return r.boundaryFailed(err);
+        var gv_applied = r.helper.applied;
+        _ = r.helper.apply(&p);
         r.net.applyGvproxy(&gv_applied, &p) catch {
+            // gvproxy starts again with it on the next tick.
             r.net.killGvproxy();
             return failed;
         };
         return .ok;
     }
 
-    fn secretList(r: *Runner, out: *[lease.secrets_max]net_mod.Secret) []const net_mod.Secret {
+    /// The secrets attached, `skip` left out and `extra` added: what the boundary is told.
+    fn secretList(r: *Runner, out: *[lease.secrets_max]net_mod.Secret, skip: ?u64, extra: ?net_mod.Secret) []const net_mod.Secret {
         var n: usize = 0;
         for (&r.secrets) |*s| {
             if (s.id == 0) continue;
+            if (skip) |id| {
+                if (s.id == id) continue;
+            }
             const value = r.vault.get(&r.attached, s.id) orelse continue;
             out[n] = .{ .id = s.id, .name = s.name(), .placeholder = s.placeholder(), .value = value, .hosts = s.hostSlice() };
+            n += 1;
+        }
+        if (extra) |e| {
+            out[n] = e;
             n += 1;
         }
         return out[0..n];
     }
 
-    fn applyBoundaryLocked(r: *Runner) net_mod.Net.ApplyError!void {
-        var list: [lease.secrets_max]net_mod.Secret = undefined;
-        return r.net.applyBoundary(&r.helper.applied, r.secretList(&list));
+    /// Tells the boundary the secrets of `list` under the policy in force there now.
+    fn applySecrets(r: *Runner, list: []const net_mod.Secret) net_mod.Net.ApplyError!void {
+        const in_force = r.net.in_force;
+        return r.net.applyBoundary(&in_force, list);
     }
 
     fn findSecret(r: *Runner, id: u64) ?*Secret {
@@ -717,11 +757,16 @@ pub const Runner = struct {
         return null;
     }
 
+    /// A secret attached, or its value replaced: the boundary takes it first, and only then does
+    /// the helper keep it, in place of what it held. A refusal leaves both as they were.
     fn attachSecret(r: *Runner, a: *const control.AttachSecret) control.Reply {
-        _ = r.forget(a.id);
-        const slot = r.findSecret(0) orelse return refused;
-        if (r.attached.secret_count >= lease.secrets_max) return refused;
+        const held = r.findSecret(a.id);
+        if (held == null and (r.findSecret(0) == null or r.attached.secret_count >= lease.secrets_max)) return refused;
         var s: Secret = .{ .id = a.id, .epoch = a.epoch };
+        defer {
+            std.crypto.secureZero(u8, &s.name_buf);
+            std.crypto.secureZero(u8, &s.placeholder_buf);
+        }
         for (a.hosts) |h| s.hosts.add(h) catch return .{ .err = .{ .code = .bad_command } };
         @memcpy(s.name_buf[0..a.name.len], a.name);
         s.name_len = a.name.len;
@@ -735,21 +780,23 @@ pub const Runner = struct {
             const ph = std.fmt.bufPrint(&s.placeholder_buf, "silo-secret-{s}", .{hex}) catch return failed;
             s.placeholder_len = ph.len;
         }
+        var list: [lease.secrets_max]net_mod.Secret = undefined;
+        const extra: net_mod.Secret = .{ .id = a.id, .name = s.name(), .placeholder = s.placeholder(), .value = a.value, .hosts = s.hostSlice() };
+        r.applySecrets(r.secretList(&list, a.id, extra)) catch |err| return r.boundaryFailed(err);
+        // The boundary holds the new value: the helper keeps it, and wipes the one before.
+        _ = r.forget(a.id);
+        const slot = r.findSecret(0) orelse return failed;
         r.attached.secrets[r.attached.secret_count] = a.id;
         r.attached.secret_count += 1;
         r.vault.put(&r.attached, a.id, a.value, daemon.secrets.digestOf(a.value)) catch {
+            // The vault took every value it was asked for before: the boundary goes back to
+            // the secrets the helper holds.
             _ = r.forget(a.id);
-            return refused;
+            var again: [lease.secrets_max]net_mod.Secret = undefined;
+            r.applySecrets(r.secretList(&again, null, null)) catch |err| return r.boundaryFailed(err);
+            return failed;
         };
         slot.* = s;
-        r.applyBoundaryLocked() catch |err| {
-            _ = r.forget(a.id);
-            // The boundary keeps the configuration before: the value went nowhere.
-            return switch (err) {
-                error.Refused => refused,
-                error.OutOfMemory, error.TimedOut, error.Failed => failed,
-            };
-        };
         return .ok;
     }
 
@@ -777,17 +824,14 @@ pub const Runner = struct {
         return found;
     }
 
+    /// A secret detached or wiped: the boundary drops it first, cutting every connection that
+    /// held its value, and only then does the helper wipe it. Until the boundary has, the helper
+    /// keeps it, so a retry detaches it again rather than answer a detach never done.
     fn detachSecret(r: *Runner, id: u64) control.Reply {
-        if (!r.forget(id)) return .ok;
-        // Every connection that held the value is cut, and the value wiped from the boundary's
-        // configuration, before the answer.
-        r.applyBoundaryLocked() catch |err| switch (err) {
-            error.TimedOut => {
-                r.net.killGvproxy();
-                return failed;
-            },
-            error.OutOfMemory, error.Refused, error.Failed => return failed,
-        };
+        if (r.findSecret(id) == null) return .ok;
+        var list: [lease.secrets_max]net_mod.Secret = undefined;
+        r.applySecrets(r.secretList(&list, id, null)) catch |err| return r.boundaryFailed(err);
+        _ = r.forget(id);
         return .ok;
     }
 
@@ -833,51 +877,88 @@ pub const Runner = struct {
         return .ok;
     }
 
+    /// Forks checkpoint `target_id` into `dest_dir`: its disk, scrubbed of logins, and the
+    /// token that makes the fork's SSH host keys its own. The token is in place before the disk,
+    /// so a disk in `dest_dir` never boots as its parent; anything that fails leaves `dest_dir`
+    /// as it found it.
     fn fork(r: *Runner, target_id: u64, dest_dir: []const u8) control.Reply {
         if (!r.hook_ready) return failed;
         var db: sys.PathBuf = undefined;
         const dest = sys.pathZ(&db, "{s}", .{dest_dir}) catch return refused;
         var dd: sys.PathBuf = undefined;
         const dest_disk = sys.pathZ(&dd, "{s}/{s}", .{ dest_dir, storage.chain.disk_name }) catch return refused;
-        sys.mkdirPrivate(dest) catch |err| switch (err) {
-            // There already: what matters is that no disk is.
-            error.WriteFailed => {},
-        };
+        var tb: sys.PathBuf = undefined;
+        const dest_token = sys.pathZ(&tb, "{s}/fork.token", .{dest_dir}) catch return refused;
         // Never over a disk that is there.
         if (sys.stat(dest_disk)) |_| return refused else |err| switch (err) {
             error.NotFound => {},
             error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return failed,
         }
+        var made_dir = true;
+        sys.mkdirPrivate(dest) catch |err| switch (err) {
+            // There already, with no disk in it: it stays as it is.
+            error.WriteFailed => made_dir = false,
+        };
+        var token_written = false;
+        const undo = struct {
+            fn f(dir_made: bool, token: bool, d: [:0]const u8, t: [:0]const u8) void {
+                if (token) sys.unlink(t) catch |err| switch (err) {
+                    error.WriteFailed => {},
+                };
+                if (dir_made) sys.rmdir(d) catch |err| switch (err) {
+                    error.WriteFailed => {},
+                };
+            }
+        }.f;
         {
             // The store is the write hook's: no change lands while the fork reads it.
             r.hook.mutex.lock();
             defer r.hook.mutex.unlock();
-            const st = if (r.store) |*s| s else return failed;
+            const st = if (r.store) |*s| s else {
+                undo(made_dir, false, dest, dest_token);
+                return failed;
+            };
             // Only a checkpoint taken: the chain holds its delta, or its base once thinned.
-            const chain = storage.chain.Chain.load(st.s) catch return failed;
+            const chain = storage.chain.Chain.load(st.s) catch {
+                undo(made_dir, false, dest, dest_token);
+                return failed;
+            };
             const known = std.mem.indexOfScalar(u64, chain.deltaIds(), target_id) != null or
                 std.mem.indexOfScalar(u64, chain.baseIds(), target_id) != null;
-            if (!known) return refused;
-            storage.fork.make(st, .{ .checkpoint = target_id }, target_id, &login_token_prefixes) catch return failed;
+            if (!known) {
+                undo(made_dir, false, dest, dest_token);
+                return refused;
+            }
+            storage.fork.make(st, .{ .checkpoint = target_id }, target_id, &login_token_prefixes) catch {
+                undo(made_dir, false, dest, dest_token);
+                return failed;
+            };
         }
         var fb: [storage.io.name_max]u8 = undefined;
         var src_buf: sys.PathBuf = undefined;
-        const made = r.pathIn(&src_buf, storage.chain.fork_raw(&fb, target_id)) catch return failed;
-        sys.rename(made, dest_disk) catch {
-            sys.unlink(made) catch |err| switch (err) {
-                // Left for the next start's cleanup: an unrecorded fork is removed then.
-                error.WriteFailed => {},
-            };
+        const made = r.pathIn(&src_buf, storage.chain.fork_raw(&fb, target_id)) catch {
+            undo(made_dir, false, dest, dest_token);
             return failed;
         };
-        // The fork makes its own SSH host keys on its first boot.
-        var raw: [8]u8 = undefined;
-        sys.randomBytes(&raw) catch return failed;
-        var token: [17]u8 = undefined;
-        lease.hex16(token[0..16], std.mem.readInt(u64, &raw, .little));
-        token[16] = '\n';
-        sys.writeFileAtomic(dest, "fork.token", &token) catch return failed;
-        return .ok;
+        const ok = blk: {
+            var raw: [8]u8 = undefined;
+            sys.randomBytes(&raw) catch break :blk false;
+            var token: [17]u8 = undefined;
+            lease.hex16(token[0..16], std.mem.readInt(u64, &raw, .little));
+            token[16] = '\n';
+            sys.writeFileAtomic(dest, "fork.token", &token) catch break :blk false;
+            token_written = true;
+            sys.rename(made, dest_disk) catch break :blk false;
+            break :blk true;
+        };
+        if (ok) return .ok;
+        // Left for the next start's cleanup when it cannot go now: an unrecorded fork is
+        // removed then.
+        sys.unlink(made) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+        undo(made_dir, token_written, dest, dest_token);
+        return failed;
     }
 };
 
