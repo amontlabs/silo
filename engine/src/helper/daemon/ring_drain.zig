@@ -1262,12 +1262,20 @@ test "with a budget of one, pinned slots committed late are let go and their hea
     while (i < 40) : (i += 1) _ = reader.drain(&buf, .file, 1, seen.sink());
     // The tail moved past the stalled slots, and the kernel takes records again.
     try testing.expect(publishedTail(&buf, 1) > stalled + 2);
+    // The kernel's own count of the records it dropped while the ring was full: the next record
+    // it writes carries exactly these.
+    const full_ring_drops: u32 = @intCast((p.head(1) >> 32) & drops_max);
+    try testing.expect(full_ring_drops > 0 and full_ring_drops < drops_max - 5);
     try testing.expect(p.emit(1, .unlink, "", 5000));
     const before = seen.len;
     i = 0;
     while (i < 40 and seen.len == before) : (i += 1) _ = reader.drain(&buf, .file, 1, seen.sink());
     try testing.expectEqual(before + 1, seen.len);
     try testing.expectEqual(@as(u32, 5000), seen.records[before].pid);
-    // The header's 5 drops, and the kernel's for the full ring, before it.
-    try testing.expect(seen.records[before].gap_before >= 5);
+    // Exactly the late header's 5 drops on top of the kernel's own for the full ring: neither
+    // lost nor counted twice, and both within the count.
+    try testing.expectEqual(full_ring_drops + 5, seen.records[before].gap_before);
+    try testing.expect(!seen.records[before].gap_more);
+    // And nothing the reader still carries: the 5 went to this record.
+    try testing.expectEqual(@as(u64, 0), reader.carried_gap[1]);
 }

@@ -151,26 +151,143 @@ pub fn Conns(comptime cap: usize) type {
     };
 }
 
+/// What one gvproxy may hold on the Mac (`vm/gvproxy/README.md`, "What one computer holds on the
+/// Mac"). Every computer on a Mac shares its ephemeral ports and socket memory, so each bound is
+/// one computer's share of a budget per Mac: the defaults are a single computer's.
+pub const Budget = struct {
+    /// UDP flows holding a host socket and an ephemeral port (`-max-udp-flows`).
+    max_udp_flows: u32 = single.max_udp_flows,
+    /// Pings waiting for a reply (`-max-pings`).
+    max_pings: u32 = single.max_pings,
+    /// DNS queries waiting on the upstream (`-max-dns-lookups`).
+    max_dns_lookups: u32 = single.max_dns_lookups,
+    /// TCP connections relayed or handed off (`-max-tcp-relays`).
+    max_tcp_relays: u32 = single.max_tcp_relays,
+    /// Hand-off connections with 8 MiB socket buffers (`-handoff-large-buffers`).
+    handoff_large_buffers: u32 = single.handoff_large_buffers,
+
+    const single = struct {
+        const max_udp_flows = 1024;
+        const max_pings = 64;
+        const max_dns_lookups = 128;
+        const max_tcp_relays = 1024;
+        const handoff_large_buffers = 4;
+    };
+
+    /// One computer's share when `n` computers run on the Mac: each bound of the single
+    /// computer's budget divided by `n`, never below 1. `n` of 0 counts as 1.
+    ///
+    /// 1 is the smallest share gvproxy can be given: for every one of these flags it reads 0 as
+    /// "keep the default" (patch 0018's `if m.n > 0`, and 0019's `setMax`, which keeps
+    /// `DefaultHandoffLargeBuffers` for 0), so a share of 0 would hand a computer the whole
+    /// single-computer budget. Past 4 computers, the shares of `-handoff-large-buffers` add up
+    /// to more than 4: each computer keeps one connection with 8 MiB buffers.
+    pub fn forComputers(n: u32) Budget {
+        const d = @max(n, 1);
+        return .{
+            .max_udp_flows = share(single.max_udp_flows, d),
+            .max_pings = share(single.max_pings, d),
+            .max_dns_lookups = share(single.max_dns_lookups, d),
+            .max_tcp_relays = share(single.max_tcp_relays, d),
+            .handoff_large_buffers = share(single.handoff_large_buffers, d),
+        };
+    }
+
+    fn share(total: u32, n: u32) u32 {
+        return @max(total / n, 1);
+    }
+};
+
+/// The MTU of the computer's link: 65,520, at which a computer needs no IPv4 fragment
+/// (`-sealed` drops them).
+pub const mtu = "65520";
+/// How long a TCP connection the stack closed first stays in TIME_WAIT: gVisor's 60 s would hold
+/// a computer's relays long after their connections ended.
+pub const tcp_time_wait = "1s";
+
+/// The longest argument list `argvFor` writes, without its closing null.
+pub const argv_max = 32;
+pub const Argv = [argv_max:null]?[*:0]const u8;
+
+/// The bounds' decimal text, which the argument list points into: it lives as long as the list.
+pub const BudgetText = struct {
+    udp: [10:0]u8 = @splat(0),
+    pings: [10:0]u8 = @splat(0),
+    dns: [10:0]u8 = @splat(0),
+    tcp: [10:0]u8 = @splat(0),
+    large: [10:0]u8 = @splat(0),
+};
+
+pub const ArgvError = error{
+    /// `-sealed` without `-dns-upstream`: gvproxy refuses to start (patch 0015).
+    DnsUpstreamMissing,
+};
+
+/// `v` in decimal: a u32 has at most 10 digits, which the buffer always holds.
+fn decimal(buf: *[10:0]u8, v: u32) [*:0]const u8 {
+    var digits: [10]u8 = undefined;
+    var n: usize = 0;
+    var rest = v;
+    while (true) {
+        digits[n] = '0' + @as(u8, @intCast(rest % 10));
+        n += 1;
+        rest /= 10;
+        if (rest == 0) break;
+    }
+    for (0..n) |i| buf[i] = digits[n - 1 - i];
+    buf[n] = 0;
+    return buf[0..n :0].ptr;
+}
+
 /// The arguments gvproxy runs with for `policy`: `-closed` for a closed computer, `-sealed`
-/// otherwise, the boundary deciding each host at the hand-off. The link is descriptor 3.
-pub fn argvFor(policy: *const Policy, program: [*:0]const u8, handoff: [*:0]const u8, out: *[8:null]?[*:0]const u8) [*:null]const ?[*:0]const u8 {
-    out[0] = program;
-    out[1] = switch (policy.mode) {
-        .closed => "-closed",
-        .limited, .open => "-sealed",
-    };
-    out[2] = "-listen-vfkit";
-    out[3] = "fd://3";
-    out[4] = "-outbound-handoff";
-    out[5] = handoff;
-    out[6] = switch (policy.mode) {
-        .closed => null,
-        .limited, .open => "-dns-upstream",
-    };
-    out[7] = switch (policy.mode) {
-        .closed => null,
-        .limited, .open => "none",
-    };
+/// otherwise, the boundary deciding each host at the hand-off. The link is descriptor 3. A sealed
+/// gvproxy asks names of `config.dns_upstream` (`-closed` implies `none`, so it gets none), takes
+/// no SSH forward (`-ssh-port -1`), and holds at most `config.budget`.
+pub fn argvFor(policy: *const Policy, config: *const Config, text: *BudgetText, out: *Argv) ArgvError![*:null]const ?[*:0]const u8 {
+    out.* = @splat(null);
+    var n: usize = 0;
+    const push = struct {
+        fn f(o: *Argv, i: *usize, a: [*:0]const u8) void {
+            o[i.*] = a;
+            i.* += 1;
+        }
+    }.f;
+    push(out, &n, config.program);
+    switch (policy.mode) {
+        .closed => push(out, &n, "-closed"),
+        .limited, .open => {
+            const dns = config.dns_upstream orelse return error.DnsUpstreamMissing;
+            push(out, &n, "-sealed");
+            push(out, &n, "-dns-upstream");
+            push(out, &n, dns);
+        },
+    }
+    push(out, &n, "-listen-vfkit");
+    push(out, &n, "fd://3");
+    push(out, &n, "-outbound-handoff");
+    push(out, &n, config.handoff);
+    push(out, &n, "-mtu");
+    push(out, &n, mtu);
+    push(out, &n, "-ssh-port");
+    push(out, &n, "-1");
+    push(out, &n, "-tcp-time-wait");
+    push(out, &n, tcp_time_wait);
+    if (config.log_file) |f| {
+        push(out, &n, "-log-file");
+        push(out, &n, f);
+    }
+    const b = config.budget;
+    push(out, &n, "-max-udp-flows");
+    push(out, &n, decimal(&text.udp, b.max_udp_flows));
+    push(out, &n, "-max-pings");
+    push(out, &n, decimal(&text.pings, b.max_pings));
+    push(out, &n, "-max-dns-lookups");
+    push(out, &n, decimal(&text.dns, b.max_dns_lookups));
+    push(out, &n, "-max-tcp-relays");
+    push(out, &n, decimal(&text.tcp, b.max_tcp_relays));
+    push(out, &n, "-handoff-large-buffers");
+    push(out, &n, decimal(&text.large, b.handoff_large_buffers));
+    std.debug.assert(n <= argv_max);
     return out;
 }
 
@@ -248,8 +365,13 @@ pub const guard_link: c.fd_t = 3;
 pub const guard_engine_line: c.fd_t = 4;
 pub const guard_helper_line: c.fd_t = 5;
 pub const guard_report: c.fd_t = 6;
-/// gvproxy's arguments a guard passes on, at most.
-pub const guard_argv_max = 12;
+/// gvproxy's arguments a guard passes on, at most: the longest list `argvFor` writes after the
+/// program, with room to spare.
+pub const guard_argv_max = 40;
+
+comptime {
+    std.debug.assert(argv_max - 1 <= guard_argv_max);
+}
 
 /// How gvproxy's start went, as the guard reports it: a tag (0 started, 1 not found, 2 failed)
 /// and gvproxy's pid, 5 bytes.
@@ -331,6 +453,13 @@ pub const Config = struct {
     guard: ?EngineGuard = null,
     /// Arguments in place of gvproxy's, for a program that stands in for it in a test.
     argv: ?[*:null]const ?[*:0]const u8 = null,
+    /// The resolver a sealed gvproxy asks (`ip:port`, or `none`): required for `limited` and
+    /// `open`, since gvproxy refuses `-sealed` without it; `-closed` implies `none`.
+    dns_upstream: ?[*:0]const u8 = null,
+    /// Where gvproxy writes its log, if anywhere.
+    log_file: ?[*:0]const u8 = null,
+    /// This computer's share of the Mac's budget (`Budget.forComputers`).
+    budget: Budget = .{},
 };
 
 /// The helper's gvproxy child, and the connections it hands off.
@@ -351,7 +480,7 @@ pub fn Supervisor(comptime conns_cap: usize) type {
         sockets: u64 = 0,
         conns: Conns(conns_cap) = .{},
 
-        pub const StartError = spawn.SpawnError || error{AlreadyRunning};
+        pub const StartError = spawn.SpawnError || ArgvError || error{AlreadyRunning};
 
         pub fn init(config: Config) Self {
             return .{ .config = config };
@@ -362,11 +491,12 @@ pub fn Supervisor(comptime conns_cap: usize) type {
         pub fn start(s: *Self, applied: *Policy, leased: *const Policy) StartError!*const Policy {
             if (s.pid != null) return error.AlreadyRunning;
             const p = adoptForStart(applied, &s.conns, leased);
-            var argv: [8:null]?[*:0]const u8 = @splat(null);
+            var argv: Argv = @splat(null);
+            var text: BudgetText = .{};
             const keep = [_]spawn.Keep{.{ .from = s.config.link, .to = 3 }};
             const spec: spawn.Spec = .{
                 .path = s.config.program,
-                .argv = s.config.argv orelse argvFor(&p, s.config.program, s.config.handoff, &argv),
+                .argv = s.config.argv orelse try argvFor(&p, &s.config, &text, &argv),
                 .env = &spawn.clean_env,
                 .keep = &keep,
             };
@@ -636,16 +766,87 @@ test "model: after any sequence of opens, closes and policies, no connection out
     }
 }
 
-test "gvproxy's arguments follow the policy, and its kill spares a pid given to another process" {
-    var argv: [8:null]?[*:0]const u8 = @splat(null);
+fn argList(a: [*:null]const ?[*:0]const u8, out: *[argv_max][]const u8) []const []const u8 {
+    var n: usize = 0;
+    while (a[n]) |x| : (n += 1) out[n] = std.mem.span(x);
+    return out[0..n];
+}
+
+fn flagValue(args: []const []const u8, flag: []const u8) ?[]const u8 {
+    for (args, 0..) |x, i| {
+        if (std.mem.eql(u8, x, flag)) return if (i + 1 < args.len) args[i + 1] else "";
+    }
+    return null;
+}
+
+test "gvproxy's arguments follow the policy, with every flag and this computer's budget" {
+    var argv: Argv = undefined;
+    var text: BudgetText = .{};
+    var list: [argv_max][]const u8 = undefined;
     const closed = try mkPolicy(1, .closed, &.{});
-    const a = argvFor(&closed, "/gv", "/h.sock", &argv);
-    try testing.expectEqualStrings("-closed", std.mem.span(a[1].?));
-    try testing.expect(a[6] == null);
+    var config: Config = .{ .program = "/gv", .handoff = "/h.sock", .link = 3, .budget = .forComputers(4) };
+    // Closed: no resolver needed, and none passed even when one is configured.
+    const a = argList(try argvFor(&closed, &config, &text, &argv), &list);
+    try testing.expectEqualStrings("/gv", a[0]);
+    try testing.expectEqualStrings("-closed", a[1]);
+    try testing.expect(flagValue(a, "-sealed") == null);
+    try testing.expect(flagValue(a, "-dns-upstream") == null);
+    try testing.expect(flagValue(a, "-log-file") == null);
+    try testing.expectEqualStrings("fd://3", flagValue(a, "-listen-vfkit").?);
+    try testing.expectEqualStrings("/h.sock", flagValue(a, "-outbound-handoff").?);
+    try testing.expectEqualStrings("65520", flagValue(a, "-mtu").?);
+    try testing.expectEqualStrings("-1", flagValue(a, "-ssh-port").?);
+    try testing.expectEqualStrings("1s", flagValue(a, "-tcp-time-wait").?);
+    try testing.expectEqualStrings("256", flagValue(a, "-max-udp-flows").?);
+    try testing.expectEqualStrings("16", flagValue(a, "-max-pings").?);
+    try testing.expectEqualStrings("32", flagValue(a, "-max-dns-lookups").?);
+    try testing.expectEqualStrings("256", flagValue(a, "-max-tcp-relays").?);
+    try testing.expectEqualStrings("1", flagValue(a, "-handoff-large-buffers").?);
+    // Sealed refuses to start without a resolver: the helper refuses first.
     const limited = try mkPolicy(1, .limited, &.{"h"});
-    const b = argvFor(&limited, "/gv", "/h.sock", &argv);
-    try testing.expectEqualStrings("-sealed", std.mem.span(b[1].?));
-    try testing.expectEqualStrings("-dns-upstream", std.mem.span(b[6].?));
+    try testing.expectError(error.DnsUpstreamMissing, argvFor(&limited, &config, &text, &argv));
+    const open = try mkPolicy(1, .open, &.{});
+    try testing.expectError(error.DnsUpstreamMissing, argvFor(&open, &config, &text, &argv));
+    config.dns_upstream = "10.0.0.1:53";
+    config.log_file = "/logs/gv.log";
+    const b = argList(try argvFor(&limited, &config, &text, &argv), &list);
+    try testing.expectEqualStrings("-sealed", b[1]);
+    try testing.expect(flagValue(b, "-closed") == null);
+    try testing.expectEqualStrings("10.0.0.1:53", flagValue(b, "-dns-upstream").?);
+    try testing.expectEqualStrings("/logs/gv.log", flagValue(b, "-log-file").?);
+    try testing.expectEqual(@as(usize, 26), b.len);
+    try testing.expect(b.len - 1 <= guard_argv_max);
+    // After the mode, every flag is followed by its value.
+    try testing.expectEqual(@as(usize, 0), (b.len - 2) % 2);
+    var i: usize = 2;
+    while (i < b.len) : (i += 2) try testing.expect(b[i][0] == '-' and b[i].len > 1 and b[i][1] != '1');
+}
+
+test "a budget is the single computer's, divided among the computers, never below 1" {
+    const one = Budget.forComputers(1);
+    try testing.expectEqual(Budget{}, one);
+    try testing.expectEqual(Budget{ .max_udp_flows = 1024, .max_pings = 64, .max_dns_lookups = 128, .max_tcp_relays = 1024, .handoff_large_buffers = 4 }, one);
+    try testing.expectEqual(Budget.forComputers(1), Budget.forComputers(0));
+    const three = Budget.forComputers(3);
+    try testing.expectEqual(@as(u32, 341), three.max_udp_flows);
+    try testing.expectEqual(@as(u32, 21), three.max_pings);
+    try testing.expectEqual(@as(u32, 42), three.max_dns_lookups);
+    try testing.expectEqual(@as(u32, 1), three.handoff_large_buffers);
+    var text: BudgetText = .{};
+    try testing.expectEqualStrings("4294967295", std.mem.span(decimal(&text.udp, std.math.maxInt(u32))));
+    try testing.expectEqualStrings("0", std.mem.span(decimal(&text.udp, 0)));
+    const many = Budget.forComputers(std.math.maxInt(u32));
+    try testing.expectEqual(Budget{ .max_udp_flows = 1, .max_pings = 1, .max_dns_lookups = 1, .max_tcp_relays = 1, .handoff_large_buffers = 1 }, many);
+    // The shares of n computers never exceed the single budget, and never reach 0.
+    var n: u32 = 1;
+    while (n < 2000) : (n += 1) {
+        const s = Budget.forComputers(n);
+        inline for (@typeInfo(Budget).@"struct".field_names) |name| {
+            const v = @field(s, name);
+            try testing.expect(v >= 1);
+            try testing.expect(@as(u64, v) * n <= @max(@as(u64, @field(one, name)), n));
+        }
+    }
 }
 
 test "a restart of gvproxy brings the helper's policy and connections up to the lease first" {
@@ -860,4 +1061,52 @@ test "a guard whose helper died before its report neither dies of SIGPIPE nor le
     const pid = try spawn.spawn(.{ .path = program, .argv = &argv, .env = &spawn.clean_env, .keep = &keep });
     // It ends because it killed and reaped gvproxy, not by a signal of its own.
     try testing.expectEqual(spawn.Exit{ .code = 128 + 9 }, try spawn.wait(pid));
+}
+
+test "the guard passes gvproxy every argument of the longest list, across real processes" {
+    if (!is_darwin) return;
+    // The link is a socket pair: the stand-in for gvproxy writes each argument it got, one per
+    // line, to its link (descriptor 3), and the test reads them from the other end.
+    var link: [2]c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &link));
+    defer _ = c.close(link[0]);
+    defer _ = c.close(link[1]);
+    var engine_line = try Pipe.make();
+    defer engine_line.close();
+    const limited = try mkPolicy(1, .limited, &.{"h"});
+    const config: Config = .{ .program = "/gv", .handoff = "/h.sock", .link = link[0], .dns_upstream = "10.0.0.1:53", .log_file = "/logs/gv.log", .budget = .forComputers(2) };
+    var gv_argv: Argv = undefined;
+    var text: BudgetText = .{};
+    var list: [argv_max][]const u8 = undefined;
+    const want = argList(try argvFor(&limited, &config, &text, &gv_argv), &list);
+    // `sh -c SCRIPT sh ARGS...`: the stand-in's own arguments are gvproxy's, after `$0`.
+    var argv: [guard_argv_max:null]?[*:0]const u8 = @splat(null);
+    argv[0] = "sh";
+    argv[1] = "-c";
+    argv[2] = "for a; do printf '%s\\n' \"$a\"; done >&3; exec 3>&-; exec sleep 30";
+    for (want, 0..) |_, i| argv[3 + i] = gv_argv[i];
+    try testing.expect(3 + want.len <= guard_argv_max);
+    var s: Supervisor(4) = .init(.{ .program = "/bin/sh", .handoff = "/h.sock", .link = link[0], .guard = .{ .engine_line = engine_line.fds[0], .program = guardProgram() }, .argv = &argv });
+    var applied = limited;
+    _ = try s.start(&applied, &limited);
+    defer _ = s.killNow() catch |err| switch (err) {
+        error.WaitFailed, error.KillFailed => null,
+    };
+    _ = c.close(link[0]);
+    link[0] = -1;
+    var got: [4096]u8 = undefined;
+    var len: usize = 0;
+    while (len < got.len) {
+        var pfd = [1]c.pollfd{.{ .fd = link[1], .events = c.POLL.IN, .revents = 0 }};
+        if (c.poll(&pfd, 1, 5000) <= 0) return error.TestUnexpectedResult;
+        const n = c.read(link[1], got[len..].ptr, got.len - len);
+        if (n <= 0) break;
+        len += @intCast(n);
+    }
+    // `$0` is the program (`/gv`); every argument after it arrives, in order, unchanged.
+    var lines = std.mem.splitScalar(u8, got[0..len], '\n');
+    for (want[1..]) |w| try testing.expectEqualStrings(w, lines.next().?);
+    try testing.expectEqualStrings("", lines.next().?);
+    try testing.expect(lines.next() == null);
+    try testing.expectEqual(@as(usize, 25), want.len - 1);
 }
