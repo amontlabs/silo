@@ -1072,10 +1072,19 @@ test "a server serves every connection at once, sends events to monitors alone, 
         .uid = sys.geteuid(),
     };
     try s.start();
+    var stopped = false;
+    defer if (!stopped) s.stop();
     var clients: [3]*control.Client = undefined;
+    var opened: usize = 0;
+    defer for (clients[0..opened]) |cl| {
+        cl.close();
+        gpa.destroy(cl);
+    };
     for (&clients) |*cl| {
         cl.* = try gpa.create(control.Client);
+        errdefer gpa.destroy(cl.*);
         try cl.*.open(path, sys.geteuid(), 5000);
+        opened += 1;
     }
     // Two monitors, one engine line: all three are served together.
     try clients[0].send(.ping);
@@ -1091,13 +1100,10 @@ test "a server serves every connection at once, sends events to monitors alone, 
     // The engine's line got nothing unasked: its next reply is its own.
     try clients[2].send(.status);
     try expectOk(try clients[2].next());
+    stopped = true;
     s.stop();
     // Every connection was ended.
-    for (clients) |cl| {
-        try testing.expectError(error.Closed, cl.next());
-        cl.close();
-        gpa.destroy(cl);
-    }
+    for (clients) |cl| try testing.expectError(error.Closed, cl.next());
 }
 
 fn heldValue(r: *managed.Runner, id: u64) ?[]const u8 {
@@ -1301,19 +1307,42 @@ fn elapsedMs(since: u64) u64 {
 test "a monitor that does not read, or whose reply is still being written, never holds up an event or the server's stop" {
     const dir = try daemon.lock.TestDir.make();
     defer removeTree(dir.path());
-    var ctx: u8 = 0;
+    const Gate = struct {
+        block_status: std.atomic.Value(bool) = .init(false),
+        in_status: std.atomic.Value(bool) = .init(false),
+        release_status: std.atomic.Value(bool) = .init(false),
+
+        fn command(ctx: *anyopaque, _: *serve.Conn, cmd: *const control.Command) control.Reply {
+            const g: *@This() = @ptrCast(@alignCast(ctx));
+            if (cmd.* == .status and g.block_status.load(.acquire)) {
+                g.in_status.store(true, .release);
+                var waited: u32 = 0;
+                while (!g.release_status.load(.acquire) and waited < 5000) : (waited += 1) sys.sleepMs(1);
+            }
+            return .ok;
+        }
+        fn connect(_: *anyopaque, _: u16) ?sys.Fd {
+            return null;
+        }
+    };
+    var gate: Gate = .{};
     var b: sys.PathBuf = undefined;
     const path = try sys.pathZ(&b, "{s}/m.sock", .{dir.path()});
     var s: serve.Server = .{
         .gpa = gpa,
         .listener = try control.Listener.open(path),
-        .target = .{ .ctx = &ctx, .command_fn = Plain.command, .connect_fn = Plain.connect },
+        .target = .{ .ctx = &gate, .command_fn = Gate.command, .connect_fn = Gate.connect },
         .uid = sys.geteuid(),
     };
     try s.start();
+    var stopped = false;
+    defer if (!stopped) s.stop();
+    defer gate.release_status.store(true, .release);
+
     const stalled = try gpa.create(control.Client);
     defer gpa.destroy(stalled);
     try stalled.open(path, sys.geteuid(), 5000);
+    defer stalled.close();
     try stalled.send(.ping);
     try expectOk(try stalled.next());
     // It reads nothing more: events fill its socket until the helper can write no more.
@@ -1323,32 +1352,53 @@ test "a monitor that does not read, or whose reply is still being written, never
     const t0 = try sys.tryAwakeNs();
     for (0..2000) |_| s.push(.{ .link_requested = .{ .url = &url } });
     try testing.expect(elapsedMs(t0) < 2000);
+    // Wait for the stalled monitor to be reaped so the next connection is the only live slot.
+    var reaped_ms: u32 = 0;
+    while (s.served() != 0 and reaped_ms < 2000) : (reaped_ms += 1) sys.sleepMs(1);
+    try testing.expectEqual(@as(usize, 0), s.served());
+
     // A second monitor whose own reply holds its connection: the event does not wait for it.
     const busy = try gpa.create(control.Client);
     defer gpa.destroy(busy);
     try busy.open(path, sys.geteuid(), 5000);
+    defer busy.close();
     try busy.send(.ping);
     try expectOk(try busy.next());
+    // Park the connection's session thread inside `command` so `Server.reap` cannot free `held`
+    // while this test holds `held.write_mutex` across `s.push`.
+    gate.block_status.store(true, .release);
+    try busy.send(.status);
+    var entered_ms: u32 = 0;
+    while (!gate.in_status.load(.acquire) and entered_ms < 2000) : (entered_ms += 1) sys.sleepMs(1);
+    try testing.expect(gate.in_status.load(.acquire));
+
     const held = blk: {
         s.mutex.lock();
         defer s.mutex.unlock();
         for (s.slots) |slot| {
             const conn = slot orelse continue;
-            if (conn.monitor.load(.acquire) and !conn.done.load(.acquire) and conn.write_mutex.tryLock()) break :blk conn;
+            if (conn.monitor.load(.acquire) and !conn.done.load(.acquire)) {
+                conn.write_mutex.lock();
+                break :blk conn;
+            }
         }
         return error.TestUnexpectedResult;
     };
+    var held_locked = true;
+    defer if (held_locked) held.write_mutex.unlock();
+
     const t1 = try sys.tryAwakeNs();
     s.push(.{ .port_finished = .{ .port_id = 1 } });
     try testing.expect(elapsedMs(t1) < 1000);
     held.write_mutex.unlock();
+    held_locked = false;
+    gate.release_status.store(true, .release);
     // Both were ended rather than waited on, and the server stops at once.
     try testing.expectError(error.Closed, busy.next());
     const t2 = try sys.tryAwakeNs();
+    stopped = true;
     s.stop();
     try testing.expect(elapsedMs(t2) < 2000);
-    stalled.close();
-    busy.close();
 }
 
 test "a callback port opened after the ports closed is refused, and holds nothing" {
