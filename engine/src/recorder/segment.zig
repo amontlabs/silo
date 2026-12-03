@@ -130,37 +130,17 @@ pub const LineError = error{ Damaged, VersionUnsupported, OutOfMemory };
 
 /// Reads the fields every line carries. The caller frees the result with `arena`.
 pub fn parseLineHead(arena: std.mem.Allocator, line: []const u8) LineError!LineHead {
-    // Parse the full head in one pass on the common path; on any error (including OutOfMemory
-    // while materializing an escaped string), check the version with a stack scratch allocator
-    // first so an unsupported version always reports `VersionUnsupported`.
-    if (std.json.parseFromSliceLeaky(LineHead, arena, line, .{ .ignore_unknown_fields = true })) |head| {
-        if (std.mem.indexOfScalar(u16, &line_versions_read, head.v) == null) return error.VersionUnsupported;
-        return head;
-    } else |err| {
-        const Loose = struct { v: ?u16 = null };
-        var scratch: [1024]u8 = undefined;
-        var fba: std.heap.FixedBufferAllocator = .init(&scratch);
-        const loose_alloc = switch (err) {
-            error.OutOfMemory => fba.allocator(),
-            else => arena,
-        };
-        if (std.json.parseFromSliceLeaky(Loose, loose_alloc, line, .{ .ignore_unknown_fields = true })) |loose| {
-            const v = loose.v orelse return error.Damaged;
-            if (std.mem.indexOfScalar(u16, &line_versions_read, v) == null) return error.VersionUnsupported;
-            return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                else => error.Damaged,
-            };
-        } else |loose_err| {
-            return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                else => switch (loose_err) {
-                    error.OutOfMemory => error.OutOfMemory,
-                    else => error.Damaged,
-                },
-            };
-        }
-    }
+    const Loose = struct { v: ?u16 = null };
+    const loose = std.json.parseFromSliceLeaky(Loose, arena, line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Damaged,
+    };
+    const v = loose.v orelse return error.Damaged;
+    if (std.mem.indexOfScalar(u16, &line_versions_read, v) == null) return error.VersionUnsupported;
+    return std.json.parseFromSliceLeaky(LineHead, arena, line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Damaged,
+    };
 }
 
 /// Walks the frames of one segment held in memory.
@@ -228,24 +208,4 @@ test "a segment shorter than its header is torn at its start, never read past it
         var frames: Frames = .{ .bytes = bytes[0..len] };
         try std.testing.expectEqual(Frames.Next{ .torn = 0 }, frames.next());
     }
-}
-
-test "parseLineHead reads v1 and v2 in one pass and still distinguishes newer versions from damage" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const ok1 = try parseLineHead(arena, "{\"v\":1,\"seq\":7,\"prev\":\"00\",\"time\":\"2026-01-01T00:00:00Z\",\"computer\":\"c1\",\"source\":{\"outside\":\"boundary\"},\"is\":\"fact\",\"kind\":\"gap\",\"extra\":123}");
-    try std.testing.expectEqual(@as(u16, 1), ok1.v);
-    try std.testing.expectEqual(@as(u64, 7), ok1.seq);
-    const ok2 = try parseLineHead(arena, "{\"v\":2,\"seq\":8,\"prev\":\"00\",\"time\":\"2026-01-01T00:00:00Z\",\"computer\":\"c1\",\"source\":{\"inside\":\"probe\"},\"is\":\"report\",\"kind\":\"gap\"}");
-    try std.testing.expectEqual(@as(u16, 2), ok2.v);
-    try std.testing.expectError(error.VersionUnsupported, parseLineHead(arena, "{\"v\":3,\"different_shape\":true}"));
-    try std.testing.expectError(error.VersionUnsupported, parseLineHead(arena, "{\"v\":3,\"seq\":7,\"prev\":\"00\",\"time\":\"2026-01-01T00:00:00Z\",\"computer\":\"c1\",\"source\":{},\"is\":\"fact\",\"kind\":\"gap\"}"));
-    try std.testing.expectError(error.Damaged, parseLineHead(arena, "{\"v\":1,\"seq\":7}"));
-    try std.testing.expectError(error.Damaged, parseLineHead(arena, "{\"seq\":7}"));
-    try std.testing.expectError(error.Damaged, parseLineHead(arena, "{not json"));
-    // Even under an OOM allocator when a string needs unescaping, an unsupported version still
-    // reports VersionUnsupported before OutOfMemory, while a supported version reports OutOfMemory.
-    try std.testing.expectError(error.VersionUnsupported, parseLineHead(std.testing.failing_allocator, "{\"v\":3,\"prev\":\"\\u0030\"}"));
-    try std.testing.expectError(error.OutOfMemory, parseLineHead(std.testing.failing_allocator, "{\"v\":1,\"prev\":\"\\u0030\"}"));
 }

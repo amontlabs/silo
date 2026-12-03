@@ -76,44 +76,62 @@ descendants_of() {
   '
 }
 
-# stop_bg_jobs: terminates every tracked background job and its full descendant tree, waits for
-# them to exit (escalating to SIGKILL after 2 s), and reaps direct children.
+# stop_bg_jobs: terminates every tracked background job's process group and full descendant tree,
+# waits for them to exit (escalating to SIGKILL after 2 s), and reaps direct children.
 stop_bg_jobs() {
   [ "${#SILO_BG_PIDS[@]}" -gt 0 ] || return 0
-  local pid d all_pids=() alive=() next_alive=() tries=0
+  local pid d all_pids=() alive=() next_alive=() tries=0 any_alive
   for pid in "${SILO_BG_PIDS[@]}"; do
     all_pids+=("$pid")
     while IFS= read -r d; do
       [ -n "$d" ] && all_pids+=("$d")
     done < <(descendants_of "$pid")
+    kill -TERM -- "-$pid" 2>/dev/null || true
   done
   if [ "${#all_pids[@]}" -gt 0 ]; then
     kill -TERM "${all_pids[@]}" 2>/dev/null || true
     alive=("${all_pids[@]}")
-    while [ "$tries" -lt 20 ]; do
-      next_alive=()
+  fi
+  while [ "$tries" -lt 20 ]; do
+    any_alive=0
+    next_alive=()
+    if [ "${#alive[@]}" -gt 0 ]; then
       for pid in "${alive[@]}"; do
         if kill -0 "$pid" 2>/dev/null; then
           next_alive+=("$pid")
+          any_alive=1
         fi
       done
-      if [ "${#next_alive[@]}" -eq 0 ]; then
-        alive=()
-        break
-      fi
-      alive=("${next_alive[@]}")
-      sleep 0.1
-      tries=$((tries + 1))
-    done
-    # Catch any late-spawned descendants of surviving roots before escalating.
-    for pid in "${SILO_BG_PIDS[@]}"; do
-      while IFS= read -r d; do
-        [ -n "$d" ] && kill -0 "$d" 2>/dev/null && alive+=("$d")
-      done < <(descendants_of "$pid")
-    done
-    if [ "${#alive[@]}" -gt 0 ]; then
-      kill -KILL "${alive[@]}" 2>/dev/null || true
     fi
+    if [ "${#next_alive[@]}" -gt 0 ]; then
+      alive=("${next_alive[@]}")
+    else
+      alive=()
+    fi
+    for pid in "${SILO_BG_PIDS[@]}"; do
+      if kill -0 -- "-$pid" 2>/dev/null; then
+        any_alive=1
+        # If the leader exited while members of its process group remain (e.g. spawned inside a
+        # TERM handler), signal the group again so late children exit promptly.
+        if ! kill -0 "$pid" 2>/dev/null; then
+          kill -TERM -- "-$pid" 2>/dev/null || true
+        fi
+      fi
+    done
+    [ "$any_alive" -eq 0 ] && break
+    sleep 0.1
+    tries=$((tries + 1))
+  done
+  for pid in "${SILO_BG_PIDS[@]}"; do
+    if kill -0 -- "-$pid" 2>/dev/null; then
+      kill -KILL -- "-$pid" 2>/dev/null || true
+    fi
+    while IFS= read -r d; do
+      [ -n "$d" ] && kill -0 "$d" 2>/dev/null && alive+=("$d")
+    done < <(descendants_of "$pid")
+  done
+  if [ "${#alive[@]}" -gt 0 ]; then
+    kill -KILL "${alive[@]}" 2>/dev/null || true
   fi
   for pid in "${SILO_BG_PIDS[@]}"; do
     wait "$pid" 2>/dev/null || true
@@ -156,7 +174,8 @@ prefer_direct_git() {
 # when SILO_NO_RAMDISK=1, or when hdiutil/diskutil is unavailable (e.g. inside a restricted sandbox).
 
 # reclaim_stale_ramdisks: detaches leftover SiloRam-<pid> virtual disk images whose owning PID
-# is no longer alive (e.g. after SIGKILL or a crashed terminal session).
+# is no longer alive (e.g. after SIGKILL or a crashed terminal session). Only volumes that already
+# carry the SiloRam-<pid> name are touched; unnamed RAM disks are intentionally left alone.
 reclaim_stale_ramdisks() {
   diskutil list 2>/dev/null | grep -q 'SiloRam' || return 0
   local pid cdev pdev mnt
@@ -172,14 +191,17 @@ reclaim_stale_ramdisks() {
         diskutil unmount force "$mnt" >/dev/null 2>&1 || true
         ;;
     esac
-    hdiutil detach -force "/dev/$pdev" >/dev/null 2>&1 ||
-      { [ -n "$cdev" ] && hdiutil detach -force "/dev/$cdev" >/dev/null 2>&1; } || true
-    case "$mnt" in
-      /tmp/sr-* | /private/tmp/sr-*)
-        rmdir "$mnt" >/dev/null 2>&1 || true
-        ;;
-    esac
-    echo "reclaimed stale RAM disk SiloRam-$pid (/dev/$pdev)" >&2
+    if hdiutil detach -force "/dev/$pdev" >/dev/null 2>&1 ||
+      { [ -n "$cdev" ] && hdiutil detach -force "/dev/$cdev" >/dev/null 2>&1; }; then
+      case "$mnt" in
+        /tmp/sr-* | /private/tmp/sr-*)
+          rmdir "$mnt" >/dev/null 2>&1 || true
+          ;;
+      esac
+      echo "reclaimed stale RAM disk SiloRam-$pid (/dev/$pdev)" >&2
+    else
+      echo "warning: failed to reclaim stale RAM disk SiloRam-$pid (/dev/$pdev)" >&2
+    fi
   done < <(
     diskutil apfs list 2>/dev/null | awk '
       function flush_vol() {

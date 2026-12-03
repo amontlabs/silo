@@ -59,6 +59,7 @@ pub const Vault = struct {
     /// Allocates and zeroes a reusable base slab of `limits.secrets` entries.
     pub fn allocBase(gpa: std.mem.Allocator) error{OutOfMemory}![]Entry {
         const base = try gpa.alloc(Entry, limits.secrets);
+        @memset(std.mem.sliceAsBytes(base), 0xAA);
         for (base) |*e| {
             e.used = false;
             e.len = 0;
@@ -72,7 +73,9 @@ pub const Vault = struct {
         return initWithBase(gpa, null);
     }
 
-    /// Like `init`, optionally reusing a caller-owned wiped `base` slab of length `limits.secrets`.
+    /// Like `init`, optionally reusing a caller-owned `base` slab of length `limits.secrets`.
+    /// `allocBase` and `wipe` poison `kind`, `id`, and `forms` with `0xAA` and zero `bytes`, so
+    /// reused entries start with the same uninitialized metadata pattern as fresh safe-mode memory.
     pub fn initWithBase(gpa: std.mem.Allocator, base_opt: ?[]Entry) error{OutOfMemory}!Vault {
         const owns_base = base_opt == null;
         const base = if (base_opt) |b| b else try allocBase(gpa);
@@ -109,6 +112,9 @@ pub const Vault = struct {
     fn wipe(e: *Entry) void {
         if (e.used) e.forms.wipe();
         std.crypto.secureZero(u8, &e.bytes);
+        @memset(std.mem.asBytes(&e.kind), 0xAA);
+        @memset(std.mem.asBytes(&e.id), 0xAA);
+        @memset(std.mem.asBytes(&e.forms), 0xAA);
         e.len = 0;
         e.used = false;
     }

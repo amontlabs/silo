@@ -2010,6 +2010,8 @@ const Module = struct {
     /// Whether the module imports `silo_client_h` or `silo_bin`.
     header: bool = false,
     silo_bin: bool = false,
+    /// Whether any boolean flag (`tested`, `tiny`, `header`, `silo_bin`) is not a literal `true`/`false`.
+    non_literal_flags: bool = false,
     /// Whether it imports no module: `.imports = &.{}`.
     imports_none: bool = false,
     /// Whether `.imports` is a literal `&.{ ... }` whose string elements are stored in `imports`.
@@ -2078,36 +2080,56 @@ fn modulesOf(gpa: std.mem.Allocator, tree: *const Ast, out: *std.ArrayList(Modul
         for (array.ast.elements) |element| {
             var sbuf: [2]Ast.Node.Index = undefined;
             const s = tree.fullStructInit(&sbuf, element) orelse continue;
+            const parseBool = struct {
+                fn f(t: *const Ast, n: Ast.Node.Index) ?bool {
+                    const u = unwrapGrouped(t, n);
+                    if (t.nodeTag(u) != .identifier) return null;
+                    const s_val = t.tokenSlice(t.nodeMainToken(u));
+                    if (std.mem.eql(u8, s_val, "true")) return true;
+                    if (std.mem.eql(u8, s_val, "false")) return false;
+                    return null;
+                }
+            }.f;
             var m: Module = .{ .name = "", .root = "", .tested = true };
             errdefer m.deinit(gpa);
             for (s.ast.fields) |field| {
                 const name = tree.tokenSlice(tree.firstToken(field) - 2);
-                const value = tree.tokenSlice(tree.nodeMainToken(field));
+                const val_node = unwrapGrouped(tree, field);
+                const value = tree.tokenSlice(tree.nodeMainToken(val_node));
                 if (std.mem.eql(u8, name, "name")) m.name = std.mem.trim(u8, value, "\"");
                 if (std.mem.eql(u8, name, "root")) m.root = std.mem.trim(u8, value, "\"");
-                if (std.mem.eql(u8, name, "tested")) m.tested = !std.mem.eql(u8, value, "false");
-                if (std.mem.eql(u8, name, "tiny")) m.tiny = !std.mem.eql(u8, value, "false");
-                if (std.mem.eql(u8, name, "header")) m.header = std.mem.eql(u8, value, "true");
-                if (std.mem.eql(u8, name, "silo_bin")) m.silo_bin = std.mem.eql(u8, value, "true");
+                if (std.mem.eql(u8, name, "tested")) {
+                    if (parseBool(tree, field)) |b| m.tested = b else m.non_literal_flags = true;
+                }
+                if (std.mem.eql(u8, name, "tiny")) {
+                    if (parseBool(tree, field)) |b| m.tiny = b else m.non_literal_flags = true;
+                }
+                if (std.mem.eql(u8, name, "header")) {
+                    if (parseBool(tree, field)) |b| m.header = b else m.non_literal_flags = true;
+                }
+                if (std.mem.eql(u8, name, "silo_bin")) {
+                    if (parseBool(tree, field)) |b| m.silo_bin = b else m.non_literal_flags = true;
+                }
                 if (std.mem.eql(u8, name, "imports")) {
                     // `&.{}`: four tokens, and nothing between the braces.
-                    const first = tree.firstToken(field);
+                    const first = tree.firstToken(val_node);
                     const tags = [_]std.zig.Token.Tag{ .ampersand, .period, .l_brace, .r_brace };
-                    m.imports_none = tree.lastToken(field) == first + 3 and for (tags, 0..) |tag, k| {
+                    m.imports_none = tree.lastToken(val_node) == first + 3 and for (tags, 0..) |tag, k| {
                         if (tree.tokenTag(first + @as(Ast.TokenIndex, @intCast(k))) != tag) break false;
                     } else true;
                     if (m.imports_none) {
                         m.imports_literal = true;
-                    } else if (tree.nodeTag(field) == .address_of) {
+                    } else if (tree.nodeTag(val_node) == .address_of) {
                         var abuf: [2]Ast.Node.Index = undefined;
-                        if (tree.fullArrayInit(&abuf, tree.nodeData(field).node)) |arr| {
+                        if (tree.fullArrayInit(&abuf, unwrapGrouped(tree, tree.nodeData(val_node).node))) |arr| {
                             var all_literal = true;
                             for (arr.ast.elements) |el| {
-                                if (tree.nodeTag(el) != .string_literal) {
+                                const el_node = unwrapGrouped(tree, el);
+                                if (tree.nodeTag(el_node) != .string_literal) {
                                     all_literal = false;
                                     break;
                                 }
-                                const parsed = std.zig.string_literal.parseAlloc(gpa, tree.tokenSlice(tree.nodeMainToken(el))) catch |err| switch (err) {
+                                const parsed = std.zig.string_literal.parseAlloc(gpa, tree.tokenSlice(tree.nodeMainToken(el_node))) catch |err| switch (err) {
                                     error.OutOfMemory => return error.OutOfMemory,
                                     error.InvalidLiteral => {
                                         all_literal = false;
@@ -2246,9 +2268,19 @@ fn unwrapGrouped(tree: *const Ast, expr: Ast.Node.Index) Ast.Node.Index {
 /// `pub const limits_profile = @import("build_options").limits_profile;`.
 fn checkProtocolIndependence(gpa: std.mem.Allocator, files: *const Files, say: bool) !usize {
     var problems: usize = 0;
-    for (files.paths.items, files.sources.items) |path, source| {
-        const is_api = std.mem.eql(u8, path, "src/protocol/api.zig");
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(gpa);
+    var queue: std.ArrayList([]const u8) = .empty;
+    defer queue.deinit(gpa);
+    for (files.paths.items) |path| {
         if (!std.mem.startsWith(u8, path, "src/protocol/") and !std.mem.eql(u8, path, "src/core/ids.zig")) continue;
+        if (!(try seen.getOrPut(gpa, path)).found_existing) {
+            try queue.append(gpa, path);
+        }
+    }
+    while (queue.pop()) |path| {
+        const source = files.get(path) orelse continue;
+        const is_api = std.mem.eql(u8, path, "src/protocol/api.zig");
         var tree = try Ast.parse(gpa, source, .{ .mode = .zig });
         defer tree.deinit(gpa);
         var reexport_first: ?Ast.TokenIndex = null;
@@ -2324,18 +2356,33 @@ fn checkProtocolIndependence(gpa: std.mem.Allocator, files: *const Files, say: b
                     {
                         problems += 1;
                         if (say) std.debug.print("{s}: protocol imports core file {s}, which may depend on limits_profile\n", .{ path, joined });
+                    } else {
+                        for (files.paths.items) |p| {
+                            if (std.mem.eql(u8, p, joined)) {
+                                if (!(try seen.getOrPut(gpa, p)).found_existing) {
+                                    try queue.append(gpa, p);
+                                }
+                                break;
+                            }
+                        }
                     }
                 }
             } else if (std.mem.eql(u8, builtin, "@field")) {
-                if (params.len == 2 and tree.nodeTag(params[1]) == .string_literal) {
-                    const fname = std.zig.string_literal.parseAlloc(gpa, tree.tokenSlice(tree.nodeMainToken(params[1]))) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        error.InvalidLiteral => continue,
-                    };
-                    defer gpa.free(fname);
-                    if (std.mem.eql(u8, fname, "limits_profile")) {
+                if (params.len == 2) {
+                    const arg = unwrapGrouped(&tree, params[1]);
+                    if (tree.nodeTag(arg) == .string_literal) {
+                        const fname = std.zig.string_literal.parseAlloc(gpa, tree.tokenSlice(tree.nodeMainToken(arg))) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            error.InvalidLiteral => continue,
+                        };
+                        defer gpa.free(fname);
+                        if (std.mem.eql(u8, fname, "limits_profile")) {
+                            problems += 1;
+                            if (say) std.debug.print("{s}: protocol reads limits_profile through @field\n", .{path});
+                        }
+                    } else if (tree.nodeTag(arg) != .identifier) {
                         problems += 1;
-                        if (say) std.debug.print("{s}: protocol reads limits_profile through @field\n", .{path});
+                        if (say) std.debug.print("{s}: protocol uses computed @field name\n", .{path});
                     }
                 }
             }
@@ -2364,12 +2411,13 @@ fn checkTinyExclusions(gpa: std.mem.Allocator, files: *const Files, modules: []c
     var problems: usize = 0;
     var any_tiny_false = false;
     for (modules) |m| {
-        if (!m.tiny) {
-            any_tiny_false = true;
-            break;
+        if (m.non_literal_flags) {
+            problems += 1;
+            if (say) std.debug.print("build.zig: module {s} has a non-literal boolean flag\n", .{m.name});
         }
+        if (!m.tiny) any_tiny_false = true;
     }
-    if (!any_tiny_false) return 0;
+    if (!any_tiny_false) return problems;
     problems += try checkProtocolIndependence(gpa, files, say);
 
     for (modules) |m| {
@@ -2467,15 +2515,21 @@ fn checkTinyExclusions(gpa: std.mem.Allocator, files: *const Files, modules: []c
                         }
                     }
                 } else if (std.mem.eql(u8, builtin, "@field")) {
-                    if (params.len == 2 and tree.nodeTag(params[1]) == .string_literal) {
-                        const fname = std.zig.string_literal.parseAlloc(gpa, tree.tokenSlice(tree.nodeMainToken(params[1]))) catch |err| switch (err) {
-                            error.OutOfMemory => return error.OutOfMemory,
-                            error.InvalidLiteral => continue,
-                        };
-                        defer gpa.free(fname);
-                        if (std.mem.eql(u8, fname, "limits_profile")) {
+                    if (params.len == 2) {
+                        const arg = unwrapGrouped(&tree, params[1]);
+                        if (tree.nodeTag(arg) == .string_literal) {
+                            const fname = std.zig.string_literal.parseAlloc(gpa, tree.tokenSlice(tree.nodeMainToken(arg))) catch |err| switch (err) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                error.InvalidLiteral => continue,
+                            };
+                            defer gpa.free(fname);
+                            if (std.mem.eql(u8, fname, "limits_profile")) {
+                                problems += 1;
+                                if (say) std.debug.print("{s}: module {s} has .tiny = false and reads limits_profile through @field\n", .{ path, m.name });
+                            }
+                        } else if (tree.nodeTag(arg) != .identifier) {
                             problems += 1;
-                            if (say) std.debug.print("{s}: module {s} has .tiny = false and reads limits_profile through @field\n", .{ path, m.name });
+                            if (say) std.debug.print("{s}: module {s} has .tiny = false with computed @field name\n", .{ path, m.name });
                         }
                     }
                 }
@@ -3757,6 +3811,25 @@ test "tiny-profile exclusions are refused whenever a module or protocol depends 
         \\};
         \\fn engineModule(b: *Build) *Module { return b.createModule(.{}); }
         ,
+        // Parenthesized `.header = (true)` and `.tiny = (false)` still caught.
+        \\const modules = [_]Mod{
+        \\    .{ .name = "engine", .root = "src/engine.zig", .imports = &.{} },
+        \\    .{ .name = "io", .root = "src/io/io.zig", .imports = &.{"engine"}, .tiny = false },
+        \\    .{ .name = "rec", .root = "src/rec/rec.zig", .imports = &.{"engine"}, .tiny = (false), .header = (true) },
+        \\    .{ .name = "loop", .root = "src/loop/loop.zig", .imports = &.{"engine"} },
+        \\};
+        \\fn engineModule(b: *Build) *Module { return b.createModule(.{}); }
+        ,
+        // Non-literal boolean flag is refused.
+        \\const flag = false;
+        \\const modules = [_]Mod{
+        \\    .{ .name = "engine", .root = "src/engine.zig", .imports = &.{} },
+        \\    .{ .name = "io", .root = "src/io/io.zig", .imports = &.{"engine"}, .tiny = false },
+        \\    .{ .name = "rec", .root = "src/rec/rec.zig", .imports = &.{"engine"}, .tiny = flag },
+        \\    .{ .name = "loop", .root = "src/loop/loop.zig", .imports = &.{"engine"} },
+        \\};
+        \\fn engineModule(b: *Build) *Module { return b.createModule(.{}); }
+        ,
     }) |bad_build| {
         var files: Files = .{};
         defer files.deinit(gpa);
@@ -3773,6 +3846,7 @@ test "tiny-profile exclusions are refused whenever a module or protocol depends 
         "const api = @import(\"engine\").api;\npub const x = api.limits_profile;\n",
         "const opts = @import(\"build_options\");\npub const x = opts;\n",
         "const api = @import(\"engine\").api;\npub const x = @field(api, \"limits_profile\");\n",
+        "const api = @import(\"engine\").api;\npub const x = @field(api, \"limits_\" ++ \"profile\");\n",
         "const lim = @import(\"../core/limits.zig\");\npub const x = lim;\n",
     }) |bad_helper| {
         var files: Files = .{};

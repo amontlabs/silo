@@ -1056,6 +1056,7 @@ fn sweep(gpa: std.mem.Allocator, planted: Fault, seed: u64, stride: u64) !Sweep 
         if (s.dbg.deinit() == .leak) leaked = true;
     }
     var best_idx: usize = std.math.maxInt(usize);
+    var best_err_idx: usize = std.math.maxInt(usize);
     var first_err: ?anyerror = null;
     for (states[0..n_workers]) |*s| {
         out.runs += s.local.runs;
@@ -1063,7 +1064,10 @@ fn sweep(gpa: std.mem.Allocator, planted: Fault, seed: u64, stride: u64) !Sweep 
         out.full += s.local.full;
         out.twice += s.local.twice;
         if (s.err) |err| {
-            if (first_err == null) first_err = err;
+            if (s.fail_idx < best_err_idx or (first_err == null and s.fail_idx == best_err_idx)) {
+                best_err_idx = s.fail_idx;
+                first_err = err;
+            }
         }
         if (s.local.v != null and s.fail_idx < best_idx) {
             best_idx = s.fail_idx;
