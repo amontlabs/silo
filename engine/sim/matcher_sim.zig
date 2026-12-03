@@ -250,6 +250,7 @@ pub const Coverage = struct {
     chmods: u64 = 0,
     links: u64 = 0,
     shares: u64 = 0,
+    hidden_shares: u64 = 0,
     raws: u64 = 0,
     metadata_raws: u64 = 0,
     syncs: u64 = 0,
@@ -742,6 +743,7 @@ pub fn World(comptime planted: Planted) type {
                     const act = &self.acts[i];
                     self.report(i, .{ .write = .{ .file = fileKey(act.key), .tid = act.tid } });
                     self.cov.shares += 1;
+                    if (sh.hidden) self.cov.hidden_shares += 1;
                 },
                 .raw => |t| {
                     const key = self.acts[t].key;

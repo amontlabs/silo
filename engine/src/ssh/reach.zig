@@ -1,5 +1,5 @@
 //! The way from `silo proxy` to a computer's SSH server. A computer's helper listens on a Unix
-//! socket of the data directory (`run/helpers/c<id>.sock`). `silo proxy` sends it one line,
+//! socket of the data directory (`h/<hex16>.sock`, `io.socket.helperSocketPath`). `silo proxy` sends it one line,
 //! `{"connect":{"port":22}}`, and the helper answers with one byte and the descriptor of its
 //! connection to the computer's SSH server, passed over the socket (`SCM_RIGHTS`). No port of
 //! the Mac listens for SSH. What a helper answers that is not a descriptor is a refusal.
@@ -44,7 +44,7 @@ pub const Helpers = struct {
     fn connect(ctx: *const anyopaque, computer: u64) Error!Fd {
         const self: *const Helpers = @ptrCast(@alignCast(ctx));
         var path_buf: [socket.path_len_max + 1]u8 = undefined;
-        const path = std.fmt.bufPrint(&path_buf, "{s}/run/helpers/c{d}.sock", .{ self.data_dir, computer }) catch return error.Unreachable;
+        const path = socket.helperSocketPath(&path_buf, self.data_dir, computer) catch return error.Unreachable;
         const sock = socket.connect(path) catch |err| switch (err) {
             error.SocketPathTooLong, error.EngineUnreachable => return error.Unreachable,
         };
@@ -71,6 +71,13 @@ pub const request = "{\"connect\":{\"port\":22}}\n";
 const testing = std.testing;
 const testdir = @import("testdir.zig");
 const c = std.c;
+
+/// The helper socket of computer `computer` in the test directory, whose `h/` folder is made.
+fn fakeSocketPath(td: *const testdir.TestDir, buf: *[socket.path_len_max + 1]u8, computer: u64) ![:0]const u8 {
+    var dir_buf: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try sys.pathZ(&dir_buf, "{s}/h", .{td.path()}));
+    return socket.helperSocketPath(buf, td.path(), computer);
+}
 
 /// A helper of one computer for a test: it answers each request with the descriptor given, or
 /// with a byte and nothing else.
@@ -112,14 +119,8 @@ pub const FakeHelper = struct {
 test "a helper that passes its connection gives it, and is asked for port 22" {
     var td = try testdir.make();
     defer td.remove();
-    var run_buf: sys.PathBuf = undefined;
-    const run_dir = try sys.pathZ(&run_buf, "{s}/run", .{td.path()});
-    try sys.mkdirPrivate(run_dir);
-    var helpers_buf: sys.PathBuf = undefined;
-    const helpers_dir = try sys.pathZ(&helpers_buf, "{s}/helpers", .{run_dir});
-    try sys.mkdirPrivate(helpers_dir);
-    var sock_buf: sys.PathBuf = undefined;
-    const sock_path = try sys.pathZ(&sock_buf, "{s}/c7.sock", .{helpers_dir});
+    var sock_buf: [socket.path_len_max + 1]u8 = undefined;
+    const sock_path = try fakeSocketPath(&td, &sock_buf, 7);
 
     var ends: [2]Fd = undefined;
     try testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &ends));
@@ -144,14 +145,8 @@ test "a helper that passes its connection gives it, and is asked for port 22" {
 test "a helper that gives no connection, and no helper, are refused" {
     var td = try testdir.make();
     defer td.remove();
-    var run_buf: sys.PathBuf = undefined;
-    const run_dir = try sys.pathZ(&run_buf, "{s}/run", .{td.path()});
-    try sys.mkdirPrivate(run_dir);
-    var helpers_buf: sys.PathBuf = undefined;
-    const helpers_dir = try sys.pathZ(&helpers_buf, "{s}/helpers", .{run_dir});
-    try sys.mkdirPrivate(helpers_dir);
-    var sock_buf: sys.PathBuf = undefined;
-    const sock_path = try sys.pathZ(&sock_buf, "{s}/c3.sock", .{helpers_dir});
+    var sock_buf: [socket.path_len_max + 1]u8 = undefined;
+    const sock_path = try fakeSocketPath(&td, &sock_buf, 3);
     const helpers: Helpers = .{ .data_dir = td.path() };
     try testing.expectError(error.Unreachable, helpers.reach().connect(3));
     var helper: FakeHelper = .{ .listen_fd = -1, .give = null };

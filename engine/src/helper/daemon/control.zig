@@ -8,9 +8,10 @@
 //!   the scripts that stop a helper by hand (`vm/image/prep-base.sh`).
 //! - **The user's own.** A connection is served only when its peer is the helper's own user, as
 //!   the kernel knows it (`getpeereid`): nothing of another user's frame is read.
-//! - **Secrets wiped.** `attach_secret` carries a secret's value, so every byte that held a frame
-//!   (the receive buffer, the parser's scratch, the client's send buffer) is wiped once the frame
-//!   is handled, and on every way out.
+//! - **Secrets wiped.** `attach_secret` carries a secret's value and its name and placeholder, so
+//!   every byte that held a frame (the receive buffer, the parser's scratch, the client's send
+//!   buffer) is wiped once the frame is handled, and on every way out: a frame refused, cut or
+//!   too long included.
 //! - **No signal.** A write to a peer that left is an error (`SO_NOSIGPIPE`, `MSG_NOSIGNAL`),
 //!   never SIGPIPE.
 //! - **SSH's way in.** `{"connect":{"port":22}}` is answered with one byte and, when the helper
@@ -42,26 +43,16 @@ pub const frame_max = 64 * 1024;
 /// strings never decode longer than the frame, and each string of a list takes one slice.
 pub const scratch_size = 4 * frame_max;
 const Scratch = [scratch_size]u8;
-/// The longest path a Unix socket takes on macOS: `sun_path` is 104 bytes with its NUL.
-pub const socket_path_max = 103;
+/// The longest path of a helper's socket: what a Unix socket takes on macOS.
+pub const socket_path_max = socket.helper_path_max;
 /// The longest link a `open_port` names, and the longest directory a `fork` names.
 pub const text_max = 4096;
 
-/// The helper socket of computer `computer`: `{data_dir}/h/<hex16>.sock`. A path longer than a
-/// Unix socket takes is refused, never cut, and so is a directory with a NUL byte, which would
-/// end the path early.
-pub fn socketPath(buf: *[socket_path_max + 1]u8, data_dir: []const u8, computer: u64) error{ PathTooLong, BadPath }![:0]const u8 {
-    if (std.mem.indexOfScalar(u8, data_dir, 0) != null) return error.BadPath;
-    const dir = "/h/";
-    const ext = ".sock";
-    const len = data_dir.len + dir.len + 16 + ext.len;
-    if (len > socket_path_max) return error.PathTooLong;
-    @memcpy(buf[0..data_dir.len], data_dir);
-    @memcpy(buf[data_dir.len..][0..dir.len], dir);
-    lease.hex16(buf[data_dir.len + dir.len ..][0..16], computer);
-    @memcpy(buf[len - ext.len .. len], ext);
-    buf[len] = 0;
-    return buf[0..len :0];
+/// The helper socket of computer `computer`: `{data_dir}/h/<hex16>.sock`, as `io.socket` builds
+/// it. A path longer than a Unix socket takes is refused, never cut, and so is a directory with a
+/// NUL byte.
+pub fn socketPath(buf: *[socket.path_len_max + 1]u8, data_dir: []const u8, computer: u64) error{ PathTooLong, BadPath }![:0]const u8 {
+    return socket.helperSocketPath(buf, data_dir, computer);
 }
 
 pub const ApplyPolicy = struct {
@@ -77,21 +68,38 @@ pub const ApplyPolicy = struct {
     }
 };
 
+/// The longest `name` or `placeholder` of a secret.
+pub const label_max = 64;
+
 pub const AttachSecret = struct {
     id: u64,
     hosts: []const []const u8 = &.{},
     /// The secret's value: it lives only while the command is handled, and is wiped after.
     value: []const u8,
+    /// The epoch of the policy the secret belongs to; 0 when the engine names none.
+    epoch: u64 = 0,
+    /// What the secret is called, for the helper's own records; plain text of at most
+    /// `label_max` bytes, empty when none.
+    name: []const u8 = "",
+    /// The text the computer sees in place of the value; plain text of at most `label_max`
+    /// bytes, empty when none.
+    placeholder: []const u8 = "",
 };
 
 pub const SecretId = struct { id: u64 };
+
+pub const DetachSecret = struct {
+    id: u64,
+    /// The epoch the engine detaches it in; 0 when it names none.
+    epoch: u64 = 0,
+};
 
 /// What the engine asks a helper. The slices of a command point into the frame, which is wiped
 /// once it is handled: a handler copies what it keeps.
 pub const Command = union(enum) {
     apply_policy: ApplyPolicy,
     attach_secret: AttachSecret,
-    detach_secret: SecretId,
+    detach_secret: DetachSecret,
     wipe_secret: SecretId,
     pause: void,
     @"resume": void,
@@ -107,12 +115,13 @@ pub const Command = union(enum) {
     connect: struct { port: u16 },
 
     /// Whether every field is in its bounds: hosts that are host names and not too many, a
-    /// secret id and value, a path and a link with no control byte.
+    /// secret id, value, name and placeholder, a path and a link with no control byte.
     pub fn valid(cmd: *const Command) bool {
         return switch (cmd.*) {
             .apply_policy => |a| a.policy() != null,
-            .attach_secret => |a| a.id != 0 and a.value.len <= secrets.value_max and hostsValid(a.hosts),
-            .detach_secret, .wipe_secret => |s| s.id != 0,
+            .attach_secret => |a| a.id != 0 and a.value.len <= secrets.value_max and hostsValid(a.hosts) and labelValid(a.name) and labelValid(a.placeholder),
+            .detach_secret => |s| s.id != 0,
+            .wipe_secret => |s| s.id != 0,
             .fork => |f| f.dest_dir.len > 0 and f.dest_dir[0] == '/' and plainText(f.dest_dir),
             .connect => |k| k.port != 0,
             .checkpoint => |k| k.id != 0,
@@ -128,6 +137,11 @@ fn hostsValid(hosts: []const []const u8) bool {
     if (hosts.len > lease.hosts_max) return false;
     for (hosts) |h| if (!lease.validHost(h)) return false;
     return true;
+}
+
+/// A secret's name or placeholder: plain text, short.
+fn labelValid(s: []const u8) bool {
+    return s.len <= label_max and plainText(s);
 }
 
 fn plainText(s: []const u8) bool {
@@ -198,7 +212,7 @@ pub const Session = struct {
     /// write waits at most `timeout_ms`.
     pub fn serve(s: *Session, fd: Fd, uid: sys.Uid, timeout_ms: u32, h: Handler) End {
         if (!socket.peerIs(fd, uid)) return .wrong_peer;
-        noSigpipe(fd);
+        io.fdpass.noSigpipe(fd);
         // macOS gives an accepted socket the listener's O_NONBLOCK: the waits are the timeouts'.
         if (!blocking(fd)) return .failed;
         socket.setTimeouts(fd, timeout_ms);
@@ -450,7 +464,7 @@ pub const Listener = struct {
     /// lets the lock go.
     fn lockDir(at: [:0]const u8) ?Fd {
         const end = std.mem.lastIndexOfScalar(u8, at, '/') orelse return null;
-        var buf: [socket_path_max + 1]u8 = undefined;
+        var buf: [socket.path_len_max + 1]u8 = undefined;
         const len = @max(end, 1);
         @memcpy(buf[0..len], at[0..len]);
         buf[len] = 0;
@@ -512,109 +526,19 @@ pub const Listener = struct {
 /// The request `silo proxy` sends for the computer's SSH server.
 pub const connect_ssh = "{\"connect\":{\"port\":22}}\n";
 
-/// A write to a socket whose peer is gone is an error, not a signal.
-fn noSigpipe(fd: Fd) void {
-    if (sys.is_darwin) {
-        const one: c_int = 1;
-        _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
-    }
-}
-
-fn sendFlags() u32 {
-    return if (sys.is_darwin) 0 else std.os.linux.MSG.NOSIGNAL;
-}
-
-const hdr_size = @sizeOf(c.cmsghdr);
-const data_off = std.mem.alignForward(usize, hdr_size, c.cmsg_align);
-const cmsg_len = data_off + @sizeOf(c_int);
-const cmsg_space = data_off + std.mem.alignForward(usize, @sizeOf(c_int), c.cmsg_align);
-const Control = extern struct { bytes: [cmsg_space]u8 align(@alignOf(c.cmsghdr)) };
-const ctrunc: u32 = if (sys.is_darwin) 0x20 else std.os.linux.MSG.CTRUNC;
-
 /// Sends `fd` over `sock` with one byte of data, as `silo proxy` reads it. `fd` stays open here.
 pub fn sendFd(sock: Fd, fd: Fd) error{SendFailed}!void {
-    noSigpipe(sock);
-    var byte = [1]u8{0};
-    var iov = [1]c.iovec_const{.{ .base = &byte, .len = 1 }};
-    var control: Control = .{ .bytes = @splat(0) };
-    const hdr: *c.cmsghdr = @ptrCast(&control.bytes);
-    hdr.len = @intCast(cmsg_len);
-    hdr.level = c.SOL.SOCKET;
-    hdr.type = c.SCM.RIGHTS;
-    const number: c_int = fd;
-    @memcpy(control.bytes[data_off .. data_off + @sizeOf(c_int)], std.mem.asBytes(&number));
-    var msg: c.msghdr_const = std.mem.zeroes(c.msghdr_const);
-    msg.iov = &iov;
-    msg.iovlen = 1;
-    msg.control = &control;
-    msg.controllen = @intCast(cmsg_space);
-    while (true) {
-        const rc = c.sendmsg(sock, &msg, sendFlags());
-        if (rc == 1) return;
-        if (rc >= 0) return error.SendFailed;
-        switch (c.errno(rc)) {
-            .INTR => continue,
-            else => return error.SendFailed,
-        }
-    }
+    return io.fdpass.send(sock, fd);
 }
-
-/// Room for the descriptors one message may carry beyond the one wanted: each is closed.
-const recv_fds_max = 16;
-const RecvControl = extern struct {
-    bytes: [data_off + std.mem.alignForward(usize, recv_fds_max * @sizeOf(c_int), c.cmsg_align)]u8 align(@alignOf(c.cmsghdr)),
-};
-const cmsg_cloexec: u32 = if (sys.is_darwin) 0 else std.os.linux.MSG.CMSG_CLOEXEC;
 
 /// Receives the descriptor a helper sent, the caller's to close, close-on-exec. One byte with
 /// none is a refusal. A message with anything but exactly one descriptor, or cut short, is
 /// refused, and every descriptor it carried is closed.
 pub fn recvFd(sock: Fd) error{ RecvFailed, Refused }!Fd {
-    var byte: [1]u8 = undefined;
-    var iov = [1]c.iovec{.{ .base = &byte, .len = 1 }};
-    var control: RecvControl = .{ .bytes = @splat(0) };
-    var msg: c.msghdr = std.mem.zeroes(c.msghdr);
-    msg.iov = &iov;
-    msg.iovlen = 1;
-    msg.control = &control;
-    msg.controllen = @intCast(control.bytes.len);
-    var rc: isize = 0;
-    while (true) {
-        rc = c.recvmsg(sock, &msg, cmsg_cloexec);
-        if (rc >= 0) break;
-        switch (c.errno(rc)) {
-            .INTR => continue,
-            else => return error.RecvFailed,
-        }
-    }
-    const have: usize = @min(@as(usize, @intCast(msg.controllen)), control.bytes.len);
-    var got: ?Fd = null;
-    var count: usize = 0;
-    var off: usize = 0;
-    // Every descriptor of every control message: the first kept, the others closed.
-    while (off + hdr_size <= have) {
-        const hdr: *const c.cmsghdr = @ptrCast(@alignCast(&control.bytes[off]));
-        const len: usize = @intCast(hdr.len);
-        if (len < hdr_size or off + len > have) break;
-        if (hdr.level == c.SOL.SOCKET and hdr.type == c.SCM.RIGHTS and len >= data_off) {
-            var at = off + data_off;
-            while (at + @sizeOf(c_int) <= off + len) : (at += @sizeOf(c_int)) {
-                var number: c_int = undefined;
-                @memcpy(std.mem.asBytes(&number), control.bytes[at..][0..@sizeOf(c_int)]);
-                if (number < 0) continue;
-                count += 1;
-                if (got == null) got = number else sys.close(number);
-            }
-        }
-        off += std.mem.alignForward(usize, len, c.cmsg_align);
-    }
-    const one = rc == 1 and count == 1 and msg.flags & ctrunc == 0;
-    const fd = got orelse return if (rc == 0) error.RecvFailed else error.Refused;
-    if (!one or c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) {
-        sys.close(fd);
-        return error.Refused;
-    }
-    return fd;
+    return io.fdpass.recv(sock) catch |err| switch (err) {
+        error.RecvFailed, error.Closed => error.RecvFailed,
+        error.Refused => error.Refused,
+    };
 }
 
 /// Asks the helper at `path` for a connection to the computer's SSH server, as `silo proxy`
@@ -639,6 +563,13 @@ const Fake = struct {
     /// A copy of the secret it was given, as a vault keeps one.
     secret: [64]u8 = @splat(0),
     secret_len: usize = 0,
+    /// The metadata of the last secret attached, and the last detach.
+    secret_epoch: u64 = 0,
+    secret_name: [label_max]u8 = @splat(0),
+    secret_name_len: usize = 0,
+    secret_placeholder: [label_max]u8 = @splat(0),
+    secret_placeholder_len: usize = 0,
+    detached: ?DetachSecret = null,
     give: ?Fd = null,
     ports: [4]u16 = @splat(0),
     n_ports: usize = 0,
@@ -657,7 +588,13 @@ const Fake = struct {
                 if (a.value.len > f.secret.len) return .{ .err = .{ .code = .refused } };
                 @memcpy(f.secret[0..a.value.len], a.value);
                 f.secret_len = a.value.len;
+                f.secret_epoch = a.epoch;
+                @memcpy(f.secret_name[0..a.name.len], a.name);
+                f.secret_name_len = a.name.len;
+                @memcpy(f.secret_placeholder[0..a.placeholder.len], a.placeholder);
+                f.secret_placeholder_len = a.placeholder.len;
             },
+            .detach_secret => |d| f.detached = d,
             .status => return .{ .status = .{ .generation = 7, .phase = .booted, .policy_epoch = if (f.policy) |p| p.epoch else 0 } },
             .checkpoint => return .{ .err = .{ .code = .failed } },
             else => {},
@@ -728,7 +665,7 @@ fn clientOn(fd: Fd) *Client {
 }
 
 test "a helper socket is {data}/h/<hex16>.sock, and a path a Unix socket cannot take is refused" {
-    var buf: [socket_path_max + 1]u8 = undefined;
+    var buf: [socket.path_len_max + 1]u8 = undefined;
     const p = try socketPath(&buf, "/Users/u/Library/Silo", 0xabc);
     try testing.expectEqualStrings("/Users/u/Library/Silo/h/0000000000000abc.sock", p);
     try testing.expectEqual(@as(u8, 0), p.ptr[p.len]);
@@ -915,7 +852,7 @@ test "connect passes a descriptor of the computer's port over the helper socket,
     const hdir = try sys.pathZ(&hbuf, "{s}/h", .{dir.path()});
     try sys.mkdirExclusive(hdir);
     defer sys.rmdir(hdir) catch {};
-    var pbuf: [socket_path_max + 1]u8 = undefined;
+    var pbuf: [socket.path_len_max + 1]u8 = undefined;
     const path = try socketPath(&pbuf, dir.path(), 42);
     // The connection the helper gives: one end of a pair, whose other end the test keeps.
     var ssh = try Pair.make();
@@ -1083,7 +1020,7 @@ test "a client wipes a reply too long for its buffer" {
 }
 
 test "a data directory with a NUL byte is refused" {
-    var buf: [socket_path_max + 1]u8 = undefined;
+    var buf: [socket.path_len_max + 1]u8 = undefined;
     try testing.expectError(error.BadPath, socketPath(&buf, "/data\x00/x", 1));
 }
 
@@ -1108,33 +1045,7 @@ test "a connection accepted from a non-blocking listener waits for a slow client
     try testing.expectEqual(End.stop, l.end);
 }
 
-/// Sends `fds` in one `SCM_RIGHTS` message, with one byte.
-fn sendFdsTest(sock: Fd, fds: []const c_int) !void {
-    var byte = [1]u8{0};
-    var iov = [1]c.iovec_const{.{ .base = &byte, .len = 1 }};
-    const off = std.mem.alignForward(usize, @sizeOf(c.cmsghdr), c.cmsg_align);
-    var control: extern struct { bytes: [64]u8 align(@alignOf(c.cmsghdr)) } = .{ .bytes = @splat(0) };
-    const hdr: *c.cmsghdr = @ptrCast(&control.bytes);
-    const len = off + fds.len * @sizeOf(c_int);
-    hdr.len = @intCast(len);
-    hdr.level = c.SOL.SOCKET;
-    hdr.type = c.SCM.RIGHTS;
-    @memcpy(control.bytes[off..len], std.mem.sliceAsBytes(fds));
-    var msg: c.msghdr_const = std.mem.zeroes(c.msghdr_const);
-    msg.iov = &iov;
-    msg.iovlen = 1;
-    msg.control = &control;
-    msg.controllen = @intCast(std.mem.alignForward(usize, len, c.cmsg_align));
-    if (c.sendmsg(sock, &msg, 0) != 1) return error.SendFailed;
-}
-
-/// Whether every write end of `p` is closed: its read end, non-blocking, sees the end.
-fn pipeEnded(read_end: Fd) bool {
-    var b: [1]u8 = undefined;
-    return c.read(read_end, &b, 1) == 0;
-}
-
-test "a received descriptor is close-on-exec, and a message of two leaks neither" {
+test "a received descriptor is close-on-exec" {
     var pair = try Pair.make();
     defer pair.close();
     var other = try Pair.make();
@@ -1143,21 +1054,115 @@ test "a received descriptor is close-on-exec, and a message of two leaks neither
     const got = try recvFd(pair.fds[1]);
     defer sys.close(got);
     try testing.expect(c.fcntl(got, c.F.GETFD) & c.FD_CLOEXEC != 0);
-    // Two pipes' write ends in one message: refused, and both closed here.
-    var p1: [2]c.fd_t = undefined;
-    var p2: [2]c.fd_t = undefined;
-    try testing.expectEqual(@as(c_int, 0), c.pipe(&p1));
-    try testing.expectEqual(@as(c_int, 0), c.pipe(&p2));
-    defer _ = c.close(p1[0]);
-    defer _ = c.close(p2[0]);
-    try sendFdsTest(pair.fds[0], &.{ p1[1], p2[1] });
-    _ = c.close(p1[1]);
-    _ = c.close(p2[1]);
-    try socket.setNonBlocking(p1[0]);
-    try socket.setNonBlocking(p2[0]);
-    try testing.expectError(error.Refused, recvFd(pair.fds[1]));
-    try testing.expect(pipeEnded(p1[0]));
-    try testing.expect(pipeEnded(p2[0]));
+}
+
+test "a secret's epoch, name and placeholder reach the helper, and a detach carries its epoch" {
+    var pair = try Pair.make();
+    defer pair.close();
+    var fake: Fake = .{};
+    var served: Served = .{ .session = &test_session, .fake = &fake, .fd = pair.fds[1], .uid = sys.geteuid() };
+    try served.start();
+    const cl = clientOn(pair.fds[0]);
+    try cl.send(.{ .attach_secret = .{ .id = 4, .value = "sk-1", .epoch = 9, .name = "OPENAI_API_KEY", .placeholder = "silo-ph-4" } });
+    try testing.expectEqual(Reply.ok, try cl.next());
+    try testing.expectEqual(@as(u64, 9), fake.secret_epoch);
+    try testing.expectEqualStrings("OPENAI_API_KEY", fake.secret_name[0..fake.secret_name_len]);
+    try testing.expectEqualStrings("silo-ph-4", fake.secret_placeholder[0..fake.secret_placeholder_len]);
+    // The fields are optional on the wire: a frame without them is the old shape, with defaults.
+    try socket.sendAll(pair.fds[0], "{\"attach_secret\":{\"id\":5,\"value\":\"sk-2\"}}\n");
+    try testing.expectEqual(Reply.ok, try cl.next());
+    try testing.expectEqual(@as(u64, 0), fake.secret_epoch);
+    try testing.expectEqual(@as(usize, 0), fake.secret_name_len);
+    try testing.expectEqual(@as(usize, 0), fake.secret_placeholder_len);
+    // Escapes are decoded in the new fields as in any string.
+    try socket.sendAll(pair.fds[0], "{\"attach_secret\":{\"id\":5,\"value\":\"v\",\"epoch\":18446744073709551615,\"name\":\"n\\u0041\",\"placeholder\":\"\\u00e9\"}}\n");
+    try testing.expectEqual(Reply.ok, try cl.next());
+    try testing.expectEqual(std.math.maxInt(u64), fake.secret_epoch);
+    try testing.expectEqualStrings("nA", fake.secret_name[0..fake.secret_name_len]);
+    try testing.expectEqualStrings("\xc3\xa9", fake.secret_placeholder[0..fake.secret_placeholder_len]);
+    try cl.send(.{ .detach_secret = .{ .id = 4, .epoch = 11 } });
+    try testing.expectEqual(Reply.ok, try cl.next());
+    try testing.expectEqual(@as(u64, 4), fake.detached.?.id);
+    try testing.expectEqual(@as(u64, 11), fake.detached.?.epoch);
+    // A detach without an epoch is the old shape.
+    try socket.sendAll(pair.fds[0], "{\"detach_secret\":{\"id\":6}}\n");
+    try testing.expectEqual(Reply.ok, try cl.next());
+    try testing.expectEqual(@as(u64, 0), fake.detached.?.epoch);
+    // The wipe of a secret still takes the bare id.
+    try socket.sendAll(pair.fds[0], "{\"wipe_secret\":{\"id\":6}}\n");
+    try testing.expectEqual(Reply.ok, try cl.next());
+    pair.closeOne(0);
+    try testing.expectEqual(End.closed, served.join());
+}
+
+test "a name or placeholder past its bound or with a control byte is refused, at the bound it is not" {
+    var pair = try Pair.make();
+    defer pair.close();
+    var fake: Fake = .{};
+    var served: Served = .{ .session = &test_session, .fake = &fake, .fd = pair.fds[1], .uid = sys.geteuid() };
+    try served.start();
+    const cl = clientOn(pair.fds[0]);
+    var at_bound: [label_max]u8 = @splat('n');
+    var past: [label_max + 1]u8 = @splat('n');
+    try cl.send(.{ .attach_secret = .{ .id = 1, .value = "v", .name = &at_bound, .placeholder = &at_bound } });
+    try testing.expectEqual(Reply.ok, try cl.next());
+    try testing.expectEqual(@as(usize, 1), fake.n);
+    const refused = [_]AttachSecret{
+        .{ .id = 1, .value = "v", .name = &past },
+        .{ .id = 1, .value = "v", .placeholder = &past },
+        .{ .id = 1, .value = "v", .name = "a\x07b" },
+        .{ .id = 1, .value = "v", .placeholder = "a\nb" },
+        .{ .id = 1, .value = "v", .name = "a\x7fb" },
+    };
+    for (refused) |a| {
+        try cl.send(.{ .attach_secret = a });
+        try testing.expectEqual(ErrCode.bad_command, (try cl.next()).err.code);
+    }
+    // Nothing refused reached the helper, and a detach of nothing is refused as before.
+    try testing.expectEqual(@as(usize, 1), fake.n);
+    try socket.sendAll(pair.fds[0], "{\"detach_secret\":{\"id\":0,\"epoch\":3}}\n");
+    try testing.expectEqual(ErrCode.bad_command, (try cl.next()).err.code);
+    // Past the bound of a control frame is the frame's own refusal, not the field's.
+    try testing.expect((Command{ .attach_secret = .{ .id = 1, .value = "v", .name = &at_bound } }).valid());
+    try testing.expect(!(Command{ .attach_secret = .{ .id = 1, .value = "v", .name = &past } }).valid());
+    pair.closeOne(0);
+    try testing.expectEqual(End.closed, served.join());
+}
+
+test "a secret's name and placeholder are wiped from every buffer, refused or handled" {
+    var pair = try Pair.make();
+    defer pair.close();
+    var fake: Fake = .{};
+    var served: Served = .{ .session = &test_session, .fake = &fake, .fd = pair.fds[1], .uid = sys.geteuid() };
+    try served.start();
+    const cl = clientOn(pair.fds[0]);
+    // Handled: the client's send buffer and the session's buffers hold nothing of it after.
+    try cl.send(.{ .attach_secret = .{ .id = 4, .value = "sk-VALUEAA", .name = "NAMEAA", .placeholder = "PHOLDERAA" } });
+    try testing.expect(!holds(&cl.out, "NAMEAA") and !holds(&cl.out, "PHOLDERAA") and !holds(&cl.out, "VALUEAA"));
+    try testing.expectEqual(Reply.ok, try cl.next());
+    // Refused for its name, with the value read first.
+    var past: [label_max + 1]u8 = @splat('n');
+    @memcpy(past[0..6], "NAMEBB");
+    try cl.send(.{ .attach_secret = .{ .id = 4, .value = "sk-VALUEBB", .name = &past, .placeholder = "PHOLDERBB" } });
+    try testing.expectEqual(ErrCode.bad_command, (try cl.next()).err.code);
+    // Refused midway by an unknown field, with escapes decoded into the scratch.
+    try socket.sendAll(pair.fds[0], "{\"attach_secret\":{\"id\":4,\"value\":\"\\u0056ALUECC\",\"name\":\"\\u004eAMECC\",\"placeholder\":\"\\u0050HOLDERCC\",\"x\":1}}\n");
+    try testing.expectEqual(ErrCode.bad_command, (try cl.next()).err.code);
+    try cl.send(.status);
+    _ = try cl.next();
+    for ([_][]const u8{ "VALUEAA", "NAMEAA", "PHOLDERAA", "VALUEBB", "NAMEBB", "PHOLDERBB", "VALUECC", "NAMECC", "PHOLDERCC", "\\u004eAMECC" }) |needle| {
+        try testing.expect(!holds(&test_session.buf, needle));
+        try testing.expect(!holds(&test_session.scratch, needle));
+    }
+    try testing.expect(!holds(&cl.out, "VALUEBB") and !holds(&cl.out, "NAMEBB"));
+    // A frame the client cannot write (a name that is not UTF-8) leaves nothing in its buffer.
+    try testing.expectError(error.BadText, cl.send(.{ .attach_secret = .{ .id = 4, .value = "sk-VALUEDD", .placeholder = "PHOLDERDD", .name = "\xff" } }));
+    try testing.expect(std.mem.allEqual(u8, &cl.out, 0));
+    // The session's exit wipes the rest.
+    pair.closeOne(0);
+    try testing.expectEqual(End.closed, served.join());
+    try testing.expect(std.mem.allEqual(u8, &test_session.buf, 0));
+    try testing.expect(std.mem.allEqual(u8, &test_session.scratch, 0));
 }
 
 /// A test directory with its `h/` folder, and the socket path of computer `id` in it.
@@ -1165,7 +1170,7 @@ const SockDir = struct {
     dir: TestDir,
     h_buf: sys.PathBuf = undefined,
     h_len: usize = 0,
-    p_buf: [socket_path_max + 1]u8 = undefined,
+    p_buf: [socket.path_len_max + 1]u8 = undefined,
     p_len: usize = 0,
 
     fn make(id: u64) !SockDir {

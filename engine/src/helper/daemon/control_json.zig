@@ -448,3 +448,38 @@ test "a value that spells another field's or tag's name is that value, nothing e
     // A payload whose first string spells the next tag.
     try testing.expectEqualStrings("b", (try parse(Two, "{\"a\":{\"s\":\"b\"}}", &scratch)).a.s);
 }
+
+test "a field with a default is written whole and read back, and may be left out" {
+    const Attach = union(enum) {
+        attach: struct { id: u64, value: []const u8, epoch: u64 = 0, name: []const u8 = "", placeholder: []const u8 = "" },
+        detach: struct { id: u64, epoch: u64 = 0 },
+    };
+    var scratch: [128]u8 align(scratch_align) = undefined;
+    defer std.crypto.secureZero(u8, &scratch);
+    var out: [192]u8 = undefined;
+    defer std.crypto.secureZero(u8, &out);
+    const v: Attach = .{ .attach = .{ .id = 3, .value = "s\"k", .epoch = std.math.maxInt(u64), .name = "N\n", .placeholder = "\xc3\xa9" } };
+    const line = try writeLine(&out, v);
+    try testing.expectEqualStrings("{\"attach\":{\"id\":3,\"value\":\"s\\\"k\",\"epoch\":18446744073709551615,\"name\":\"N\\n\",\"placeholder\":\"\xc3\xa9\"}}\n", line);
+    const r = try parse(Attach, line[0 .. line.len - 1], &scratch);
+    try testing.expectEqual(std.math.maxInt(u64), r.attach.epoch);
+    try testing.expectEqualStrings("N\n", r.attach.name);
+    try testing.expectEqualStrings("\xc3\xa9", r.attach.placeholder);
+    const old = try parse(Attach, "{\"attach\":{\"id\":3,\"value\":\"v\"}}", &scratch);
+    try testing.expectEqual(@as(u64, 0), old.attach.epoch);
+    try testing.expectEqualStrings("", old.attach.name);
+    try testing.expectEqualStrings("", old.attach.placeholder);
+    try testing.expectEqual(@as(u64, 0), (try parse(Attach, "{\"detach\":{\"id\":3}}", &scratch)).detach.epoch);
+    try testing.expectEqual(@as(u64, 8), (try parse(Attach, "{\"detach\":{\"epoch\":8,\"id\":3}}", &scratch)).detach.epoch);
+    // A default does not excuse a field that is wrong, or twice, or too big.
+    const bad = [_][]const u8{
+        "{\"detach\":{\"id\":3,\"epoch\":\"8\"}}",
+        "{\"detach\":{\"id\":3,\"epoch\":1,\"epoch\":2}}",
+        "{\"detach\":{\"id\":3,\"epoch\":18446744073709551616}}",
+        "{\"attach\":{\"id\":3,\"value\":\"v\",\"name\":7}}",
+        "{\"attach\":{\"id\":3,\"value\":\"v\",\"placeholder\":\"\\ud800\"}}",
+        "{\"attach\":{\"id\":3,\"epoch\":1}}",
+    };
+    for (bad) |b| try testing.expectError(error.Invalid, parse(Attach, b, &scratch));
+    try testing.expect(std.mem.indexOf(u8, &scratch, "\xff") == null);
+}

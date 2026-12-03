@@ -14,6 +14,35 @@ pub const Fd = sys.Fd;
 /// The longest socket path: `sun_path` holds it and its zero byte.
 pub const path_len_max = @typeInfo(@FieldType(c.sockaddr.un, "path")).array.len - 1;
 
+/// The longest path of a helper's socket: what a Unix socket takes on macOS (`sun_path` is 104
+/// bytes with its NUL), so a path that fits there fits everywhere.
+pub const helper_path_max = 103;
+
+/// The socket of the helper of computer `computer`: `{data_dir}/h/<16 lowercase hex>.sock`, the
+/// one place the engine, `silo proxy` and the helper agree on. A path longer than a Unix socket
+/// takes on macOS is refused, never cut, and so is a directory with a NUL byte, which would end
+/// the path early.
+pub fn helperSocketPath(buf: *[path_len_max + 1]u8, data_dir: []const u8, computer: u64) error{ PathTooLong, BadPath }![:0]const u8 {
+    if (std.mem.indexOfScalar(u8, data_dir, 0) != null) return error.BadPath;
+    const dir = "/h/";
+    const ext = ".sock";
+    const len = data_dir.len + dir.len + 16 + ext.len;
+    if (len > helper_path_max) return error.PathTooLong;
+    @memcpy(buf[0..data_dir.len], data_dir);
+    @memcpy(buf[data_dir.len..][0..dir.len], dir);
+    const digits = "0123456789abcdef";
+    var v = computer;
+    var i: usize = 16;
+    while (i > 0) {
+        i -= 1;
+        buf[data_dir.len + dir.len + i] = digits[@as(usize, @intCast(v & 0xf))];
+        v >>= 4;
+    }
+    @memcpy(buf[len - ext.len .. len], ext);
+    buf[len] = 0;
+    return buf[0..len :0];
+}
+
 pub const ListenError = error{ SocketPathTooLong, ListenFailed };
 pub const ConnectError = error{ SocketPathTooLong, EngineUnreachable };
 pub const SendError = error{SendFailed};
@@ -640,4 +669,21 @@ test "a wait on many descriptors finds the ready ones, and one that is not open 
     const failed = pollMany(&fds, 0);
     try std.testing.expectEqual(@as(c_int, 0), c.setrlimit(.NOFILE, &limit));
     try std.testing.expectError(error.PollFailed, failed);
+}
+
+test "a helper socket is {data}/h/<hex16>.sock, and a path a Unix socket cannot take is refused" {
+    var buf: [path_len_max + 1]u8 = undefined;
+    const p = try helperSocketPath(&buf, "/Users/u/Library/Silo", 0xabc);
+    try std.testing.expectEqualStrings("/Users/u/Library/Silo/h/0000000000000abc.sock", p);
+    try std.testing.expectEqual(@as(u8, 0), p.ptr[p.len]);
+    const big = try helperSocketPath(&buf, "/d", std.math.maxInt(u64));
+    try std.testing.expectEqualStrings("/d/h/ffffffffffffffff.sock", big);
+    // 103 bytes is the longest: 79 of directory, 3 + 16 + 5 of the rest.
+    var dir: [80]u8 = @splat('d');
+    dir[0] = '/';
+    try std.testing.expectEqual(@as(usize, 103), (try helperSocketPath(&buf, dir[0..79], 0x0123456789abcdef)).len);
+    try std.testing.expectEqualStrings("0123456789abcdef.sock", buf[103 - 21 .. 103]);
+    try std.testing.expectError(error.PathTooLong, helperSocketPath(&buf, &dir, 1));
+    try std.testing.expectError(error.BadPath, helperSocketPath(&buf, "/data\x00/x", 1));
+    try std.testing.expect(path_len_max >= helper_path_max);
 }

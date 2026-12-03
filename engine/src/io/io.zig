@@ -5,6 +5,7 @@
 
 pub const sys = @import("sys.zig");
 pub const socket = @import("socket.zig");
+pub const fdpass = @import("fdpass.zig");
 pub const json = @import("json.zig");
 pub const sim_sys = @import("sim_sys.zig");
 pub const default_data = @import("default_data.zig");
@@ -16,6 +17,7 @@ pub const peer_auth = @import("peer_auth.zig");
 test {
     _ = sys;
     _ = socket;
+    _ = fdpass;
     _ = json;
     _ = sim_sys;
     _ = default_data;
