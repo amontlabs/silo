@@ -25,7 +25,9 @@
 //! 1. launchd starts it with its computer and generation. It waits for the lock and, while it
 //!    waits, reads the lease and exits once the lease no longer names it (rule 2): a start given
 //!    up while its helper waits never boots.
-//! 2. Under the lock it reads the lease again and exits unless the lease names it.
+//! 2. Under the lock it reads the lease again and exits unless the lease names it. It then
+//!    claims its generation in the file `booted`, durably: a generation launchd starts a second
+//!    time under an unchanged lease finds its own claim there and exits (BootOnce).
 //! 3. It boots the machine and starts gvproxy with the newer of its policy and the lease's.
 //! 4. It takes a command only when its effect is newer than the last one it took (rule 3), and a
 //!    policy only when its epoch is newer than the one it applies; a status names both.
@@ -125,7 +127,35 @@ pub const Waited = union(enum) {
     still_waiting,
 };
 
-pub const WaitError = lock.TakeError || lease.ReadError;
+pub const WaitError = lock.TakeError || lease.ReadError || ClaimError;
+
+/// The file in which a helper claims its generation before it boots.
+pub const boot_file = "booted";
+
+pub const ClaimError = sys.OpenError || sys.ReadError || sys.WriteError || error{ NameTooLong, BadClaim };
+
+/// Claims generation `generation` of the computer in `dir` for a boot: true when no generation
+/// as new was claimed before, and the claim is then durable. Only under the lock.
+pub fn claimBoot(dir: [:0]const u8, generation: u64) ClaimError!bool {
+    var path_buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&path_buf, "{s}/{s}", .{ dir, boot_file });
+    var last: u64 = 0;
+    if (sys.open(path, .read)) |fd| {
+        defer sys.close(fd);
+        var buf: [9]u8 = undefined;
+        const n = try sys.preadFull(fd, &buf, 0);
+        if (n != 8) return error.BadClaim;
+        last = std.mem.readInt(u64, buf[0..8], .little);
+    } else |err| switch (err) {
+        error.NotFound => {},
+        error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return err,
+    }
+    if (generation <= last) return false;
+    var out: [8]u8 = undefined;
+    std.mem.writeInt(u64, &out, generation, .little);
+    try sys.writeFileAtomic(dir, boot_file, &out);
+    return true;
+}
 
 /// Waits for computer `computer`'s lock in `dir` as helper `h`, at most `polls` times
 /// `poll_ms` apart, reading the lease before each try (rule 2).
@@ -148,7 +178,16 @@ pub fn waitForLock(h: *Helper, dir: [:0]const u8, polls: u32, poll_ms: u32) Wait
             return err;
         };
         switch (h.underLock(&under)) {
-            .boot => return .{ .locked = .{ .lock = held, .lease = under } },
+            .boot => {
+                const claimed = claimBoot(dir, h.generation) catch |err| {
+                    held.release();
+                    return err;
+                };
+                if (claimed) return .{ .locked = .{ .lock = held, .lease = under } };
+                held.release();
+                h.phase = .exited;
+                return .exit;
+            },
             .exit, .wait => {
                 held.release();
                 return .exit;
@@ -231,4 +270,34 @@ test "a command older than the last one taken, or a policy not newer, changes no
     other.computer = 2;
     var h2: Helper = .init(1, 1);
     try testing.expect(h2.underLock(&other) == .exit);
+}
+
+test "launchd starting the same generation again never boots it twice" {
+    const dir = try lock.TestDir.make();
+    defer dir.remove();
+    const l: Lease = .{ .computer = 9, .generation = 3, .run = true, .effect = 4 };
+    try lease.write(dir.path(), &l);
+    var first: Helper = .init(9, 3);
+    switch (try waitForLock(&first, dir.path(), 1, 1)) {
+        .locked => |got| {
+            var held = got.lock;
+            // It boots, then ends: the kernel lets go of its lock.
+            held.release();
+        },
+        .exit, .still_waiting => return error.TestUnexpectedResult,
+    }
+    // The lease is unchanged; launchd starts generation 3 once more.
+    var again: Helper = .init(9, 3);
+    try testing.expect(try waitForLock(&again, dir.path(), 1, 1) == .exit);
+    // A new generation boots.
+    const next: Lease = .{ .computer = 9, .generation = 4, .run = true, .effect = 5 };
+    try lease.write(dir.path(), &next);
+    var fourth: Helper = .init(9, 4);
+    switch (try waitForLock(&fourth, dir.path(), 1, 1)) {
+        .locked => |got| {
+            var held = got.lock;
+            held.release();
+        },
+        .exit, .still_waiting => return error.TestUnexpectedResult,
+    }
 }

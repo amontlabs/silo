@@ -16,8 +16,12 @@ pub const Op = enum {
     drop,
     /// A restore before its disk swap: the machine is stopped for the swap.
     restore_before_swap,
-    /// A restore after its swap: the machine is started again, and wanted.
-    restore_after_swap,
+    /// A restore after its swap, its new generation not yet running: a start, which gives up by
+    /// the same fence (A2) and waits for the same lock (A4).
+    restore_restarting,
+    /// A restore whose machine runs again, and an operation of it still under way: the machine is
+    /// wanted.
+    restore_running,
     pause,
     resume_,
     checkpoint,
@@ -45,10 +49,10 @@ pub const Action = enum {
 
 pub fn onDeadline(op: Op) Action {
     return switch (op) {
-        .start => .give_up_start,
+        .start, .restore_restarting => .give_up_start,
         .start_giving_up, .stop, .drop, .restore_before_swap => .kill_helper,
         .narrowing => .kill_gvproxy,
-        .restore_after_swap, .pause, .resume_, .checkpoint, .widening => .fail_not_observed,
+        .restore_running, .pause, .resume_, .checkpoint, .widening => .fail_not_observed,
     };
 }
 
@@ -88,13 +92,16 @@ test "a passed deadline kills only a helper whose machine is wanted gone" {
         const a = onDeadline(op);
         const gone = switch (op) {
             .start_giving_up, .stop, .drop, .restore_before_swap => true,
-            .start, .restore_after_swap, .pause, .resume_, .checkpoint, .narrowing, .widening => false,
+            .start, .restore_restarting, .restore_running, .pause, .resume_, .checkpoint, .narrowing, .widening => false,
         };
         try testing.expectEqual(gone, wantsGone(op));
         if (!gone) try testing.expect(a != .kill_helper);
     }
     try testing.expect(onDeadline(.narrowing) == .kill_gvproxy);
     try testing.expect(onDeadline(.start) == .give_up_start);
+    // A restore restarting its machine gives up as a start does: never straight to running.
+    try testing.expect(onDeadline(.restore_restarting) == .give_up_start);
+    try testing.expect(onDeadline(.restore_running) == .fail_not_observed);
 }
 
 test "a resend never moves a deadline" {

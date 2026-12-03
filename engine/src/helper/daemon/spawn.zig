@@ -76,8 +76,16 @@ pub fn spawn(spec: Spec) SpawnError!c.pid_t {
     while (spec.env[i]) |e| : (i += 1) {
         if (!envAllowed(std.mem.span(e))) return error.BadSpec;
     }
-    for (spec.keep) |k| {
+    // The mappings are applied in order: one whose target is another's source, or two onto one
+    // target, would hand the child a descriptor already overwritten.
+    for (spec.keep, 0..) |k, ki| {
         if (k.from < 0 or k.to < 0) return error.BadSpec;
+        for (spec.keep[ki + 1 ..]) |later| {
+            if (later.to == k.to) return error.BadSpec;
+        }
+        for (spec.keep, 0..) |other, j| {
+            if (ki != j and other.from == k.to and other.from != other.to) return error.BadSpec;
+        }
     }
     if (!is_darwin) return error.Unsupported;
     return spawnDarwin(spec);
@@ -234,4 +242,12 @@ test "a child that runs is not reaped, and one killed is reaped once" {
     try testing.expectEqual(@as(?Exit, null), try reap(pid));
     try killChild(pid);
     try testing.expectEqual(Exit{ .signal = 9 }, try wait(pid));
+}
+
+test "descriptor mappings that would clobber one another are refused" {
+    const argv = [_:null]?[*:0]const u8{"true"};
+    // 3 goes to 4, then 4, already overwritten, would go to 5.
+    try testing.expectError(error.BadSpec, spawn(.{ .path = "/usr/bin/true", .argv = &argv, .env = &clean_env, .keep = &.{ .{ .from = 3, .to = 4 }, .{ .from = 4, .to = 5 } } }));
+    // Two sources onto one target.
+    try testing.expectError(error.BadSpec, spawn(.{ .path = "/usr/bin/true", .argv = &argv, .env = &clean_env, .keep = &.{ .{ .from = 6, .to = 3 }, .{ .from = 7, .to = 3 } } }));
 }

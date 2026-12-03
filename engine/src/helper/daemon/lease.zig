@@ -38,7 +38,8 @@ pub const host_len_max = 253;
 pub const secrets_max = 32;
 
 /// The longest lease the format allows.
-pub const encoded_max = 8 + 2 + 2 + 8 * 7 + 4 + hosts_max * (1 + host_len_max) + secrets_max * 8 + 4;
+/// Magic, version, flags, six u64 fields, mode and three counts, the hosts, the secrets, the CRC.
+pub const encoded_max = 8 + 2 + 2 + 8 * 6 + 4 + hosts_max * (1 + host_len_max) + secrets_max * 8 + 4;
 
 /// A computer's network mode, from the narrowest to the widest.
 pub const Mode = enum(u8) {
@@ -470,4 +471,21 @@ test "a computer id is never 0, and its folder holds all of it" {
     }
     var buf: [18]u8 = undefined;
     try testing.expectEqualStrings("c-00000000000000ff", folderName(&buf, 0xff));
+}
+
+test "the longest lease the format allows is exactly encoded_max bytes" {
+    var l: Lease = .{ .computer = 1, .secret_count = secrets_max };
+    l.policy.mode = .limited;
+    var name: [host_len_max]u8 = @splat('a');
+    var i: usize = 0;
+    while (i < hosts_max) : (i += 1) {
+        name[0] = 'a' + @as(u8, @intCast(i % 26));
+        name[1] = 'a' + @as(u8, @intCast(i / 26));
+        try l.policy.hosts.add(&name);
+    }
+    for (&l.secrets, 1..) |*s, k| s.* = k;
+    var buf: [encoded_max]u8 = undefined;
+    const bytes = encode(&l, &buf);
+    try testing.expectEqual(encoded_max, bytes.len);
+    _ = try decode(bytes);
 }

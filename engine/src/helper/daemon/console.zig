@@ -47,6 +47,12 @@ pub const Bucket = struct {
         }
     }
 
+    /// Whether `n` tokens are there now, taking none.
+    pub fn has(b: *Bucket, n: u64, now_ns: u64) bool {
+        b.refill(now_ns);
+        return n <= b.level;
+    }
+
     pub fn take(b: *Bucket, n: u64, now_ns: u64) bool {
         b.refill(now_ns);
         if (n > b.level) return false;
@@ -136,26 +142,35 @@ pub const Console = struct {
         const line = con.pending[0..con.pending_len];
         con.pending_len = 0;
         const cost: u64 = prefix.len + escapedLen(line) + 1;
-        if (!con.lines.take(1, now_ns)) {
+        // The count of what was left out is a line of its own, charged like any other: it goes
+        // out with the next line that fits, both in both budgets, or neither does.
+        var notice_buf: [128]u8 = undefined;
+        const notice: []const u8 = if (con.dropped_lines > 0)
+            std.fmt.bufPrint(&notice_buf, "[{d} lines, {d} bytes of console output not logged: over the console's log budget]\n", .{ con.dropped_lines, con.dropped_bytes }) catch |err| switch (err) {
+                // Two 20-digit numbers and the text fit in 128 bytes.
+                error.NoSpaceLeft => "[console output not logged: over the console's log budget]\n",
+            }
+        else
+            "";
+        const lines: u64 = if (notice.len > 0) 2 else 1;
+        const bytes = cost + notice.len;
+        if (!con.lines.has(lines, now_ns) or !con.bytes.has(bytes, now_ns)) {
             con.dropped_lines += 1;
             con.dropped_bytes += line.len;
             return;
         }
-        if (!con.bytes.take(cost, now_ns)) {
-            con.dropped_lines += 1;
-            con.dropped_bytes += line.len;
-            return;
-        }
-        if (con.dropped_lines > 0) {
-            try w.print("[{d} lines, {d} bytes of console output not logged: over the console's log budget]\n", .{ con.dropped_lines, con.dropped_bytes });
+        con.lines.level -= lines;
+        con.bytes.level -= bytes;
+        if (notice.len > 0) {
+            try w.writeAll(notice);
             con.dropped_lines = 0;
             con.dropped_bytes = 0;
         }
         try w.writeAll(prefix);
         try escape(w, line);
         try w.writeAll("\n");
-        con.logged_lines += 1;
-        con.logged_bytes += cost;
+        con.logged_lines += lines;
+        con.logged_bytes += bytes;
     }
 };
 
@@ -235,4 +250,48 @@ test "a bucket refills with time, never past its cap, and a clock that goes back
     try testing.expect(!b.take(1, ns_per_s / 2));
     try testing.expect(b.take(10, 100 * ns_per_s));
     try testing.expect(!b.take(1, 100 * ns_per_s));
+}
+
+fn countNewlines(bytes: []const u8) u64 {
+    return std.mem.count(u8, bytes, "\n");
+}
+
+test "the notice of what was left out is charged to both budgets, so the log never exceeds them" {
+    var con: Console = .init(0);
+    var out_buf: [1 << 20]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var i: usize = 0;
+    while (i < lines_cap + 50) : (i += 1) try con.feed("\n", 0, &w);
+    // A hundredth of a second later the line budget has one line again, and one line only.
+    const now = ns_per_s / lines_per_s;
+    try con.feed("a\n", now, &w);
+    try testing.expect(countNewlines(w.buffered()) <= lines_cap + 1);
+    // The notice is not lost: it comes once the budget lets it through, with the line after it.
+    try con.feed("b\n", 3 * now, &w);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "not logged") != null);
+    try testing.expect(countNewlines(w.buffered()) <= lines_cap + 3);
+}
+
+test "fuzz: the bytes and lines written never exceed what the budgets allow" {
+    var prng = std.Random.DefaultPrng.init(0xb4d6);
+    const r = prng.random();
+    var con: Console = .init(0);
+    var out_buf: [8 << 20]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out_buf);
+    var now: u64 = 0;
+    var in_buf: [3000]u8 = undefined;
+    var i: usize = 0;
+    while (i < 3000) : (i += 1) {
+        const n = r.uintAtMost(usize, in_buf.len);
+        r.bytes(in_buf[0..n]);
+        // Mostly newlines, so the line budget runs out too.
+        for (in_buf[0..n]) |*b| {
+            if (r.uintLessThan(u8, 4) == 0) b.* = '\n';
+        }
+        now += r.uintAtMost(u64, ns_per_s / 50);
+        try con.feed(in_buf[0..n], now, &w);
+        const secs = now / ns_per_s + 1;
+        try testing.expect(w.buffered().len <= bytes_cap + secs * bytes_per_s);
+        try testing.expect(countNewlines(w.buffered()) <= lines_cap + secs * lines_per_s);
+    }
 }

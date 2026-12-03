@@ -86,8 +86,10 @@ fn out(w: *std.Io.Writer, s: []const u8) PlistError!void {
     };
 }
 
-/// Writes `s` as XML text. A control character has no place in a plist's string and is refused.
+/// Writes `s` as XML text. Text that is not UTF-8, or holds a control character, has no place
+/// in a plist's string and is refused before any of it is written.
 fn text(w: *std.Io.Writer, s: []const u8) PlistError!void {
+    if (!std.unicode.utf8ValidateSlice(s)) return error.BadText;
     for (s) |b| {
         switch (b) {
             '&' => try out(w, "&amp;"),
@@ -215,4 +217,14 @@ test "launchctl is asked by label, and a kill names the job, never a pid" {
     try testing.expect(foundOf(0) == .found);
     try testing.expect(foundOf(113) == .gone);
     try testing.expect(foundOf(1) == .unknown);
+}
+
+test "text that is not UTF-8 is refused before it reaches a plist" {
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try testing.expectError(error.BadText, plist(&w, .{ .computer = 1, .argv = &.{"/a\xff\xfe"}, .log_path = "l" }));
+    var w2: std.Io.Writer = .fixed(&buf);
+    try testing.expectError(error.BadText, plist(&w2, .{ .computer = 1, .argv = &.{"/a"}, .log_path = "\xc0\xaf" }));
+    var w3: std.Io.Writer = .fixed(&buf);
+    try plist(&w3, .{ .computer = 1, .argv = &.{"/Users/é/silo-helper"}, .log_path = "l" });
 }

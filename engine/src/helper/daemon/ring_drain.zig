@@ -27,6 +27,18 @@
 //! and never read back; each slot is copied once and only the copy is read; every loop is bounded
 //! by the ring's size and the caller's budget. Nothing a guest writes stops the reader: a slot out
 //! of place is counted and passed over.
+//!
+//! The kernel publishes a slot by storing its commit word with release semantics after the rest
+//! (`smp_store_release`). The reader loads the commit word with acquire semantics and only then
+//! copies the slot, so on a weakly ordered CPU (Apple silicon) it never sees a new commit word
+//! with old bytes; it publishes its tail with release semantics, after it has read the slots the
+//! tail frees.
+//!
+//! Every slot the reader inspects costs one slot of the caller's budget, a piece too. A record
+//! whose pieces are not all committed is kept, with the pieces read so far, across drains; if
+//! its pieces are still missing after `stall_drains_max` drains, the record and its whole
+//! reservation are passed over and counted, and the next record says how many slots were passed
+//! over before it: a guest cannot hold its ring, or the reader, by leaving a piece unwritten.
 
 const std = @import("std");
 
@@ -118,16 +130,38 @@ fn sameRing(a: Ring, b: Ring) bool {
     };
 }
 
-pub const LayoutError = error{ TooSmall, BadMagic, BadVersion, BadRecordSize, BadRingCount, BadRing };
+/// Drains that may end on a record still missing a piece before the record is passed over.
+pub const stall_drains_max = 8;
+
+/// The region as the host maps it: 8-byte aligned, so that its words load atomically.
+pub const Region = []align(8) u8;
+
+comptime {
+    // The region is little endian, and a word loaded atomically is in the machine's order.
+    if (@import("builtin").cpu.arch.endian() != .little) @compileError("the report rings are read only on little-endian hosts");
+}
+
+fn loadAcquire(region: Region, at: usize) u64 {
+    const word: *const u64 = @ptrCast(@alignCast(&region[at..][0..8].*));
+    return @atomicLoad(u64, word, .acquire);
+}
+
+fn storeRelease(region: Region, at: usize, v: u64) void {
+    const word: *u64 = @ptrCast(@alignCast(&region[at..][0..8].*));
+    @atomicStore(u64, word, v, .release);
+}
+
+pub const LayoutError = error{ TooSmall, BadMagic, BadVersion, BadRecordSize, BadRingCount, BadRing, Unaligned };
 
 /// Where each ring lies, read once from the control block and checked against the region.
 pub const Layout = struct {
     data_off: [rings]u64,
     nslots: [rings]u64,
 
-    pub fn parse(region: []const u8) LayoutError!Layout {
+    pub fn parse(region: Region) LayoutError!Layout {
         if (region.len < data_off_min) return error.TooSmall;
-        if (rd(u64, region, 0) != magic) return error.BadMagic;
+        // The kernel stores the magic last, with release semantics, once the header is written.
+        if (loadAcquire(region, 0) != magic) return error.BadMagic;
         if (rd(u32, region, 8) != version) return error.BadVersion;
         if (rd(u32, region, 12) != rec_size) return error.BadRecordSize;
         if (rd(u32, region, 16) != rings) return error.BadRingCount;
@@ -186,6 +220,8 @@ pub const Record = struct {
     text: []const u8,
     /// False when a piece was out of place: the text stops before it.
     text_whole: bool,
+    /// Slots the reader passed over just before this record: records whose pieces never came.
+    passed_over_before: u64,
 };
 
 /// What the reader passed over or counted, for the helper's own counters.
@@ -200,6 +236,9 @@ pub const Stats = struct {
     /// ring does not hold, or a record whose pieces cannot fit the ring.
     malformed: u64 = 0,
     bad_text: u64 = 0,
+    /// Records passed over because a piece never came, and the slots they held.
+    evicted: u64 = 0,
+    evicted_slots: u64 = 0,
 };
 
 pub const Sink = struct {
@@ -217,6 +256,18 @@ pub const Stop = enum {
     budget,
 };
 
+/// A record read, with the pieces read so far, waiting for the rest.
+const Staged = struct {
+    seq: u64,
+    rec: [rec_size]u8,
+    pieces: u64,
+    have: u64 = 0,
+    text_len: usize = 0,
+    whole: bool = true,
+    stalls: u32 = 0,
+    text: [text_max]u8 = undefined,
+};
+
 pub const Reader = struct {
     layout: Layout,
     /// The host's count of each ring's slots read; only its low 32 bits match a commit word.
@@ -224,8 +275,11 @@ pub const Reader = struct {
     /// The host's generation now.
     generation: u8 = 0,
     stats: Stats = .{},
+    staged: [rings]?Staged = .{ null, null },
+    /// Slots passed over since the last record handed on, by ring.
+    passed_over: [rings]u64 = .{ 0, 0 },
 
-    pub fn init(region: []const u8) LayoutError!Reader {
+    pub fn init(region: Region) LayoutError!Reader {
         return .{ .layout = try Layout.parse(region) };
     }
 
@@ -234,109 +288,134 @@ pub const Reader = struct {
         return @intCast(r.layout.data_off[ring] + (seq & mask) * rec_size);
     }
 
-    fn committed(r: *const Reader, region: []const u8, ring: usize, seq: u64) ?[rec_size]u8 {
+    /// The slot of `seq` when it is committed: its commit word loaded with acquire semantics,
+    /// then the slot copied once.
+    fn committed(r: *const Reader, region: Region, ring: usize, seq: u64) ?[rec_size]u8 {
+        const at = r.slot(ring, seq);
+        const commit = loadAcquire(region, at);
+        if (commit != (seq & seq_mask) + 1) return null;
         var copy: [rec_size]u8 = undefined;
-        @memcpy(&copy, region[r.slot(ring, seq)..][0..rec_size]);
-        if (rd(u64, &copy, 0) != (seq & seq_mask) + 1) return null;
+        @memcpy(&copy, region[at..][0..rec_size]);
+        // The copy holds the commit word that was checked, whatever the guest wrote since.
+        std.mem.writeInt(u64, copy[0..8], commit, .little);
         return copy;
     }
 
-    /// Reads ring `ring`'s committed records, at most `budget` slots, handing each record to
-    /// `sink`, and writes the new tail into the region.
-    pub fn drain(r: *Reader, region: []u8, ring: Ring, budget: usize, sink: Sink) Stop {
+    /// Reads ring `ring`'s committed records, inspecting at most `budget` slots, handing each
+    /// whole record to `sink`, and publishes the new tail into the region.
+    pub fn drain(r: *Reader, region: Region, ring: Ring, budget: usize, sink: Sink) Stop {
         const ri: usize = @backingInt(ring);
         const nslots = r.layout.nslots[ri];
-        var text: [text_max]u8 = undefined;
         var used: usize = 0;
-        defer wr(u64, region, ring_ctl_off + ri * ring_ctl_size + tail_off, r.tail[ri]);
+        defer storeRelease(region, ring_ctl_off + ri * ring_ctl_size + tail_off, r.tail[ri]);
         while (used < budget) {
+            if (r.staged[ri]) |*st| {
+                const piece_seq = st.seq + 1 + st.have;
+                const p = r.committed(region, ri, piece_seq) orelse {
+                    st.stalls += 1;
+                    if (st.stalls < stall_drains_max) return .pieces_pending;
+                    // A piece that never comes: the reservation is passed over, counted.
+                    const slots = 1 + st.pieces;
+                    r.stats.evicted += 1;
+                    r.stats.evicted_slots += slots;
+                    r.passed_over[ri] += slots;
+                    r.tail[ri] = st.seq + slots;
+                    r.staged[ri] = null;
+                    continue;
+                };
+                used += 1;
+                if (st.whole) {
+                    const p_kind = rd(u16, &p, 8);
+                    const p_flags = rd(u16, &p, 10);
+                    const index = p_flags & 0xff;
+                    const bytes = p_flags >> 8;
+                    if (p_kind != piece_kind or index != st.have or bytes > piece_bytes) {
+                        st.whole = false;
+                    } else {
+                        @memcpy(st.text[st.text_len..][0..bytes], p[16..][0..bytes]);
+                        st.text_len += bytes;
+                        r.stats.pieces += 1;
+                    }
+                }
+                st.have += 1;
+                if (st.have == st.pieces) {
+                    r.emit(ring, st, sink);
+                    r.tail[ri] = st.seq + 1 + st.pieces;
+                    r.staged[ri] = null;
+                }
+                continue;
+            }
             const seq = r.tail[ri];
             const rec = r.committed(region, ri, seq) orelse return .empty;
+            used += 1;
             const kind: Kind = @fromBackingInt(@intCast(rd(u16, &rec, 8)));
             const flags = rd(u16, &rec, 10);
             const n_pieces: u64 = flags >> 8;
             const in_ring = if (ringOf(kind)) |k| sameRing(k, ring) else false;
-            const fits = in_ring and n_pieces + 1 <= nslots;
-            if (!fits) {
+            if (!in_ring or n_pieces + 1 > nslots) {
                 r.stats.malformed += 1;
+                r.passed_over[ri] += 1;
                 r.tail[ri] += 1;
-                used += 1;
                 continue;
             }
-            if (used + 1 + n_pieces > budget and used > 0) return .budget;
-            // Every piece must be committed before the record is read: they were reserved
-            // together, so the kernel is writing them now.
-            var i: u64 = 0;
-            while (i < n_pieces) : (i += 1) {
-                if (r.committed(region, ri, seq + 1 + i) == null) return .pieces_pending;
+            r.staged[ri] = .{ .seq = seq, .rec = rec, .pieces = n_pieces };
+            if (n_pieces == 0) {
+                if (r.staged[ri]) |*st| r.emit(ring, st, sink);
+                r.tail[ri] = seq + 1;
+                r.staged[ri] = null;
             }
-            var text_len: usize = 0;
-            var whole = true;
-            i = 0;
-            while (i < n_pieces) : (i += 1) {
-                const p = r.committed(region, ri, seq + 1 + i) orelse {
-                    // Overwritten between the two reads: a guest that rewrites its own ring.
-                    whole = false;
-                    break;
-                };
-                const p_kind = rd(u16, &p, 8);
-                const p_flags = rd(u16, &p, 10);
-                const index = p_flags & 0xff;
-                const bytes = p_flags >> 8;
-                if (p_kind != piece_kind or index != i or bytes > piece_bytes) {
-                    whole = false;
-                    break;
-                }
-                @memcpy(text[text_len..][0..bytes], p[16..][0..bytes]);
-                text_len += bytes;
-                r.stats.pieces += 1;
-            }
-            if (!whole) r.stats.bad_text += 1;
-            const drops = rd(u32, &rec, 12);
-            const gap = drops & drops_max;
-            const generation: u8 = @intCast(drops >> 24);
-            const stale = generation != r.generation;
-            const record: Record = .{
-                .ring = ring,
-                .seq = seq,
-                .kind = kind,
-                .flags = flags,
-                .gap_before = gap,
-                .gap_more = flags & f_drops_more != 0,
-                .generation = generation,
-                .stale = stale,
-                .ts = rd(u64, &rec, 16),
-                .pid = rd(u32, &rec, 24),
-                .pser = rd(u32, &rec, 28),
-                .ino = rd(u64, &rec, 32),
-                .gen = rd(u32, &rec, 40),
-                .tid = rd(u32, &rec, 44),
-                .dev = rd(u32, &rec, 48),
-                .aux32 = rd(u32, &rec, 52),
-                .aux = rd(u64, &rec, 56),
-                .text = text[0..text_len],
-                .text_whole = whole,
-            };
-            r.stats.records += 1;
-            r.stats.gaps += gap;
-            if (record.gap_more) r.stats.gaps_more += 1;
-            if (stale) r.stats.stale += 1;
-            sink.record(sink.ctx, &record);
-            r.tail[ri] += 1 + n_pieces;
-            used += @intCast(1 + n_pieces);
         }
         return .budget;
     }
 
+    fn emit(r: *Reader, ring: Ring, st: *const Staged, sink: Sink) void {
+        const ri: usize = @backingInt(ring);
+        const rec = &st.rec;
+        if (!st.whole) r.stats.bad_text += 1;
+        const flags = rd(u16, rec, 10);
+        const drops = rd(u32, rec, 12);
+        const gap = drops & drops_max;
+        const generation: u8 = @intCast(drops >> 24);
+        const stale = generation != r.generation;
+        const record: Record = .{
+            .ring = ring,
+            .seq = st.seq,
+            .kind = @fromBackingInt(@intCast(rd(u16, rec, 8))),
+            .flags = flags,
+            .gap_before = gap,
+            .gap_more = flags & f_drops_more != 0,
+            .generation = generation,
+            .stale = stale,
+            .ts = rd(u64, rec, 16),
+            .pid = rd(u32, rec, 24),
+            .pser = rd(u32, rec, 28),
+            .ino = rd(u64, rec, 32),
+            .gen = rd(u32, rec, 40),
+            .tid = rd(u32, rec, 44),
+            .dev = rd(u32, rec, 48),
+            .aux32 = rd(u32, rec, 52),
+            .aux = rd(u64, rec, 56),
+            .text = st.text[0..st.text_len],
+            .text_whole = st.whole,
+            .passed_over_before = r.passed_over[ri],
+        };
+        r.passed_over[ri] = 0;
+        r.stats.records += 1;
+        r.stats.gaps += gap;
+        if (record.gap_more) r.stats.gaps_more += 1;
+        if (stale) r.stats.stale += 1;
+        sink.record(sink.ctx, &record);
+    }
+
     /// Changes the host's generation in both rings' heads. Only while no vCPU runs: a restore or
     /// a fork of the computer. Every record reserved afterwards carries it.
-    pub fn bumpGeneration(r: *Reader, region: []u8) u8 {
+    pub fn bumpGeneration(r: *Reader, region: Region) u8 {
         r.generation +%= 1;
         var ri: usize = 0;
         while (ri < rings) : (ri += 1) {
             const at = ring_ctl_off + ri * ring_ctl_size + head_off;
-            const head = rd(u64, region, at);
-            wr(u64, region, at, (head & 0x00ff_ffff_ffff_ffff) | (@as(u64, r.generation) << 56));
+            const head = loadAcquire(region, at);
+            storeRelease(region, at, (head & 0x00ff_ffff_ffff_ffff) | (@as(u64, r.generation) << 56));
         }
         return r.generation;
     }
@@ -443,11 +522,11 @@ const Seen = struct {
 };
 
 test "a region's layout is checked once, and one out of place is refused" {
-    var buf: [data_off_min + 64 * 64]u8 = undefined;
+    var buf: [data_off_min + 64 * 64]u8 align(8) = undefined;
     makeRegion(&buf, 16, 32);
     const l = try Layout.parse(&buf);
     try testing.expectEqual(@as(u64, 16), l.nslots[0]);
-    var bad = buf;
+    var bad: [buf.len]u8 align(8) = buf;
     wr(u64, &bad, 72, 3);
     try testing.expectError(error.BadRing, Layout.parse(&bad));
     bad = buf;
@@ -466,7 +545,7 @@ test "a region's layout is checked once, and one out of place is refused" {
 }
 
 test "model: the reader gets every record in order with its text, and each gap exactly, across 2^32" {
-    var buf: [data_off_min + 48 * 64]u8 = undefined;
+    var buf: [data_off_min + 48 * 64]u8 align(8) = undefined;
     makeRegion(&buf, 16, 32);
     var prng = std.Random.DefaultPrng.init(7);
     const rand = prng.random();
@@ -550,7 +629,7 @@ test "model: the reader gets every record in order with its text, and each gap e
 }
 
 test "a record reserved before the host's last generation is marked stale" {
-    var buf: [data_off_min + 48 * 64]u8 = undefined;
+    var buf: [data_off_min + 48 * 64]u8 align(8) = undefined;
     makeRegion(&buf, 16, 32);
     var p: Producer = .{ .region = &buf, .layout = try Layout.parse(&buf) };
     var reader = try Reader.init(&buf);
@@ -566,7 +645,7 @@ test "a record reserved before the host's last generation is marked stale" {
 }
 
 test "a record whose pieces are not all committed waits, and a piece with no record is passed over" {
-    var buf: [data_off_min + 48 * 64]u8 = undefined;
+    var buf: [data_off_min + 48 * 64]u8 align(8) = undefined;
     makeRegion(&buf, 16, 32);
     var p: Producer = .{ .region = &buf, .layout = try Layout.parse(&buf) };
     var reader = try Reader.init(&buf);
@@ -594,7 +673,7 @@ test "a record whose pieces are not all committed waits, and a piece with no rec
 }
 
 test "fuzz: any bytes in the rings never stop the reader and never move it past its budget" {
-    var buf: [data_off_min + 48 * 64]u8 = undefined;
+    var buf: [data_off_min + 48 * 64]u8 align(8) = undefined;
     makeRegion(&buf, 16, 32);
     var prng = std.Random.DefaultPrng.init(0xf022);
     const rand = prng.random();
@@ -633,4 +712,174 @@ test "a process past 2^32 - 1 has no serial, never another's" {
     try testing.expectEqual(@as(u32, 1), serialOf(1));
     try testing.expectEqual(@as(u32, std.math.maxInt(u32)), serialOf(std.math.maxInt(u32)));
     try testing.expectEqual(@as(u32, 0), serialOf(@as(u64, std.math.maxInt(u32)) + 1));
+}
+
+test "a budget of one slot is never overspent, and a record in pieces still arrives whole" {
+    var buf: [data_off_min + 48 * 64]u8 align(8) = undefined;
+    makeRegion(&buf, 16, 32);
+    var p: Producer = .{ .region = &buf, .layout = try Layout.parse(&buf) };
+    var reader = try Reader.init(&buf);
+    const text: [130]u8 = @splat('x');
+    try testing.expect(p.emit(1, .create, &text, 9));
+    var seen: Seen = .{};
+    var drains: usize = 0;
+    while (seen.len == 0 and drains < 20) : (drains += 1) {
+        const before = reader.tail[1];
+        _ = reader.drain(&buf, .file, 1, seen.sink());
+        // The tail moves only past whole records; never past more slots than the budget plus
+        // the ones already inspected on earlier drains.
+        try testing.expect(reader.tail[1] - before <= 4);
+    }
+    try testing.expectEqual(@as(usize, 1), seen.len);
+    try testing.expectEqualStrings(&text, seen.records[0].text);
+    // Three pieces and the record: four drains of one slot each.
+    try testing.expectEqual(@as(usize, 4), drains);
+}
+
+test "a record whose piece never comes is passed over as an exact gap after a bounded number of drains" {
+    var buf: [data_off_min + 48 * 64]u8 align(8) = undefined;
+    makeRegion(&buf, 16, 32);
+    var p: Producer = .{ .region = &buf, .layout = try Layout.parse(&buf) };
+    var reader = try Reader.init(&buf);
+    try testing.expect(p.emit(1, .create, "a name longer than forty-eight bytes, so in two pieces", 3));
+    // The second piece is never committed: a guest that holds its ring.
+    const off: usize = @intCast(p.layout.data_off[1] + 2 * rec_size);
+    wr(u64, &buf, off, 0);
+    try testing.expect(p.emit(1, .unlink, "", 4));
+    var seen: Seen = .{};
+    var drains: usize = 0;
+    while (drains < 64) : (drains += 1) _ = reader.drain(&buf, .file, 10, seen.sink());
+    try testing.expectEqual(@as(usize, 1), seen.len);
+    try testing.expectEqual(@as(u32, 4), seen.records[0].pid);
+    try testing.expectEqual(@as(u64, 4), reader.tail[1]);
+}
+
+/// A kernel producer on its own thread: each record's fields come from its sequence number, and
+/// its commit word is stored last with release semantics, as `smp_store_release` does.
+const ThreadProducer = struct {
+    region: Region,
+    layout: Layout,
+    count: u64,
+
+    fn run(p: *ThreadProducer) void {
+        var seq: u64 = 0;
+        const ri = 1;
+        const tail_at = ring_ctl_off + ri * ring_ctl_size + tail_off;
+        while (seq < p.count) {
+            // Wait for room: the host's tail, published with release semantics.
+            if (seq - loadAcquire(p.region, tail_at) >= p.layout.nslots[ri]) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            const at: usize = @intCast(p.layout.data_off[ri] + (seq & (p.layout.nslots[ri] - 1)) * rec_size);
+            // The payload first, in plain stores, the commit word last.
+            wr(u16, p.region, at + 8, @backingInt(Kind.write));
+            wr(u16, p.region, at + 10, 0);
+            wr(u32, p.region, at + 12, 0);
+            wr(u32, p.region, at + 24, @truncate(seq *% 7 +% 1));
+            wr(u64, p.region, at + 32, seq *% 3);
+            wr(u64, p.region, at + 56, ~seq);
+            storeRelease(p.region, at, (seq & seq_mask) + 1);
+            seq += 1;
+        }
+    }
+};
+
+const Checker = struct {
+    next: u64 = 0,
+    bad: u64 = 0,
+
+    fn sink(c: *Checker) Sink {
+        return .{ .ctx = c, .record = check };
+    }
+
+    fn check(ctx: *anyopaque, r: *const Record) void {
+        const c: *Checker = @ptrCast(@alignCast(ctx));
+        const s = c.next;
+        if (r.seq != s or r.pid != @as(u32, @truncate(s *% 7 +% 1)) or r.ino != s *% 3 or r.aux != ~s) c.bad += 1;
+        c.next += 1;
+    }
+};
+
+test "a record published by another thread is read with the bytes written before its commit" {
+    var buf: [data_off_min + 48 * 64]u8 align(8) = undefined;
+    makeRegion(&buf, 16, 32);
+    const layout = try Layout.parse(&buf);
+    var producer: ThreadProducer = .{ .region = &buf, .layout = layout, .count = 200_000 };
+    var reader = try Reader.init(&buf);
+    const t = try std.Thread.spawn(.{}, ThreadProducer.run, .{&producer});
+    var checker: Checker = .{};
+    while (checker.next < producer.count) {
+        _ = reader.drain(&buf, .file, 7, checker.sink());
+    }
+    t.join();
+    try testing.expectEqual(@as(u64, 0), checker.bad);
+    try testing.expectEqual(@as(u64, 0), reader.stats.malformed);
+}
+
+test "fuzz: a forged control block is refused or gives rings inside the region" {
+    var buf: [data_off_min + 48 * 64]u8 align(8) = undefined;
+    var prng = std.Random.DefaultPrng.init(0x1a7);
+    const rand = prng.random();
+    var accepted: usize = 0;
+    var i: usize = 0;
+    while (i < 20_000) : (i += 1) {
+        makeRegion(&buf, 16, 32);
+        // Forge the header's fields, with values near the ones that pass and anything else.
+        var k: usize = 0;
+        while (k < 4) : (k += 1) {
+            const at = 8 * rand.uintLessThan(usize, 11);
+            const v: u64 = switch (rand.uintLessThan(u8, 4)) {
+                0 => rand.int(u64),
+                1 => @as(u64, 1) << rand.uintLessThan(u6, 63),
+                2 => data_off_min + 64 * rand.uintLessThan(u64, 64),
+                else => rand.uintLessThan(u64, 64),
+            };
+            if (at != 0 or rand.uintLessThan(u8, 8) == 0) wr(u64, &buf, at, v);
+        }
+        const len = data_off_min + 64 * rand.uintAtMost(usize, 48);
+        const l = Layout.parse(buf[0..len]) catch continue;
+        accepted += 1;
+        for (0..rings) |r| {
+            try testing.expect(l.data_off[r] >= data_off_min);
+            try testing.expect(l.data_off[r] + l.nslots[r] * rec_size <= len);
+            try testing.expect(std.math.isPowerOfTwo(l.nslots[r]));
+        }
+        // And any drain over it stays inside it.
+        var reader: Reader = .{ .layout = l };
+        var seen: Seen = .{};
+        _ = reader.drain(buf[0..len], .proc, 64, seen.sink());
+        _ = reader.drain(buf[0..len], .file, 64, seen.sink());
+    }
+    try testing.expect(accepted > 0);
+}
+
+test "fuzz: no drain ever inspects more slots than its budget" {
+    var buf: [data_off_min + 48 * 64]u8 align(8) = undefined;
+    makeRegion(&buf, 16, 32);
+    var prng = std.Random.DefaultPrng.init(0xb0d9);
+    const rand = prng.random();
+    var p: Producer = .{ .region = &buf, .layout = try Layout.parse(&buf) };
+    var reader = try Reader.init(&buf);
+    var text: [300]u8 = @splat('t');
+    var emitted: usize = 0;
+    var seen: Seen = .{};
+    var round: usize = 0;
+    while (round < 20_000) : (round += 1) {
+        if (rand.boolean()) {
+            if (p.emit(1, .create, text[0..rand.uintAtMost(usize, 300)], 1)) emitted += 1;
+        }
+        const budget = rand.uintAtMost(usize, 5) + 1;
+        const before = reader.tail[1];
+        const staged_before: u64 = if (reader.staged[1]) |st| st.have + 1 else 0;
+        _ = reader.drain(&buf, .file, budget, seen.sink());
+        const staged_after: u64 = if (reader.staged[1]) |st| st.have + 1 else 0;
+        // Slots inspected: what the tail moved, less what was inspected before, plus what is
+        // inspected and kept.
+        try testing.expect(reader.tail[1] - before + staged_after <= budget + staged_before);
+        if (seen.len == seen.records.len) seen.len = 0;
+    }
+    try testing.expect(emitted > 0);
+    try testing.expectEqual(@as(u64, 0), reader.stats.malformed);
+    try testing.expectEqual(@as(u64, 0), reader.stats.evicted);
 }

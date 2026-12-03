@@ -10,9 +10,15 @@
 //! - **ConnsCut.** A policy applied cuts every connection it no longer allows, before the helper
 //!   says it applies it; a request on a connection is decided by the policy applied when it is
 //!   read, never by the one the connection opened under.
-//! - **GvKill.** A narrowing whose deadline passed ends gvproxy, never the helper: the engine's
-//!   kill names gvproxy by its pid and the time it started, and a pid given to another process
-//!   since is never killed.
+//! - **GvKill.** A narrowing whose deadline passed ends gvproxy, never the helper. No numeric pid
+//!   is ever signalled by a process that is not gvproxy's parent: the engine holds the write end
+//!   of a lifeline pipe and closes it; gvproxy's guard, its parent, sees the end of the pipe and
+//!   kills and reaps its own child, whose pid nothing else can take while it is unreaped.
+//!   The helper's own kill of gvproxy is the same: kill, then reap, of its unreaped child.
+//! - **The helper's policy follows gvproxy's.** gvproxy itself tells `closed` from the rest; the
+//!   boundary decides each host by the policy the helper applies. So whenever gvproxy starts with
+//!   a policy newer than the helper's (GvLease), the helper adopts it and cuts every connection
+//!   it no longer allows before it takes a hand-off; and every connection ends with gvproxy.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -168,106 +174,102 @@ pub fn argvFor(policy: *const Policy, program: [*:0]const u8, handoff: [*:0]cons
     return out;
 }
 
-/// gvproxy as one process: its pid and when it started. A pid alone names whatever process has
-/// it now.
-pub const Identity = struct {
-    pid: c.pid_t,
-    start_us: u64,
-};
-
-pub const IdentityError = error{ Unsupported, NoProcess };
-
-const ProcBsdInfo = extern struct {
-    flags: u32,
-    status: u32,
-    xstatus: u32,
-    pid: u32,
-    ppid: u32,
-    uid: u32,
-    gid: u32,
-    ruid: u32,
-    rgid: u32,
-    svuid: u32,
-    svgid: u32,
-    rfu_1: u32,
-    comm: [16]u8,
-    name: [32]u8,
-    nfiles: u32,
-    pgid: u32,
-    pjobc: u32,
-    e_tdev: u32,
-    e_tpgid: u32,
-    nice: i32,
-    start_tvsec: u64,
-    start_tvusec: u64,
-};
-const proc_pidtbsdinfo = 3;
-extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: ?*anyopaque, size: c_int) c_int;
-
-/// The identity of the process that has `pid` now.
-pub fn identityOf(pid: c.pid_t) IdentityError!Identity {
-    if (!is_darwin) return error.Unsupported;
-    var info: ProcBsdInfo = undefined;
-    const n = proc_pidinfo(pid, proc_pidtbsdinfo, 0, &info, @sizeOf(ProcBsdInfo));
-    if (n != @sizeOf(ProcBsdInfo) or info.pid != @as(u32, @intCast(pid))) return error.NoProcess;
-    return .{ .pid = pid, .start_us = info.start_tvsec * 1_000_000 + info.start_tvusec };
+/// The policy gvproxy starts with (GvLease), adopted first by the helper: when the lease's is
+/// newer than the one the helper applies, the helper applies it and cuts every connection it no
+/// longer allows, before gvproxy runs and before any hand-off is taken.
+pub fn adoptForStart(applied: *Policy, conns: anytype, leased: *const Policy) Policy {
+    const p = restartPolicy(applied, leased).*;
+    if (p.epoch > applied.epoch) {
+        applied.* = p;
+        var cut: [0]u64 = .{};
+        _ = conns.apply(applied, &cut);
+    }
+    return p;
 }
 
-pub const KillError = IdentityError || error{ NotThatProcess, KillFailed };
+pub const GuardError = spawn.WaitError || error{ PollFailed, KillFailed };
 
-/// The engine's kill of gvproxy on a passed narrowing deadline (GvKill): SIGKILL to `who` only
-/// while its pid still names the process that started then. Never the helper.
-pub fn killIfSame(who: Identity) KillError!void {
-    const now = try identityOf(who.pid);
-    if (now.start_us != who.start_us) return error.NotThatProcess;
-    if (c.kill(who.pid, .KILL) != 0) return error.KillFailed;
+/// gvproxy's guard: its parent, which watches the engine's lifeline. It returns how gvproxy
+/// ended: by itself, or killed and reaped by the guard once the lifeline was closed or broken.
+/// `polls` bounds how many waits of `poll_ms` it makes; null when gvproxy still runs after them.
+pub fn guard(lifeline: c.fd_t, child: c.pid_t, polls: u32, poll_ms: i32) GuardError!?spawn.Exit {
+    var i: u32 = 0;
+    while (i < polls) : (i += 1) {
+        if (try spawn.reap(child)) |exit| return exit;
+        var fds = [1]c.pollfd{.{ .fd = lifeline, .events = c.POLL.IN, .revents = 0 }};
+        const n = c.poll(&fds, 1, poll_ms);
+        if (n < 0) switch (c.errno(n)) {
+            .INTR => continue,
+            else => return error.PollFailed,
+        };
+        if (n == 0) continue;
+        // Readable or hung up: the engine ended the lifeline. Any byte on it means the same.
+        try spawn.killChild(child);
+        return try spawn.wait(child);
+    }
+    return null;
 }
 
-/// The helper's gvproxy child.
-pub const Supervisor = struct {
-    pid: ?c.pid_t = null,
-    belief: Belief = .{},
-    /// The policy the running gvproxy was started with.
-    policy: Policy = .{},
-    /// Sockets given so far: each gvproxy gets the next.
-    sockets: u64 = 0,
+/// The helper's gvproxy child, and the connections it hands off.
+pub fn Supervisor(comptime conns_cap: usize) type {
+    return struct {
+        const Self = @This();
+        pid: ?c.pid_t = null,
+        belief: Belief = .{},
+        /// The policy the running gvproxy was started with.
+        policy: Policy = .{},
+        /// Sockets given so far: each gvproxy gets the next.
+        sockets: u64 = 0,
+        conns: Conns(conns_cap) = .{},
 
-    pub const StartError = spawn.SpawnError || error{AlreadyRunning};
+        pub const StartError = spawn.SpawnError || error{AlreadyRunning};
 
-    /// Starts gvproxy with the newer of `applied` and `leased` (GvLease), keeping descriptor 3,
-    /// its link. Returns the policy it runs.
-    pub fn start(s: *Supervisor, applied: *const Policy, leased: *const Policy, program: [*:0]const u8, handoff: [*:0]const u8, link: c.fd_t) StartError!*const Policy {
-        if (s.pid != null) return error.AlreadyRunning;
-        const p = restartPolicy(applied, leased);
-        var argv: [8:null]?[*:0]const u8 = undefined;
-        const keep = [_]spawn.Keep{.{ .from = link, .to = 3 }};
-        const pid = try spawn.spawn(.{ .path = program, .argv = argvFor(p, program, handoff, &argv), .env = &spawn.clean_env, .keep = &keep });
-        s.pid = pid;
-        s.policy = p.*;
-        s.sockets += 1;
-        s.belief.started(s.sockets);
-        return &s.policy;
-    }
+        /// Starts gvproxy with the newer of `applied` and `leased`, which the helper adopts
+        /// first (`adoptForStart`), keeping descriptor 3, its link. Returns the policy it runs.
+        pub fn start(s: *Self, applied: *Policy, leased: *const Policy, program: [*:0]const u8, handoff: [*:0]const u8, link: c.fd_t) StartError!*const Policy {
+            if (s.pid != null) return error.AlreadyRunning;
+            const p = adoptForStart(applied, &s.conns, leased);
+            var argv: [8:null]?[*:0]const u8 = @splat(null);
+            const keep = [_]spawn.Keep{.{ .from = link, .to = 3 }};
+            const pid = try spawn.spawn(.{ .path = program, .argv = argvFor(&p, program, handoff, &argv), .env = &spawn.clean_env, .keep = &keep });
+            s.pid = pid;
+            s.policy = p;
+            s.sockets += 1;
+            s.belief.started(s.sockets);
+            return &s.policy;
+        }
 
-    /// Whether gvproxy ended; when it did, it is reaped and what it confirmed is dropped. Every
-    /// connection it held ends with it.
-    pub fn poll(s: *Supervisor) spawn.WaitError!?spawn.Exit {
-        const pid = s.pid orelse return null;
-        const exit = try spawn.reap(pid) orelse return null;
-        s.pid = null;
-        s.belief.ended(s.belief.socket);
-        return exit;
-    }
+        fn ended(s: *Self) void {
+            s.pid = null;
+            s.belief.ended(s.belief.socket);
+            s.conns.clear();
+        }
 
-    /// Ends gvproxy, the helper's own child, and reaps it.
-    pub fn stop(s: *Supervisor) (spawn.WaitError || error{KillFailed})!void {
-        const pid = s.pid orelse return;
-        try spawn.killChild(pid);
-        _ = try spawn.wait(pid);
-        s.pid = null;
-        s.belief.ended(s.belief.socket);
-    }
-};
+        /// Whether gvproxy ended; when it did, it is reaped, what it confirmed is dropped and
+        /// every connection it held ends with it.
+        pub fn poll(s: *Self) spawn.WaitError!?spawn.Exit {
+            const pid = s.pid orelse return null;
+            const exit = try spawn.reap(pid) orelse return null;
+            s.ended();
+            return exit;
+        }
+
+        /// Ends gvproxy: SIGKILL to the helper's own child, which it has not reaped, then the
+        /// reap, in one step, so its pid can name no other process when it is signalled.
+        pub fn killNow(s: *Self) (spawn.WaitError || error{KillFailed})!?spawn.Exit {
+            const pid = s.pid orelse return null;
+            // Reaped already by itself: nothing to signal.
+            if (try spawn.reap(pid)) |exit| {
+                s.ended();
+                return exit;
+            }
+            try spawn.killChild(pid);
+            const exit = try spawn.wait(pid);
+            s.ended();
+            return exit;
+        }
+    };
+}
 
 const testing = std.testing;
 
@@ -395,7 +397,7 @@ test "model: after any sequence of opens, closes and policies, no connection out
 }
 
 test "gvproxy's arguments follow the policy, and its kill spares a pid given to another process" {
-    var argv: [8:null]?[*:0]const u8 = undefined;
+    var argv: [8:null]?[*:0]const u8 = @splat(null);
     const closed = try mkPolicy(1, .closed, &.{});
     const a = argvFor(&closed, "/gv", "/h.sock", &argv);
     try testing.expectEqualStrings("-closed", std.mem.span(a[1].?));
@@ -405,38 +407,64 @@ test "gvproxy's arguments follow the policy, and its kill spares a pid given to 
     try testing.expectEqualStrings("-sealed", std.mem.span(b[1].?));
     try testing.expectEqualStrings("-dns-upstream", std.mem.span(b[6].?));
 
-    if (!is_darwin) {
-        try testing.expectError(error.Unsupported, identityOf(c.getpid()));
-        return;
-    }
-    const me = try identityOf(c.getpid());
-    try testing.expectError(error.NotThatProcess, killIfSame(.{ .pid = me.pid, .start_us = me.start_us + 1 }));
-    // A child, killed by its identity, and its pid then names nothing.
-    const pid = try spawn.spawn(.{ .path = "/bin/sleep", .argv = &[_:null]?[*:0]const u8{ "sleep", "30" }, .env = &spawn.clean_env });
-    const who = try identityOf(pid);
-    try killIfSame(who);
-    _ = try spawn.wait(pid);
-    try testing.expectError(error.NoProcess, killIfSame(who));
 }
 
-test "the supervisor starts gvproxy with the lease's policy, and forgets its belief when it ends" {
+test "a restart of gvproxy brings the helper's policy and connections up to the lease first" {
+    var applied = try mkPolicy(1, .open, &.{});
+    var conns: Conns(4) = .{};
+    try conns.open(&applied, 1, "h1");
+    try conns.open(&applied, 2, "h2");
+    const leased = try mkPolicy(3, .limited, &.{"h1"});
+    const p = adoptForStart(&applied, &conns, &leased);
+    try testing.expectEqual(@as(u64, 3), p.epoch);
+    try testing.expectEqual(@as(u64, 3), applied.epoch);
+    try testing.expect(conns.find(2) == null);
+    try testing.expect(conns.mayForward(&applied, 1));
+    // A lease behind the helper changes nothing.
+    const behind = try mkPolicy(2, .open, &.{});
+    try testing.expectEqual(@as(u64, 3), adoptForStart(&applied, &conns, &behind).epoch);
+    try testing.expect(!applied.allows("h2"));
+}
+
+test "the supervisor kills and reaps its own child in one step, and forgets its belief and connections" {
     if (!is_darwin) return;
-    var s: Supervisor = .{};
-    const applied = try mkPolicy(1, .open, &.{});
-    const leased = try mkPolicy(4, .closed, &.{});
+    var s: Supervisor(4) = .{};
+    var applied = try mkPolicy(1, .open, &.{});
+    try s.conns.open(&applied, 1, "h1");
+    const leased = try mkPolicy(4, .limited, &.{"h1"});
     var fds: [2]c.fd_t = undefined;
     try testing.expectEqual(@as(c_int, 0), c.pipe(&fds));
     defer _ = c.close(fds[0]);
     defer _ = c.close(fds[1]);
-    // `/bin/sleep` stands in for gvproxy: it takes the arguments and runs until killed.
-    const p = s.start(&applied, &leased, "/bin/sleep", "/h.sock", fds[0]) catch |err| switch (err) {
-        // `sleep` refuses gvproxy's arguments and exits, which is enough here.
-        error.Unsupported, error.SpawnFailed, error.NotFound, error.BadSpec, error.AlreadyRunning => return err,
-    };
+    // `/bin/sleep` stands in for gvproxy; it refuses gvproxy's arguments and exits, or runs.
+    const p = try s.start(&applied, &leased, "/bin/sleep", "/h.sock", fds[0]);
     try testing.expectEqual(@as(u64, 4), p.epoch);
+    try testing.expectEqual(@as(u64, 4), applied.epoch);
     try testing.expect(s.belief.confirm(s.belief.socket, 4));
     try testing.expectError(error.AlreadyRunning, s.start(&applied, &leased, "/bin/sleep", "/h.sock", fds[0]));
-    try s.stop();
+    _ = try s.killNow();
     try testing.expect(!s.belief.applies(4));
     try testing.expect(s.pid == null);
+    try testing.expectEqual(@as(usize, 0), s.conns.len);
+    try testing.expectEqual(@as(?spawn.Exit, null), try s.killNow());
+}
+
+test "closing the engine's lifeline ends gvproxy through its guard, and only gvproxy" {
+    if (!is_darwin) return;
+    var lifeline: [2]c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&lifeline));
+    defer _ = c.close(lifeline[0]);
+    const child = try spawn.spawn(.{ .path = "/bin/sleep", .argv = &[_:null]?[*:0]const u8{ "sleep", "30" }, .env = &spawn.clean_env });
+    // The lifeline is open: the guard waits, and gvproxy runs.
+    try testing.expectEqual(@as(?spawn.Exit, null), try guard(lifeline[0], child, 2, 1));
+    // The engine closes its end: the guard kills and reaps its child.
+    _ = c.close(lifeline[1]);
+    try testing.expectEqual(spawn.Exit{ .signal = 9 }, (try guard(lifeline[0], child, 2, 1)).?);
+    // A gvproxy that ends by itself is reaped with its own exit.
+    var open_line: [2]c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&open_line));
+    defer _ = c.close(open_line[0]);
+    defer _ = c.close(open_line[1]);
+    const quick = try spawn.spawn(.{ .path = "/usr/bin/true", .argv = &[_:null]?[*:0]const u8{"true"}, .env = &spawn.clean_env });
+    try testing.expectEqual(spawn.Exit{ .code = 0 }, (try guard(open_line[0], quick, 2000, 5)).?);
 }
