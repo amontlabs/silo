@@ -401,7 +401,10 @@ pub fn listenUnix(path: []const u8) UnixListenError!Fd {
     if (fd < 0) return error.ListenFailed;
     errdefer close(fd);
     if (c.bind(fd, @ptrCast(&sa), @sizeOf(c.sockaddr.un)) != 0) {
-        return if (c.errno(-1) == .ADDRINUSE) error.InUse else error.ListenFailed;
+        return switch (c.errno(-1)) {
+            .ADDRINUSE => error.InUse,
+            else => error.ListenFailed,
+        };
     }
     // Before `listen`: until then no connection is taken, so none comes in with wider rights.
     if (c.chmod(path_z, 0o600) != 0) {
@@ -434,53 +437,24 @@ fn removeStale(sa: *const c.sockaddr.un, path_z: [*:0]const u8) UnixListenError!
         close(fd);
         return error.NotASocket;
     }
-    switch (c.errno(fd)) {
-        .OPNOTSUPP, .NXIO => {},
-        else => return error.NotASocket,
-    }
+    // macOS says EOPNOTSUPP (102), which its errno enumeration has no name for; Linux ENXIO.
+    const is_socket = switch (c.errno(fd)) {
+        .NXIO => true,
+        else => |e| builtin.os.tag.isDarwin() and @as(c_int, @intCast(@backingInt(e))) == 102,
+    };
+    if (!is_socket) return error.NotASocket;
     if (c.unlink(path_z) != 0) return error.ListenFailed;
 }
 
-/// What a name resolved to.
+/// What a name resolved to (`dns.resolveHost`).
 pub const Resolved = union(enum) {
-    /// The first address of the answer that `allowed` takes, IPv4 or IPv6.
+    /// The first address of the answer a connection may reach, IPv4 or IPv6.
     found: Address,
     /// The name has no address.
     not_found,
-    /// Every address of the answer is one `allowed` refuses: the name points inside.
-    refused: Address,
+    /// Every address of the answer is one no connection reaches: the name points inside.
+    refused,
 };
-
-/// Looks `host` up with the system's resolver, IPv4 and IPv6, and returns the first address
-/// `allowed` takes. The check is made on the answer itself, after the lookup, and the address it
-/// returns is the one connected to: an answer that changes between two lookups gains nothing.
-pub fn resolve(host: [:0]const u8, port: u16, allowed: *const fn (Address) bool) Resolved {
-    var hints = std.mem.zeroes(c.addrinfo);
-    hints.family = c.AF.UNSPEC;
-    hints.socktype = c.SOCK.STREAM;
-    var res: ?*c.addrinfo = null;
-    // The resolver's answer is a number: 0 when the name was found.
-    const rc: c_int = @backingInt(c.getaddrinfo(host.ptr, null, &hints, &res));
-    if (rc != 0) return .not_found;
-    const first = res orelse return .not_found;
-    defer c.freeaddrinfo(first);
-    var refused: ?Address = null;
-    var it: ?*c.addrinfo = first;
-    while (it) |info| : (it = info.next) {
-        const addr = info.addr orelse continue;
-        const a: Address = if (info.family == c.AF.INET) a: {
-            const sa: *const c.sockaddr.in = @ptrCast(@alignCast(addr));
-            break :a .{ .ip = sa.addr, .port = port };
-        } else if (info.family == c.AF.INET6) a: {
-            const sa: *const c.sockaddr.in6 = @ptrCast(@alignCast(addr));
-            break :a .{ .ip6 = sa.addr, .port = port };
-        } else continue;
-        if (allowed(a)) return .{ .found = a };
-        if (refused == null) refused = a;
-    }
-    if (refused) |a| return .{ .refused = a };
-    return .not_found;
-}
 
 /// Waits until `fd` can be read, or written.
 pub fn wait(fd: Fd, for_read: bool, timeout_ms: i32) Error!void {

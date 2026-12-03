@@ -772,18 +772,21 @@ pub const Resolver = struct {
             return local(&q, rcode_notimp, out);
         }
         // A closed computer looks nothing up, a name inside or not.
-        const verdict = r.policy.lookupFn(r.policy.ptr, name);
-        if (verdict == .refuse) {
-            r.fact(name, q.qtype, .refused);
-            return local(&q, rcode_refused, out);
-        }
+        const listed = switch (r.policy.lookupFn(r.policy.ptr, name)) {
+            .refuse => {
+                r.fact(name, q.qtype, .refused);
+                return local(&q, rcode_refused, out);
+            },
+            .not_found => false,
+            .forward => true,
+        };
         if (q.qclass != class_in or q.qtype == type_axfr or q.qtype == type_ixfr) {
             r.fact(name, q.qtype, .refused);
             return local(&q, rcode_refused, out);
         }
         // Names inside, and reverse lookups of addresses inside, are answered here in every mode;
         // in a limited computer, every name not on its lists.
-        if (name.len == 0 or policy.namesInside(name) or isPrivateReverse(name) or verdict == .not_found) {
+        if (name.len == 0 or policy.namesInside(name) or isPrivateReverse(name) or !listed) {
             r.fact(name, q.qtype, .not_found);
             return local(&q, rcode_nxdomain, out);
         }
@@ -837,7 +840,7 @@ pub fn resolveHost(up: Upstream, cache: *ResolvedCache, host: []const u8, port: 
         }
         if (got.denied > 0) refused = true;
     }
-    if (refused) return .{ .refused = .{ .ip = 0, .port = port } };
+    if (refused) return .refused;
     return .not_found;
 }
 
@@ -880,7 +883,7 @@ pub const Server = struct {
         s.udp_thread = try std.Thread.spawn(.{}, udpLoop, .{s});
         s.tcp_thread = std.Thread.spawn(.{}, tcpLoop, .{s}) catch |err| {
             s.stopping.store(true, .release);
-            s.udp_thread.?.join();
+            if (s.udp_thread) |t| t.join();
             s.udp_thread = null;
             return err;
         };
@@ -952,7 +955,10 @@ pub const Server = struct {
         }
         var out: [message_max]u8 = undefined;
         const reply = s.resolver.answer(d.buf[0..d.len], false, &out) orelse return;
-        net.sendTo(s.udp, reply, d.from) catch {};
+        // A computer that is gone asks again, or not: nothing to do.
+        net.sendTo(s.udp, reply, d.from) catch |err| switch (err) {
+            error.Closed, error.TimedOut => {},
+        };
     }
 
     fn tcpLoop(s: *Server) void {
@@ -1006,7 +1012,8 @@ const config = @import("config.zig");
 /// A query for `name` of `qtype`, with an OPT record when `opt`.
 fn testQuery(id: u16, name: []const u8, qtype: u16, opt: bool, out: []u8) []const u8 {
     var wire: [255]u8 = undefined;
-    const w = wireOf(name, &wire).?;
+    // No name: an empty message, which no reader takes for a query.
+    const w = wireOf(name, &wire) orelse return out[0..0];
     writeU16(out, 0, id);
     writeU16(out, 2, flag_rd);
     writeU16(out, 4, 1);
@@ -1120,15 +1127,23 @@ const MockUpstream = struct {
             rr(&w, qname_ptr, type_cname, 300, "\x04real\x07example\x03net\x00");
             rr(&w, 0xc000 | @as(u16, @intCast(cname_rdata_at)), type_a, 300, &.{ 93, 184, 216, 35 });
             an += 2;
+        } else if (std.mem.startsWith(u8, name, "private.")) {
+            if (q.qtype == type_aaaa) {
+                rr(&w, qname_ptr, type_aaaa, 300, &.{ 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 });
+                rr(&w, qname_ptr, type_aaaa, 300, &.{ 0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 1 });
+                an += 2;
+            } else {
+                rr(&w, qname_ptr, type_a, 300, &.{ 10, 0, 0, 5 });
+                rr(&w, qname_ptr, type_a, 300, &.{ 169, 254, 169, 254 });
+                rr(&w, qname_ptr, type_a, 300, &.{ 198, 18, 0, 1 });
+                an += 3;
+            }
+        } else if (std.mem.startsWith(u8, name, "v6only.") and q.qtype == type_a) {
+            // No IPv4 address.
         } else if (q.qtype == type_aaaa) {
             rr(&w, qname_ptr, type_aaaa, 300, &.{ 0x26, 0x06, 0x28, 0, 2, 0x20, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1 });
             rr(&w, qname_ptr, type_aaaa, 300, &.{ 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 });
             an += 2;
-        } else if (std.mem.startsWith(u8, name, "private.")) {
-            rr(&w, qname_ptr, type_a, 300, &.{ 10, 0, 0, 5 });
-            rr(&w, qname_ptr, type_a, 300, &.{ 169, 254, 169, 254 });
-            rr(&w, qname_ptr, type_a, 300, &.{ 198, 18, 0, 1 });
-            an += 3;
         } else {
             rr(&w, qname_ptr, type_a, 99999, &.{ 93, 184, 216, 34 });
             rr(&w, qname_ptr, type_a, 300, &.{ 10, 0, 0, 5 });
@@ -1159,15 +1174,19 @@ const MockUpstream = struct {
             const answer = m.reply(buf[0..got.n], &out) orelse continue;
             if (m.cut_udp) {
                 // The header and the question, and TC.
-                const q = parseQuery(buf[0..got.n]).?;
+                const q = parseQuery(buf[0..got.n]) orelse continue;
                 writeU16(&out, 2, readU16(&out, 2) | flag_tc);
                 writeU16(&out, 6, 0);
                 writeU16(&out, 8, 0);
                 writeU16(&out, 10, 0);
-                net.sendTo(m.udp, out[0 .. 12 + q.question.len], got.from) catch {};
+                net.sendTo(m.udp, out[0 .. 12 + q.question.len], got.from) catch |err| switch (err) {
+                    error.Closed, error.TimedOut => {},
+                };
                 continue;
             }
-            net.sendTo(m.udp, answer, got.from) catch {};
+            net.sendTo(m.udp, answer, got.from) catch |err| switch (err) {
+                error.Closed, error.TimedOut => {},
+            };
         }
     }
 
@@ -1307,8 +1326,8 @@ test "a limited computer's names not on its lists never leave the Mac" {
     var out: [message_max]u8 = undefined;
     // Data carried in a name, a name inside, a single label, reverse lookups, a name on no list.
     for ([_][]const u8{
-        "c2VjcmV0.attacker.example", "printer.local",             "router",       "nas.home.arpa",
-        "1.1.168.192.in-addr.arpa",  "8.8.8.8.in-addr.arpa",      "example.com", "sub.github.com",
+        "c2VjcmV0.attacker.example", "printer.local",                                                            "router",      "nas.home.arpa",
+        "1.1.168.192.in-addr.arpa",  "8.8.8.8.in-addr.arpa",                                                     "example.com", "sub.github.com",
         "github.com.evil.example",   "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa",
     }) |name| {
         for ([_]u16{ type_a, type_aaaa, 16, type_https }) |qtype| {
@@ -1447,11 +1466,17 @@ test "the boundary's own lookups: addresses in other notations are never asked, 
         else => return error.TestUnexpectedResult,
     }
     try testing.expect(cache.allows(.{ .ip = net.ipv4(93, 184, 216, 34), .port = 1 }, "api.example.com"));
-    // Every IPv4 answer private, and the IPv6 one's public: the public one.
-    switch (resolveHost(mock.upstream(), &cache, "private.example.com", 443)) {
+    // No IPv4 address: the IPv6 one.
+    switch (resolveHost(mock.upstream(), &cache, "v6only.example.com", 443)) {
         .found => |a| try testing.expect(a.ip6 != null),
         else => return error.TestUnexpectedResult,
     }
+    // Every address private, cloud metadata, fake-IP or NAT64: refused, and none remembered.
+    switch (resolveHost(mock.upstream(), &cache, "private.example.com", 443)) {
+        .refused => {},
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expect(!cache.allows(.{ .ip = net.ipv4(10, 0, 0, 5), .port = 0 }, "private.example.com"));
     switch (resolveHost(mock.upstream(), &cache, "missing.example.com", 443)) {
         .not_found => {},
         else => return error.TestUnexpectedResult,

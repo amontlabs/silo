@@ -164,8 +164,10 @@ pub fn routeInterface(dst: net.Address) Error!Interface {
         net.wait(fd, true, @intCast(left)) catch return error.NoRoute;
         const n = c.read(fd, &buf, buf.len);
         if (n < 0) {
-            if (c.errno(n) == .INTR) continue;
-            return error.NoRoute;
+            switch (c.errno(n)) {
+                .INTR => continue,
+                else => return error.NoRoute,
+            }
         }
         if (n < @sizeOf(RtMsghdr)) continue;
         const r: *const RtMsghdr = @ptrCast(&buf);
@@ -321,7 +323,8 @@ test "tunnels are known by their flag or their name" {
 }
 
 test "the routing table names the interface a destination leaves by" {
-    if (!is_darwin) return error.SkipZigTest;
+    // The routing socket is macOS's: elsewhere there is nothing to read.
+    if (!is_darwin) return;
     // 127.0.0.1 leaves by the loopback interface on every Mac: the RTM_GET is written and its
     // answer read back, by sequence number and process.
     const lo = try routeInterface(net.Address.loopback(0));
@@ -344,7 +347,7 @@ fn fakeNoRoute(_: bool) Error!Interface {
 }
 
 test "a socket is not bound, and must not be used, when the default route is a tunnel or missing" {
-    if (!is_darwin) return error.SkipZigTest;
+    if (!is_darwin) return;
     defer test_default_interface = null;
     const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
     try testing.expect(fd >= 0);
@@ -369,15 +372,15 @@ test "addresses the boundary never connects to" {
         }
     };
     for ([_][]const u8{
-        "10.0.0.1:443",         "172.16.5.4:443",  "192.168.0.1:443", "127.0.0.1:443",   "169.254.169.254:80",
-        "100.64.0.1:443",       "100.127.0.1:443", "198.18.0.1:443",  "198.19.1.1:443",  "192.0.0.170:443",
-        "192.0.0.171:443",      "224.0.0.251:53",  "239.1.1.1:443",   "0.0.0.0:443",     "255.255.255.255:443",
+        "10.0.0.1:443",    "172.16.5.4:443",  "192.168.0.1:443", "127.0.0.1:443",  "169.254.169.254:80",
+        "100.64.0.1:443",  "100.127.0.1:443", "198.18.0.1:443",  "198.19.1.1:443", "192.0.0.170:443",
+        "192.0.0.171:443", "224.0.0.251:53",  "239.1.1.1:443",   "0.0.0.0:443",    "255.255.255.255:443",
         "240.0.0.1:443",
     }) |t| try testing.expect(isDeniedIp(net.Address.parse(t).?));
     for ([_][]const u8{
-        "fc00::1",          "fd00:1::1",      "fe80::1",       "::1",                  "::",
-        "64:ff9b::a00:1",   "64:ff9b::101:101", "64:ff9b:1::1", "2002:c000:201::1",     "ff02::1",
-        "::ffff:10.0.0.1",  "::ffff:127.0.0.1", "::ffff:198.18.0.1", "::ffff:169.254.169.254",
+        "fc00::1",         "fd00:1::1",        "fe80::1",           "::1",                    "::",
+        "64:ff9b::a00:1",  "64:ff9b::101:101", "64:ff9b:1::1",      "2002:c000:201::1",       "ff02::1",
+        "::ffff:10.0.0.1", "::ffff:127.0.0.1", "::ffff:198.18.0.1", "::ffff:169.254.169.254",
     }) |t| try testing.expect(isDeniedIp(v6.of(t)));
     for ([_][]const u8{ "1.1.1.1:443", "198.20.0.1:443", "100.128.0.1:443", "8.8.8.8:53" }) |t| {
         try testing.expect(!isDeniedIp(net.Address.parse(t).?));

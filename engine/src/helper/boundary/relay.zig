@@ -13,8 +13,11 @@
 //! Everything it sees is a line of the record. No line holds a value.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const c = std.c;
 const net = @import("net.zig");
+const egress = @import("egress.zig");
+const dns = @import("dns.zig");
 const tls = @import("tls.zig");
 const config = @import("config.zig");
 const policy = @import("policy.zig");
@@ -380,6 +383,16 @@ pub const Shared = struct {
     next_id: std.atomic.Value(u64) = .init(1),
     /// The format decoders of model calls, as the helper hands them over.
     decoders: ?model.Decoders = null,
+    /// Every address Silo's resolver gave, with the host it answered (`name-lookups`).
+    resolved: dns.ResolvedCache = .{},
+    /// Where Silo's resolver, and the boundary's own lookups, ask.
+    upstream: dns.Upstream = .{},
+    /// How the boundary connects to hosts: always held to the deny list and the default route,
+    /// but in tests that reach a fixture on loopback.
+    dial: net.Dial = .{},
+    /// Tests only: a limited computer's connection handed over to an address on loopback is not
+    /// held to `resolved`, which no test fixture's address is in.
+    test_any_resolved: bool = false,
 
     pub const InitError = error{ OutOfMemory, TlsSetupFailed, BadSecrets, KeyFailed, TooLong, BadHost };
 
@@ -408,6 +421,40 @@ pub const Shared = struct {
         };
         self.leaf_key_len = (mint.privateKeyDer(self.leaf_key, &self.leaf_key_der) catch return error.KeyFailed).len;
         return self;
+    }
+
+    /// Silo's resolver for this computer, answering by the policy in force and writing what it
+    /// answered to the record. It holds `self`, which must outlive it.
+    pub fn resolver(self: *Shared) dns.Resolver {
+        return .{
+            .policy = .{ .ptr = self, .lookupFn = lookupName },
+            .upstream = self.upstream,
+            .cache = &self.resolved,
+            .facts = .{ .ptr = self, .lookupFn = lookupFact, .firstSeenFn = firstSeenFact },
+        };
+    }
+
+    fn lookupName(ptr: *anyopaque, name: []const u8) dns.Lookup {
+        const self: *Shared = @ptrCast(@alignCast(ptr));
+        return self.policies.registry.lookup(name);
+    }
+
+    fn lookupFact(ptr: *anyopaque, name: []const u8, qtype: u16, outcome: dns.Outcome) void {
+        const self: *Shared = @ptrCast(@alignCast(ptr));
+        var esc_buf: [600]u8 = undefined;
+        self.record.write("\"kind\":\"lookup\",\"name\":\"{s}\",\"type\":{d},\"answer\":\"{s}\"", .{ rec.esc(&esc_buf, name), qtype, @tagName(outcome) });
+    }
+
+    fn firstSeenFact(ptr: *anyopaque, name: []const u8) void {
+        const self: *Shared = @ptrCast(@alignCast(ptr));
+        var esc_buf: [600]u8 = undefined;
+        self.record.write("\"kind\":\"first-seen-host\",\"host\":\"{s}\"", .{rec.esc(&esc_buf, name)});
+    }
+
+    /// Whether a limited computer may connect to `a` for `host`: Silo's resolver gave it.
+    fn resolvedFor(self: *Shared, a: net.Address, host: []const u8) bool {
+        if (builtin.is_test and self.test_any_resolved) return true;
+        return self.resolved.allows(a, host);
     }
 
     /// The certificate for `host`: made at the first connection to it, and kept.
@@ -522,6 +569,73 @@ pub fn serve(shared: *Shared, fd: net.Fd, way: Way) void {
     conn.run();
     conn.leave();
 }
+
+/// The network stack's handoffs, on a Unix socket only this user may open: each connection
+/// starts with the PROXY protocol header that says the address the computer asked for, and is
+/// served on its own thread (`serve(.handoff)`).
+pub const HandoffListener = struct {
+    shared: *Shared,
+    fd: net.Fd,
+    stopping: std.atomic.Value(bool) = .init(false),
+    serving: std.atomic.Value(u32) = .init(0),
+    thread: ?std.Thread = null,
+    path_buf: [net.unix_path_max + 1]u8 = undefined,
+    path_len: usize = 0,
+
+    const poll_ms = 200;
+
+    /// Listens at `path`, and serves every connection there until `stop`.
+    pub fn start(l: *HandoffListener, shared: *Shared, path: []const u8) !void {
+        const fd = try net.listenUnix(path);
+        l.* = .{ .shared = shared, .fd = fd };
+        @memcpy(l.path_buf[0..path.len], path);
+        l.path_buf[path.len] = 0;
+        l.path_len = path.len;
+        l.thread = std.Thread.spawn(.{}, loop, .{l}) catch |err| {
+            l.closeAndUnlink();
+            return err;
+        };
+    }
+
+    /// Stops taking connections, waits for those under way to end, and removes the socket.
+    pub fn stop(l: *HandoffListener) void {
+        l.stopping.store(true, .release);
+        if (l.thread) |t| t.join();
+        l.thread = null;
+        while (l.serving.load(.acquire) > 0) {
+            var ts: c.timespec = .{ .sec = 0, .nsec = 5_000_000 };
+            _ = c.nanosleep(&ts, null);
+        }
+        l.closeAndUnlink();
+    }
+
+    fn closeAndUnlink(l: *HandoffListener) void {
+        net.close(l.fd);
+        _ = c.unlink(@ptrCast(&l.path_buf));
+    }
+
+    fn loop(l: *HandoffListener) void {
+        while (!l.stopping.load(.acquire)) {
+            net.wait(l.fd, true, poll_ms) catch |err| switch (err) {
+                error.TimedOut => continue,
+                error.Closed => return,
+            };
+            const fd = net.accept(l.fd) orelse continue;
+            _ = l.serving.fetchAdd(1, .acq_rel);
+            const t = std.Thread.spawn(.{}, serveOne, .{ l, fd }) catch {
+                net.close(fd);
+                _ = l.serving.fetchSub(1, .acq_rel);
+                continue;
+            };
+            t.detach();
+        }
+    }
+
+    fn serveOne(l: *HandoffListener, fd: net.Fd) void {
+        defer _ = l.serving.fetchSub(1, .acq_rel);
+        serve(l.shared, fd, .handoff);
+    }
+};
 
 /// The two sockets of a connection, as the registry knows them.
 const client_slot: u1 = 0;
@@ -691,28 +805,31 @@ const Connection = struct {
         @memcpy(host_z[0..self.host.len], self.host);
         host_z[self.host.len] = 0;
         const host = host_z[0..self.host.len :0];
-        const requested = switch (cfg.mode) {
-            .open => self.asked,
-            .limited, .closed => null,
-        };
-        const address = requested orelse cfg.addressOf(self.host) orelse switch (net.resolve(host, self.port, net.isPublic)) {
-            .found => |address| address,
-            .refused => {
-                self.refuse("name-is-a-private-address", clienthello.alert_access_denied, &hello);
-                return;
-            },
-            .not_found => {
-                self.refuse("name-not-found", clienthello.alert_unrecognized_name, &hello);
-                return;
-            },
+        // Where the host is reached. An open computer's, at the address it asked for: a fact.
+        // A limited computer's, at an address Silo's resolver gave for the host its hello names,
+        // and no other (`name-lookups`). A host the configuration places is reached there.
+        const address: net.Address = switch (cfg.mode) {
+            .open => self.asked orelse cfg.addressOf(self.host) orelse self.lookUp(host, &hello) orelse return,
+            .limited, .closed => cfg.addressOf(self.host) orelse if (self.asked) |a| a: {
+                if (!self.shared.resolvedFor(a, self.host)) {
+                    self.dialed = a;
+                    self.refuse("address-not-resolved-for-host", clienthello.alert_access_denied, &hello);
+                    return;
+                }
+                break :a a;
+            } else self.lookUp(host, &hello) orelse return,
         };
         self.dialed = address;
-        if (!net.isPublic(address)) {
+        if (self.shared.dial.checked() and egress.isDeniedIp(address)) {
             self.refuse("destination-is-a-private-address", clienthello.alert_access_denied, &hello);
             return;
         }
-        const up_fd = net.connectTcp(address, connect_ms) catch {
-            self.refuse("host-out-of-reach", clienthello.alert_internal_error, &hello);
+        const up_fd = net.connectTcpWith(address, connect_ms, self.shared.dial) catch |err| {
+            switch (err) {
+                error.Denied => self.refuse("destination-is-a-private-address", clienthello.alert_access_denied, &hello),
+                error.NoEgress => self.refuse("default-route-is-a-tunnel", clienthello.alert_internal_error, &hello),
+                error.Closed, error.TimedOut => self.refuse("host-out-of-reach", clienthello.alert_internal_error, &hello),
+            }
             return;
         };
         self.upstream = .{ .fd = up_fd };
@@ -729,6 +846,22 @@ const Connection = struct {
                 self.refuse(why, clienthello.alert_access_denied, &hello);
             },
         }
+    }
+
+    /// Looks the host up with Silo's resolver; refuses the connection and returns null when it
+    /// has no address a connection may reach.
+    fn lookUp(self: *Connection, host: []const u8, hello: *const clienthello.Hello) ?net.Address {
+        return switch (dns.resolveHost(self.shared.upstream, &self.shared.resolved, host, self.port)) {
+            .found => |a| a,
+            .refused => {
+                self.refuse("name-is-a-private-address", clienthello.alert_access_denied, hello);
+                return null;
+            },
+            .not_found => {
+                self.refuse("name-not-found", clienthello.alert_unrecognized_name, hello);
+                return null;
+            },
+        };
     }
 
     /// Passes the connection unread: the bytes go both ways as they come.
@@ -2635,4 +2768,206 @@ test "an open computer records the address it dials as a fact, apart from the na
         conn.leave();
         try testing.expect(std.mem.find(u8, try h.lines(), want) != null);
     }
+}
+
+// ---- Handoffs over a Unix socket, end to end ---------------------------------------------------
+
+/// A host on loopback: reads one request, its head ended by an empty line, and answers `ok`.
+const MockHost = struct {
+    fd: net.Fd = -1,
+    port: u16 = 0,
+    stopping: std.atomic.Value(bool) = .init(false),
+    served: std.atomic.Value(u32) = .init(0),
+    /// What the last connection sent, up to the end of its request.
+    got: [8192]u8 = undefined,
+    got_len: usize = 0,
+    thread: ?std.Thread = null,
+
+    fn start(m: *MockHost) !void {
+        m.fd = try net.listenTcp(net.Address.loopback(0));
+        m.port = net.boundPort(m.fd);
+        m.thread = try std.Thread.spawn(.{}, loop, .{m});
+    }
+
+    fn stop(m: *MockHost) void {
+        m.stopping.store(true, .release);
+        if (m.thread) |t| t.join();
+        net.close(m.fd);
+    }
+
+    fn loop(m: *MockHost) void {
+        while (!m.stopping.load(.acquire)) {
+            net.wait(m.fd, true, 50) catch continue;
+            const fd = net.accept(m.fd) orelse continue;
+            var s: net.Stream = .{ .fd = fd };
+            var n: usize = 0;
+            while (n < m.got.len and std.mem.find(u8, m.got[0..n], "\r\n\r\n") == null) {
+                const k = s.read(m.got[n..], 2000) catch break;
+                if (k == 0) break;
+                n += k;
+            }
+            m.got_len = n;
+            s.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 2000) catch |err| switch (err) {
+                error.Closed, error.TimedOut => {},
+            };
+            _ = m.served.fetchAdd(1, .acq_rel);
+            s.end(false);
+        }
+    }
+};
+
+/// A path for a test's Unix socket, under the temporary directory.
+fn testSocketPath(buf: []u8, tag: []const u8) ![]const u8 {
+    const dir = if (c.getenv("TMPDIR")) |d| std.mem.trimEnd(u8, std.mem.span(d), "/") else "/tmp";
+    var rnd: [4]u8 = undefined;
+    net.entropy(&rnd);
+    return std.fmt.bufPrint(buf, "{s}/silo-{s}-{x}.sock", .{ dir, tag, std.mem.readInt(u32, &rnd, .little) });
+}
+
+/// Connects to the Unix socket at `path`.
+fn connectUnix(path: []const u8) !net.Fd {
+    var sa = std.mem.zeroes(c.sockaddr.un);
+    sa.family = c.AF.UNIX;
+    @memcpy(sa.path[0..path.len], path);
+    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    if (fd < 0) return error.NoSocket;
+    if (c.connect(fd, @ptrCast(&sa), @sizeOf(c.sockaddr.un)) != 0) {
+        net.close(fd);
+        return error.ConnectFailed;
+    }
+    return fd;
+}
+
+/// The network stack's handoff of a connection to `dst`: a PROXY v2 header, a TLS hello naming
+/// `name`, and an HTTP request after it. Returns what came back, until the end.
+fn handOff(path: []const u8, dst: net.Address, name: []const u8, buf: []u8) ![]const u8 {
+    const fd = try connectUnix(path);
+    defer net.close(fd);
+    const p: Peer = .{ .fd = fd };
+    var head: [28]u8 = undefined;
+    @memcpy(head[0..12], "\r\n\r\n\x00\r\nQUIT\n");
+    head[12] = 0x21;
+    head[13] = 0x11;
+    std.mem.writeInt(u16, head[14..16], 12, .big);
+    head[16..20].* = .{ 10, 0, 2, 15 };
+    head[20..24].* = @bitCast(dst.ip);
+    std.mem.writeInt(u16, head[24..26], 50000, .big);
+    std.mem.writeInt(u16, head[26..28], dst.port, .big);
+    try p.write(&head);
+    var hello: std.ArrayList(u8) = .empty;
+    defer hello.deinit(testing.allocator);
+    try clienthello.build(testing.allocator, &hello, .{ .server_name = name });
+    try p.write(hello.items);
+    try p.write("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    var n: usize = 0;
+    while (n < buf.len) {
+        const k = try p.readSome(buf[n..]);
+        if (k == 0) break;
+        n += k;
+    }
+    return buf[0..n];
+}
+
+test "a connection handed over on the Unix socket reaches the host the computer asked for" {
+    var host: MockHost = .{};
+    try host.start();
+    defer host.stop();
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"open","roots":"r"}
+    , null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "handoff");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path);
+    defer l.stop();
+
+    // Only this user may connect.
+    var st: c.Stat = undefined;
+    var path_z: [129]u8 = undefined;
+    @memcpy(path_z[0..path.len], path);
+    path_z[path.len] = 0;
+    try testing.expectEqual(@as(c_int, 0), c.stat(@ptrCast(&path_z), &st));
+    try testing.expectEqual(@as(c.mode_t, 0o600), st.mode & 0o777);
+
+    // The hello and the request pass unread to the host, and its answer comes back.
+    var buf: [4096]u8 = undefined;
+    const back = try handOff(path, net.Address.loopback(host.port), "example.com", &buf);
+    try testing.expect(std.mem.endsWith(u8, back, "\r\n\r\nok"));
+    try testing.expectEqual(@as(u32, 1), host.served.load(.acquire));
+    try testing.expect(std.mem.endsWith(u8, host.got[0..host.got_len], "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"));
+    try testing.expectEqual(@as(u8, 0x16), host.got[0]); // The hello came first, as sent.
+    var want_buf: [128]u8 = undefined;
+    const want = try std.fmt.bufPrint(&want_buf, "\"host\":\"example.com\",\"address\":\"127.0.0.1:{d}\",\"way\":\"passed\"", .{host.port});
+    try testing.expect(std.mem.find(u8, try h.lines(), want) != null);
+
+    // Without the test's way to reach loopback, the same handoff is refused before any dial.
+    h.shared.dial = .{};
+    const refused = try handOff(path, net.Address.loopback(host.port), "example.com", &buf);
+    try testing.expectEqualSlices(u8, &clienthello.alert(clienthello.alert_access_denied), refused);
+    try testing.expectEqual(@as(u32, 1), host.served.load(.acquire));
+}
+
+test "a limited computer's handoff reaches only an address Silo resolved for the host its hello names" {
+    var host: MockHost = .{};
+    try host.start();
+    defer host.stop();
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"limited","allow":["example.com","pypi.org"],"roots":"r"}
+    , null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "limited");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path);
+    defer l.stop();
+    const dst = net.Address.loopback(host.port);
+    var buf: [4096]u8 = undefined;
+    const denied = clienthello.alert(clienthello.alert_access_denied);
+
+    // An address Silo never gave: refused, nothing dialed.
+    try testing.expectEqualSlices(u8, &denied, try handOff(path, dst, "example.com", &buf));
+    try testing.expect(std.mem.find(u8, try h.lines(), "\"way\":\"refused\",\"why\":\"address-not-resolved-for-host\"") != null);
+    // Silo gave it for example.com: example.com reaches it, pypi.org, listed too, does not.
+    h.shared.resolved.put(dst, "example.com", 60);
+    try testing.expect(std.mem.endsWith(u8, try handOff(path, dst, "example.com", &buf), "\r\n\r\nok"));
+    try testing.expectEqualSlices(u8, &denied, try handOff(path, dst, "pypi.org", &buf));
+    // A host on no list: refused by the policy, whatever was resolved.
+    h.shared.resolved.put(dst, "other.example", 60);
+    try testing.expectEqualSlices(u8, &denied, try handOff(path, dst, "other.example", &buf));
+    try testing.expectEqual(@as(u32, 1), host.served.load(.acquire));
+}
+
+test "the Unix socket's path is bounded, a live socket and a file are left alone, a stale socket replaced" {
+    var long: [net.unix_path_max + 1]u8 = @splat('a');
+    long[0] = '/';
+    try testing.expectError(error.PathTooLong, net.listenUnix(&long));
+    try testing.expectError(error.PathTooLong, net.listenUnix(""));
+
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "stale");
+    var path_z: [129]u8 = undefined;
+    @memcpy(path_z[0..path.len], path);
+    path_z[path.len] = 0;
+    const pz: [*:0]const u8 = @ptrCast(&path_z);
+    defer _ = c.unlink(pz);
+    // A live socket: refused.
+    const first = try net.listenUnix(path);
+    try testing.expectError(error.InUse, net.listenUnix(path));
+    // Closed, its file left behind: taken over.
+    net.close(first);
+    const second = try net.listenUnix(path);
+    net.close(second);
+    _ = c.unlink(pz);
+    // A file that is no socket: left as it is.
+    const f = c.open(pz, .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, @as(c.mode_t, 0o644));
+    try testing.expect(f >= 0);
+    _ = c.write(f, "keep", 4);
+    net.close(f);
+    try testing.expectError(error.NotASocket, net.listenUnix(path));
+    var st: c.Stat = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.stat(pz, &st));
+    try testing.expectEqual(@as(i64, 4), @as(i64, @intCast(st.size)));
 }
