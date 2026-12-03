@@ -1504,3 +1504,88 @@ test "a sender that never finishes its frame is cut at the frame's time in all, 
     try testing.expectEqual(@as(u64, 0), run.r.links.sent);
     try run.stop();
 }
+
+/// Whether `fd`'s peer has closed its end, within `ms`: a hang-up on its writing side, what
+/// libkrun's write filter sees, which a peer's shutdown of its own writing side alone does not
+/// give. Room to write ends a poll at once, so the poll is asked again until `ms` passed.
+fn hungUp(fd: sys.Fd, ms: u32) !bool {
+    var waited: u32 = 0;
+    while (true) : (waited += 10) {
+        var fds = [_]io.socket.PollFd{.{ .fd = fd, .events = io.socket.poll_out, .revents = 0 }};
+        _ = try io.socket.pollMany(&fds, 0);
+        if (fds[0].revents & io.socket.poll_hup != 0) return true;
+        if (waited >= ms) return false;
+        sys.sleepMs(10);
+    }
+}
+
+fn caServed(r: *managed.Runner) u64 {
+    return r.net.ca.served.load(.acquire);
+}
+
+test "ca.sock ends its writing side after the text and keeps the connection until the reader closes it" {
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const pem = run.r.net.authority_pem orelse return error.TestUnexpectedResult;
+    var sb: sys.PathBuf = undefined;
+    const sock = try sys.pathZ(&sb, "{s}/ca.sock", .{w.dir()});
+    {
+        const fd = try io.socket.connect(sock);
+        defer sys.close(fd);
+        var got: [8192]u8 = undefined;
+        const n = try io.socket.recvFull(fd, &got);
+        try testing.expectEqualStrings(pem, got[0..n]);
+        // libkrun reads a full close as a hang-up on its write filter and drops the proxy; a
+        // reader that has the text and its end still sees no hang-up while it holds the socket.
+        try testing.expect(!try hungUp(fd, 100));
+        try testing.expectEqual(@as(u64, 0), caServed(run.r));
+    }
+    // Once the reader closes, the connection counts as served and the next one is served at once.
+    var waited: u32 = 0;
+    while (caServed(run.r) == 0 and waited < 100) : (waited += 1) sys.sleepMs(10);
+    try testing.expectEqual(@as(u64, 1), caServed(run.r));
+    const start = try sys.tryAwakeNs();
+    const fd = try io.socket.connect(sock);
+    defer sys.close(fd);
+    var got: [8192]u8 = undefined;
+    const n = try io.socket.recvFull(fd, &got);
+    try testing.expectEqualStrings(pem, got[0..n]);
+    try testing.expect((try sys.tryAwakeNs()) - start < 250 * std.time.ns_per_ms);
+    try run.stop();
+}
+
+test "a ca.sock reader that never closes is cut at the send's time in all, and never holds up the stop" {
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    var sb: sys.PathBuf = undefined;
+    const sock = try sys.pathZ(&sb, "{s}/ca.sock", .{w.dir()});
+    {
+        const start = try sys.tryAwakeNs();
+        const fd = try io.socket.connect(sock);
+        defer sys.close(fd);
+        var got: [8192]u8 = undefined;
+        _ = try io.socket.recvFull(fd, &got);
+        try testing.expect(!try hungUp(fd, 500));
+        // Two seconds in all from the connection, then the helper closes it.
+        try testing.expect(try hungUp(fd, 3000));
+        const took = (try sys.tryAwakeNs()) - start;
+        try testing.expect(took >= 1900 * std.time.ns_per_ms and took < 3 * std.time.ns_per_s);
+        try testing.expectEqual(@as(u64, 1), caServed(run.r));
+    }
+    // A reader that holds the socket open: the stop does not wait for it.
+    const fd = try io.socket.connect(sock);
+    defer sys.close(fd);
+    var got: [8192]u8 = undefined;
+    _ = try io.socket.recvFull(fd, &got);
+    const start = try sys.tryAwakeNs();
+    run.r.net.ca.stop();
+    run.r.net.ca_running = false;
+    try testing.expect((try sys.tryAwakeNs()) - start < 250 * std.time.ns_per_ms);
+    try run.stop();
+}

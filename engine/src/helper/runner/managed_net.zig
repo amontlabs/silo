@@ -6,8 +6,9 @@
 //! (`ending-the-encrypted-connection-v2`), so the computer trusts that authority. Its public
 //! certificate, and only it, is written to `{computer}/authority.pem` and served to the guest on
 //! the Mac's vsock port `ca_port`, which libkrun connects to `{computer}/ca.sock`: each connection
-//! gets the PEM text and is closed, and nothing is read from it. The authority's key never leaves
-//! the boundary's memory, and its seed stays in `authority.seed`.
+//! gets the PEM text and the end of it, and is closed once the guest closes its end. What the
+//! guest sends on it is dropped. The authority's key never leaves the boundary's memory, and its
+//! seed stays in `authority.seed`.
 //!
 //! The boundary is told the computer's policy and its attached secrets as one configuration, a
 //! number of its own each time either changes: the engine's policy epoch says which network
@@ -370,8 +371,8 @@ pub const Net = struct {
 };
 
 /// Serves the authority's PEM text on `{computer}/ca.sock`, on a thread of its own: each
-/// connection gets the whole text and is closed. Nothing is read from a connection, so nothing
-/// the guest sends reaches the helper this way.
+/// connection gets the whole text and the end of it, and is closed once the guest closes its end.
+/// What the guest sends is dropped unread, so nothing it sends reaches the helper this way.
 pub const CaServer = struct {
     pem: []const u8,
     listener: daemon.control.Listener,
@@ -379,7 +380,7 @@ pub const CaServer = struct {
     stopping: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
     /// Connections given the whole text.
-    served: u64 = 0,
+    served: std.atomic.Value(u64) = .init(0),
 
     pub fn start(s: *CaServer) error{ NoWake, ThreadFailed }!void {
         s.wake = sys.Wake.init() catch return error.NoWake;
@@ -398,9 +399,10 @@ pub const CaServer = struct {
         s.wake.deinit();
     }
 
-    /// Sends the whole text on `fd`, which does not wait. A reader that does not take it in
-    /// `ca_send_timeout_ms` in all is dropped, and a stop ends the send: no reader holds the next
-    /// one, nor the stop, longer.
+    /// Sends the whole text on `fd`, which does not wait, ends its writing side, and waits for
+    /// the reader to close its end. A reader that does not take the text and close in
+    /// `ca_send_timeout_ms` in all is dropped, and a stop ends the wait: no reader holds the next
+    /// one, nor the stop, longer. True once the whole text was sent and the writing side ended.
     fn sendOne(s: *CaServer, fd: Fd) bool {
         // macOS gives an accepted socket the listener's O_NONBLOCK and Linux does not.
         io.socket.setNonBlocking(fd) catch |err| switch (err) {
@@ -421,6 +423,22 @@ pub const CaServer = struct {
                 .ready => {},
                 .stopping, .timed_out => return false,
             }
+        }
+        // Only the writing side ends here. On macOS a full close shows libkrun a hang-up on its
+        // write filter at once, and it drops the guest's connection before the guest has read
+        // the text; a shutdown of the writing side shows the guest the end of the text instead.
+        if (c.shutdown(fd, c.SHUT.WR) != 0) return false;
+        // The socket stays open until the guest closes its end, within the same time in all. The
+        // guest has nothing to send: a byte it sends anyway is dropped and ends the wait, so a
+        // guest that writes cannot keep this thread busy.
+        var discard: [64]u8 = undefined;
+        while (true) {
+            switch (signin_mod.waitReady(fd, io.socket.poll_in, &s.wake, &s.stopping, until)) {
+                .ready => {},
+                .stopping, .timed_out => break,
+            }
+            const n = io.socket.recvSome(fd, &discard) catch break;
+            if (n != null) break;
         }
         return true;
     }
@@ -446,7 +464,7 @@ pub const CaServer = struct {
                 };
                 const fd = next orelse break;
                 defer sys.close(fd);
-                if (s.sendOne(fd)) s.served += 1;
+                if (s.sendOne(fd)) _ = s.served.fetchAdd(1, .acq_rel);
             }
         }
     }
