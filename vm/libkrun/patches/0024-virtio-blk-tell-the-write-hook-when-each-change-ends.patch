@@ -1,0 +1,559 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Silo <silo@localhost>
+Date: Thu, 3 Dec 2026 10:33:12 +0100
+Subject: [PATCH 24/24] virtio-blk: tell the write hook when each change ends
+
+before_write ran before a write, a write-zeroes or a discard, and written
+only after each succeeded 1 MiB piece of a write. Nothing told the hook
+when a write-zeroes or a discard had landed, or that a write had failed,
+so an embedder waiting for the changes in flight to land waited forever
+after one of those, and could not tell a write-zeroes or a discard that
+succeeded from one that failed.
+
+BlockWriteHook::after_change(kind, offset, len, ok) now ends every change
+before_write let through (Proceed or ProceedAndReport), on the worker's
+thread and before the guest is told: once, with ok false when the
+operation failed. A change before_write refused, and a discard it
+dropped, never ends. The C API sets it with krun_block_device_set_done_hook,
+called with the user pointer of the write hook and the kind as before_write
+gets it (0 write, 1 write-zeroes, 2 discard).
+---
+ bindings/libkrun-via-libc/ffier-krun.json |  37 +++++
+ include/libkrun.h                         |  21 +++
+ src/devices/src/virtio/block/device.rs    |  14 ++
+ src/devices/src/virtio/block/worker.rs    | 189 +++++++++++++++++++---
+ src/libkrun/src/api/device_builders.rs    |  84 +++++++++-
+ 5 files changed, 319 insertions(+), 26 deletions(-)
+
+diff --git a/bindings/libkrun-via-libc/ffier-krun.json b/bindings/libkrun-via-libc/ffier-krun.json
+index 371337ba..52d297d0 100644
+--- a/bindings/libkrun-via-libc/ffier-krun.json
++++ b/bindings/libkrun-via-libc/ffier-krun.json
+@@ -2724,6 +2724,43 @@
+             "c_convention": "out_param"
+           },
+           "ffi_name": "krun_block_device_set_written_hook"
++        },
++        {
++          "name": "set_done_hook",
++          "doc": [
++            " Call `done(user, kind, offset, len, ok)` when each change the write hook let through has",
++            " ended, before the guest is told.",
++            "",
++            " It runs on the device's worker thread, with the `user` given to `set_write_hook`, once",
++            " after every request that goes on to its I/O: a write (kind 0), write-zeroes (1) or discard",
++            " (2) for which the write hook returned 0, or returned 1 with a written hook",
++            " (`set_written_hook`) set. The range is the one the write hook was given. `ok` is false",
++            " when the operation failed: the disk may then hold only a part of the change. It is not",
++            " called for a change the write hook refused (an error return, or a return of 1 with no",
++            " written hook, which fails the request before any I/O), nor for a discard it dropped (a",
++            " return of 2). It is how a hook that waits for the changes in flight to land learns that",
++            " each one has.",
++            "",
++            " # Safety",
++            "",
++            " `done` must be a function of the type",
++            " `void (*)(const void *user, uint32_t kind, uint64_t offset, uint64_t len, bool ok)`."
++          ],
++          "receiver": "mut",
++          "params": [
++            {
++              "name": "done",
++              "param_kind": "regular",
++              "type": "*const core::ffi::c_void"
++            }
++          ],
++          "ret": {
++            "return_kind": "result",
++            "ok": null,
++            "err_type": "VmmError",
++            "c_convention": "out_param"
++          },
++          "ffi_name": "krun_block_device_set_done_hook"
+         }
+       ],
+       "cfg": {
+diff --git a/include/libkrun.h b/include/libkrun.h
+index 5637fdbd..113ce93d 100644
+--- a/include/libkrun.h
++++ b/include/libkrun.h
+@@ -838,6 +838,27 @@ typedef KrunResult (*krun_block_device_set_write_hook_fn)(KrunBlockDevice handle
+  */
+ KrunResult krun_block_device_set_written_hook(KrunBlockDevice handle, const void* written, KrunError* err_out);
+ typedef KrunResult (*krun_block_device_set_written_hook_fn)(KrunBlockDevice handle, const void* written, KrunError* err_out);
++/**
++ * Call `done(user, kind, offset, len, ok)` when each change the write hook let through has
++ * ended, before the guest is told.
++ *
++ * It runs on the device's worker thread, with the `user` given to `set_write_hook`, once
++ * after every request that goes on to its I/O: a write (kind 0), write-zeroes (1) or discard
++ * (2) for which the write hook returned 0, or returned 1 with a written hook
++ * (`set_written_hook`) set. The range is the one the write hook was given. `ok` is false
++ * when the operation failed: the disk may then hold only a part of the change. It is not
++ * called for a change the write hook refused (an error return, or a return of 1 with no
++ * written hook, which fails the request before any I/O), nor for a discard it dropped (a
++ * return of 2). It is how a hook that waits for the changes in flight to land learns that
++ * each one has.
++ *
++ * # Safety
++ *
++ * `done` must be a function of the type
++ * `void (*)(const void *user, uint32_t kind, uint64_t offset, uint64_t len, bool ok)`.
++ */
++KrunResult krun_block_device_set_done_hook(KrunBlockDevice handle, const void* done, KrunError* err_out);
++typedef KrunResult (*krun_block_device_set_done_hook_fn)(KrunBlockDevice handle, const void* done, KrunError* err_out);
+ void krun_block_device_destroy(KrunBlockDevice handle);
+ typedef void (*krun_block_device_destroy_fn)(KrunBlockDevice handle);
+ 
+diff --git a/src/devices/src/virtio/block/device.rs b/src/devices/src/virtio/block/device.rs
+index 4d0aa705..298bd8af 100644
+--- a/src/devices/src/virtio/block/device.rs
++++ b/src/devices/src/virtio/block/device.rs
+@@ -101,6 +101,12 @@ pub enum BlockChangeKind {
+ /// request completed. Discards and write-zeroes never call `written`: their bytes are known from
+ /// the range. An embedder that follows a region of the disk (a filesystem journal, for example)
+ /// asks for the bytes of the writes that touch it and copies only that part of `data`.
++///
++/// `after_change` ends every change `before_write` let through, on the same thread and before the
++/// guest is told the request completed: once per write, write-zeroes or discard, whatever its
++/// outcome, with `ok` false when the disk may not hold the whole change (an I/O error). It is not
++/// called for a change `before_write` refused, nor for a discard it dropped. An embedder that
++/// waits for the changes in flight to land waits for it.
+ pub trait BlockWriteHook: Send + Sync {
+     fn before_write(
+         &self,
+@@ -109,6 +115,7 @@ pub trait BlockWriteHook: Send + Sync {
+         len: u64,
+     ) -> io::Result<BlockChangeAnswer>;
+     fn written(&self, _offset: u64, _data: &[u8]) {}
++    fn after_change(&self, _kind: BlockChangeKind, _offset: u64, _len: u64, _ok: bool) {}
+ }
+ 
+ /// What a write hook decides for a change before it lands.
+@@ -199,6 +206,13 @@ impl DiskProperties {
+         Ok(answer)
+     }
+ 
++    /// Tells the hook a change `before_write` let through has ended, with whether it succeeded.
++    pub(crate) fn after_change(&self, kind: BlockChangeKind, offset: u64, len: u64, ok: bool) {
++        if let Some(hook) = &self.write_hook {
++            hook.after_change(kind, offset, len, ok);
++        }
++    }
++
+     /// Writes `len` bytes of the guest's buffers at `offset` and gives the hook exactly the bytes
+     /// written. Each piece of at most 1 MiB is copied once from guest memory into a buffer of this
+     /// thread, written to the disk from that buffer, and handed to the hook from the same buffer:
+diff --git a/src/devices/src/virtio/block/worker.rs b/src/devices/src/virtio/block/worker.rs
+index 0087f2ee..99cbb83c 100644
+--- a/src/devices/src/virtio/block/worker.rs
++++ b/src/devices/src/virtio/block/worker.rs
+@@ -537,12 +537,15 @@ impl BlockWorker {
+                     disk.checked_range(request_header.sector, data_len as u64 / 512)?;
+                 let wants_bytes = disk.before_write(BlockChangeKind::Write, offset, len)?
+                     == BlockChangeAnswer::ProceedAndReport;
+-                if wants_bytes {
+-                    return disk.write_reported(offset, reader, data_len);
+-                }
+-                reader
+-                    .read_to_at(disk, data_len, offset)
+-                    .map_err(RequestError::ReadingFromDescriptor)
++                let result = if wants_bytes {
++                    disk.write_reported(offset, reader, data_len)
++                } else {
++                    reader
++                        .read_to_at(disk, data_len, offset)
++                        .map_err(RequestError::ReadingFromDescriptor)
++                };
++                disk.after_change(BlockChangeKind::Write, offset, len, result.is_ok());
++                result
+             }
+             VIRTIO_BLK_T_FLUSH => match disk.cache_type() {
+                 CacheType::Writeback => {
+@@ -578,12 +581,15 @@ impl BlockWorker {
+                 {
+                     return Ok(0);
+                 }
+-                disk.file
++                let result = disk
++                    .file
+                     .write()
+                     .unwrap()
+                     .discard_to_any(offset, len)
+-                    .map_err(RequestError::Discarding)?;
+-                Ok(0)
++                    .map_err(RequestError::Discarding)
++                    .map(|()| 0);
++                disk.after_change(BlockChangeKind::Discard, offset, len, result.is_ok());
++                result
+             }
+             VIRTIO_BLK_T_WRITE_ZEROES => {
+                 let discard_write_data: DiscardWriteData = reader
+@@ -595,17 +601,21 @@ impl BlockWorker {
+                     discard_write_data.num_sectors.into(),
+                 )?;
+                 disk.before_write(BlockChangeKind::WriteZeroes, offset, len)?;
+-                let mut diskfile = disk.file.write().unwrap();
+-                if unmap {
+-                    diskfile
+-                        .discard_to_zero(offset, len)
+-                        .map_err(RequestError::DiscardingToZero)?;
+-                } else {
+-                    diskfile
+-                        .write_zeroes(offset, len)
+-                        .map_err(RequestError::WritingZeroes)?;
+-                }
+-                Ok(0)
++                let result = {
++                    let mut diskfile = disk.file.write().unwrap();
++                    if unmap {
++                        diskfile
++                            .discard_to_zero(offset, len)
++                            .map_err(RequestError::DiscardingToZero)
++                    } else {
++                        diskfile
++                            .write_zeroes(offset, len)
++                            .map_err(RequestError::WritingZeroes)
++                    }
++                    .map(|()| 0)
++                };
++                disk.after_change(BlockChangeKind::WriteZeroes, offset, len, result.is_ok());
++                result
+             }
+             _ => Err(RequestError::UnknownRequest),
+         }
+@@ -995,6 +1005,7 @@ mod write_hook_tests {
+         seen: Mutex<Vec<(u64, Vec<u8>)>>,
+         written: Mutex<Vec<(u64, Vec<u8>)>>,
+         kinds: Mutex<Vec<BlockChangeKind>>,
++        done: Mutex<Vec<(BlockChangeKind, u64, u64, bool)>>,
+     }
+ 
+     impl BlockWriteHook for Recorder {
+@@ -1024,6 +1035,10 @@ mod write_hook_tests {
+         fn written(&self, offset: u64, data: &[u8]) {
+             self.written.lock().unwrap().push((offset, data.to_vec()));
+         }
++
++        fn after_change(&self, kind: BlockChangeKind, offset: u64, len: u64, ok: bool) {
++            self.done.lock().unwrap().push((kind, offset, len, ok));
++        }
+     }
+ 
+     struct Fixture {
+@@ -1038,24 +1053,29 @@ mod write_hook_tests {
+         }
+ 
+         fn dropping() -> Self {
+-            Self::build(false, false, true)
++            Self::build(false, false, true, true)
+         }
+ 
+         fn with(refuse: bool, want_bytes: bool) -> Self {
+-            Self::build(refuse, want_bytes, false)
++            Self::build(refuse, want_bytes, false, true)
++        }
++
++        /// A disk the hook lets every change through to and the host cannot write to.
++        fn failing(want_bytes: bool) -> Self {
++            Self::build(false, want_bytes, false, false)
+         }
+ 
+-        fn build(refuse: bool, want_bytes: bool, drop_changes: bool) -> Self {
++        fn build(refuse: bool, want_bytes: bool, drop_changes: bool, writable: bool) -> Self {
+             let backing = TempFile::new().unwrap();
+             let content: Vec<u8> = (0..DISK_SECTORS * 512).map(|i| (i / 512) as u8).collect();
+             backing.as_file().write_all_at(&content, 0).unwrap();
+             let file = File::open(
+                 StorageOpenOptions::new()
+-                    .write(true)
++                    .write(writable)
+                     .filename(backing.as_path().to_str().unwrap()),
+             )
+             .unwrap();
+-            let raw = Raw::<Box<dyn DynStorage>>::open_image(Box::new(file), true).unwrap();
++            let raw = Raw::<Box<dyn DynStorage>>::open_image(Box::new(file), writable).unwrap();
+             let hook = Arc::new(Recorder {
+                 image: backing.as_file().try_clone().unwrap(),
+                 refuse,
+@@ -1064,6 +1084,7 @@ mod write_hook_tests {
+                 seen: Mutex::new(Vec::new()),
+                 written: Mutex::new(Vec::new()),
+                 kinds: Mutex::new(Vec::new()),
++                done: Mutex::new(Vec::new()),
+             });
+             let disk = DiskProperties::new(
+                 Arc::new(RwLock::new(FormatAccess::new(raw))),
+@@ -1395,6 +1416,124 @@ mod write_hook_tests {
+         assert_eq!(f.image(), before);
+     }
+ 
++    fn done(f: &Fixture) -> Vec<(BlockChangeKind, u64, u64, bool)> {
++        f.hook.done.lock().unwrap().clone()
++    }
++
++    #[test]
++    fn each_change_that_lands_ends_with_ok() {
++        for want_bytes in [false, true] {
++            let f = Fixture::with(false, want_bytes);
++            assert_eq!(
++                f.request(VIRTIO_BLK_T_OUT, 3, Body::Data(vec![0xaa; 1024])),
++                OK
++            );
++            assert_eq!(f.request(VIRTIO_BLK_T_WRITE_ZEROES, 0, range(10, 2)), OK);
++            assert_eq!(
++                f.request(
++                    VIRTIO_BLK_T_WRITE_ZEROES,
++                    0,
++                    Body::Range {
++                        sector: 20,
++                        num_sectors: 1,
++                        flags: VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP
++                    }
++                ),
++                OK
++            );
++            assert_eq!(f.request(VIRTIO_BLK_T_DISCARD, 0, range(30, 4)), OK);
++            assert_eq!(
++                done(&f),
++                [
++                    (BlockChangeKind::Write, 3 * 512, 1024, true),
++                    (BlockChangeKind::WriteZeroes, 10 * 512, 1024, true),
++                    (BlockChangeKind::WriteZeroes, 20 * 512, 512, true),
++                    (BlockChangeKind::Discard, 30 * 512, 2048, true),
++                ]
++            );
++        }
++    }
++
++    #[test]
++    fn each_change_that_fails_ends_without_ok() {
++        for want_bytes in [false, true] {
++            let f = Fixture::failing(want_bytes);
++            let before = f.image();
++            assert_eq!(
++                f.request(VIRTIO_BLK_T_OUT, 3, Body::Data(vec![0xaa; 1024])),
++                IOERR
++            );
++            assert_eq!(f.request(VIRTIO_BLK_T_WRITE_ZEROES, 0, range(10, 2)), IOERR);
++            assert_eq!(
++                f.request(
++                    VIRTIO_BLK_T_WRITE_ZEROES,
++                    0,
++                    Body::Range {
++                        sector: 20,
++                        num_sectors: 1,
++                        flags: VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP
++                    }
++                ),
++                IOERR
++            );
++            assert_eq!(f.request(VIRTIO_BLK_T_DISCARD, 0, range(30, 4)), IOERR);
++            assert_eq!(f.image(), before);
++            assert_eq!(
++                done(&f),
++                [
++                    (BlockChangeKind::Write, 3 * 512, 1024, false),
++                    (BlockChangeKind::WriteZeroes, 10 * 512, 1024, false),
++                    (BlockChangeKind::WriteZeroes, 20 * 512, 512, false),
++                    (BlockChangeKind::Discard, 30 * 512, 2048, false),
++                ]
++            );
++        }
++    }
++
++    #[test]
++    fn a_change_the_hook_refused_or_dropped_never_ends() {
++        let refusing = Fixture::new(true);
++        assert_eq!(
++            refusing.request(VIRTIO_BLK_T_OUT, 0, Body::Data(vec![0xaa; 512])),
++            IOERR
++        );
++        assert_eq!(
++            refusing.request(VIRTIO_BLK_T_WRITE_ZEROES, 0, range(1, 1)),
++            IOERR
++        );
++        assert_eq!(refusing.request(VIRTIO_BLK_T_DISCARD, 0, range(2, 1)), IOERR);
++        assert_eq!(refusing.seen().len(), 3);
++        assert!(done(&refusing).is_empty());
++
++        let dropping = Fixture::dropping();
++        assert_eq!(dropping.request(VIRTIO_BLK_T_DISCARD, 0, range(8, 16)), OK);
++        // A drop on a write or a write-zeroes is refused.
++        assert_eq!(
++            dropping.request(VIRTIO_BLK_T_OUT, 0, Body::Data(vec![0xaa; 512])),
++            IOERR
++        );
++        assert_eq!(
++            dropping.request(VIRTIO_BLK_T_WRITE_ZEROES, 0, range(1, 1)),
++            IOERR
++        );
++        assert_eq!(dropping.seen().len(), 3);
++        assert!(done(&dropping).is_empty());
++
++        // A change outside the disk never reaches the hook, so it never ends either.
++        let f = Fixture::new(false);
++        assert_eq!(
++            f.request(VIRTIO_BLK_T_OUT, DISK_SECTORS, Body::Data(vec![0xaa; 512])),
++            IOERR
++        );
++        assert_eq!(
++            f.request(VIRTIO_BLK_T_WRITE_ZEROES, 0, range(DISK_SECTORS - 1, 2)),
++            IOERR
++        );
++        assert_eq!(f.request(VIRTIO_BLK_T_DISCARD, 0, range(0, u32::MAX)), IOERR);
++        assert!(f.seen().is_empty());
++        assert!(done(&f).is_empty());
++    }
++
+     #[test]
+     fn only_a_discard_can_be_dropped() {
+         let f = Fixture::dropping();
+diff --git a/src/libkrun/src/api/device_builders.rs b/src/libkrun/src/api/device_builders.rs
+index 9c494c8c..377c936e 100644
+--- a/src/libkrun/src/api/device_builders.rs
++++ b/src/libkrun/src/api/device_builders.rs
+@@ -1592,6 +1592,7 @@ pub struct BlockDevice {
+     write_hook: Option<Arc<dyn devices::virtio::BlockWriteHook>>,
+     c_write_hook: Option<CBlockWriteHook>,
+     c_written_hook: Option<unsafe extern "C" fn(*const std::ffi::c_void, u64, *const u8, u64)>,
++    c_done_hook: Option<unsafe extern "C" fn(*const std::ffi::c_void, u32, u64, u64, bool)>,
+ }
+ 
+ /// The C form of a write hook: `hook(user, kind, offset, len)` returns 0 to let the change go
+@@ -1600,6 +1601,7 @@ pub struct BlockDevice {
+ struct CBlockWriteHook {
+     hook: unsafe extern "C" fn(*const std::ffi::c_void, u32, u64, u64) -> i32,
+     written: Option<unsafe extern "C" fn(*const std::ffi::c_void, u64, *const u8, u64)>,
++    done: Option<unsafe extern "C" fn(*const std::ffi::c_void, u32, u64, u64, bool)>,
+     user: *const std::ffi::c_void,
+ }
+ 
+@@ -1632,6 +1634,18 @@ impl devices::virtio::BlockWriteHook for CBlockWriteHook {
+             unsafe { written(self.user, offset, data.as_ptr(), data.len() as u64) }
+         }
+     }
++
++    fn after_change(
++        &self,
++        kind: devices::virtio::BlockChangeKind,
++        offset: u64,
++        len: u64,
++        ok: bool,
++    ) {
++        if let Some(done) = self.done {
++            unsafe { done(self.user, kind as u32, offset, len, ok) }
++        }
++    }
+ }
+ 
+ #[cfg_attr(feature = "ffi", ffier::export(send, cfg = "feature = \"blk\""))]
+@@ -1654,6 +1668,7 @@ impl BlockDevice {
+             write_hook: None,
+             c_write_hook: None,
+             c_written_hook: None,
++            c_done_hook: None,
+         })
+     }
+ 
+@@ -1729,6 +1744,7 @@ impl BlockDevice {
+         self.c_write_hook = Some(CBlockWriteHook {
+             hook,
+             written: None,
++            done: None,
+             user,
+         });
+         self.write_hook = None;
+@@ -1761,11 +1777,41 @@ impl BlockDevice {
+         });
+         Ok(())
+     }
++
++    /// Call `done(user, kind, offset, len, ok)` when each change the write hook let through has
++    /// ended, before the guest is told.
++    ///
++    /// It runs on the device's worker thread, with the `user` given to `set_write_hook`, once
++    /// after every request that goes on to its I/O: a write (kind 0), write-zeroes (1) or discard
++    /// (2) for which the write hook returned 0, or returned 1 with a written hook
++    /// (`set_written_hook`) set. The range is the one the write hook was given. `ok` is false
++    /// when the operation failed: the disk may then hold only a part of the change. It is not
++    /// called for a change the write hook refused (an error return, or a return of 1 with no
++    /// written hook, which fails the request before any I/O), nor for a discard it dropped (a
++    /// return of 2). It is how a hook that waits for the changes in flight to land learns that
++    /// each one has.
++    ///
++    /// # Safety
++    ///
++    /// `done` must be a function of the type
++    /// `void (*)(const void *user, uint32_t kind, uint64_t offset, uint64_t len, bool ok)`.
++    pub unsafe fn set_done_hook(&mut self, done: *const std::ffi::c_void) -> Result<(), VmmError> {
++        if done.is_null() {
++            return Err(VmmError::InvalidParam());
++        }
++        self.c_done_hook = Some(unsafe {
++            std::mem::transmute::<
++                *const std::ffi::c_void,
++                unsafe extern "C" fn(*const std::ffi::c_void, u32, u64, u64, bool),
++            >(done)
++        });
++        Ok(())
++    }
+ }
+ 
+ #[cfg(feature = "blk")]
+ impl BlockDevice {
+-    /// The Rust form of `set_write_hook` and `set_written_hook`.
++    /// The Rust form of `set_write_hook`, `set_written_hook` and `set_done_hook`.
+     pub fn set_write_observer(&mut self, hook: Arc<dyn devices::virtio::BlockWriteHook>) {
+         self.c_write_hook = None;
+         self.write_hook = Some(hook);
+@@ -1774,6 +1820,7 @@ impl BlockDevice {
+     fn take_write_hook(&mut self) -> Option<Arc<dyn devices::virtio::BlockWriteHook>> {
+         if let Some(mut hook) = self.c_write_hook.take() {
+             hook.written = self.c_written_hook;
++            hook.done = self.c_done_hook;
+             return Some(Arc::new(hook));
+         }
+         self.write_hook.take()
+@@ -2558,6 +2605,41 @@ mod block_write_hook_tests {
+         assert_eq!(seen.load(Ordering::Relaxed), 106);
+     }
+ 
++    unsafe extern "C" fn count_done(
++        user: *const c_void,
++        kind: u32,
++        offset: u64,
++        len: u64,
++        ok: bool,
++    ) {
++        let seen = unsafe { &*(user as *const AtomicU64) };
++        seen.fetch_add(
++            u64::from(kind) + offset + len + u64::from(ok) * 1000,
++            Ordering::Relaxed,
++        );
++    }
++
++    #[test]
++    fn a_done_hook_is_called_with_the_kind_the_range_and_the_outcome() {
++        let seen = AtomicU64::new(0);
++        let user = &seen as *const AtomicU64 as *const c_void;
++        let mut device = BlockDevice::new("d", "/nonexistent", DiskFormat::Raw).unwrap();
++        unsafe {
++            device
++                .set_write_hook(refuse_odd_offsets as *const c_void, user)
++                .unwrap();
++            device.set_done_hook(count_done as *const c_void).unwrap();
++        }
++        let hook = device.take_write_hook().unwrap();
++        hook.after_change(devices::virtio::BlockChangeKind::Discard, 512, 4096, true);
++        assert_eq!(seen.load(Ordering::Relaxed), 2 + 512 + 4096 + 1000);
++        hook.after_change(devices::virtio::BlockChangeKind::Write, 1, 2, false);
++        assert_eq!(seen.load(Ordering::Relaxed), 2 + 512 + 4096 + 1000 + 3);
++
++        let mut device = BlockDevice::new("d", "/nonexistent", DiskFormat::Raw).unwrap();
++        assert!(unsafe { device.set_done_hook(std::ptr::null()) }.is_err());
++    }
++
+     unsafe extern "C" fn drop_everything(
+         _user: *const c_void,
+         _kind: u32,
