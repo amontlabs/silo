@@ -142,6 +142,8 @@ func json(_ text: String) -> Data { Data(text.utf8) }
          .operationStarted(.init(op: 8, computer: 2, kind: .restoreCheckpoint, holdsComputer: true))),
         (#"{"kind":"operation_finished","data":{"op":8,"outcome":{"kind":"failed","data":"disk_too_small"},"computer":2}}"#,
          .operationFinished(op: 8, outcome: .failed(.diskTooSmall), computer: 2)),
+        (#"{"kind":"computer_epochs","data":{"computer":2,"helper_gen":3,"policy_epoch":5,"acked_epoch":4}}"#,
+         .computerEpochs(computer: 2, helperGen: 3, policyEpoch: 5, ackedEpoch: 4)),
     ]
 
     static func refused(_ session: UInt64, _ number: UInt64, _ code: String) -> SiloEvent.CallRefused {

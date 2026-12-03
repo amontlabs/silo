@@ -257,6 +257,8 @@ private struct DeckComputerRow: View {
                     case .paused:
                         action("play", .resume(computer: id))
                         action("stop", .stop(computer: id))
+                    case .notObserved:
+                        action("stop", .stop(computer: id))
                     case .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring:
                         EmptyView()
                     }

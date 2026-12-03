@@ -17,6 +17,7 @@ extension ComputerState {
         case .resuming: "Resuming"
         case .dropping: "Dropping"
         case .restoring: "Restoring"
+        case .notObserved: "Not observed"
         }
     }
 
@@ -24,13 +25,14 @@ extension ComputerState {
     var isTransitional: Bool {
         switch self {
         case .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring: true
-        case .running, .paused, .stopped: false
+        case .running, .paused, .stopped, .notObserved: false
         }
     }
 }
 
 /// A mark that tells the state by shape as well as by color: a filled dot runs, two bars are
-/// paused, a hollow ring is stopped, and a ring with a pulsing center is a change in progress.
+/// paused, a hollow ring is stopped, a broken ring is not observed, and a ring with a pulsing
+/// center is a change in progress.
 /// Under Reduce Motion the center stays lit and does not pulse.
 struct ComputerStatusMark: View {
     let state: ComputerState
@@ -70,6 +72,9 @@ struct ComputerStatusMark: View {
             .padding(.horizontal, 1.5)
         case .stopped:
             Circle().strokeBorder(palette.ink2, lineWidth: stroke)
+        // Whether it runs is not known: the ring of a stopped computer, broken.
+        case .notObserved:
+            Circle().strokeBorder(palette.ink2, style: StrokeStyle(lineWidth: stroke, dash: [2, 2]))
         case .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring:
             TransitionMark()
         }

@@ -30,6 +30,9 @@ public enum ComputerState: String, Codable, Sendable, CaseIterable {
     case resuming
     case dropping
     case restoring
+    /// A start or a stop gave up on its deadline: whether the computer runs is not known until a
+    /// stop proves it stopped or its helper is seen gone.
+    case notObserved = "not_observed"
 }
 
 public enum PortKind: String, Codable, Sendable, CaseIterable {
@@ -54,6 +57,8 @@ public enum LinkOutcome: String, Codable, Sendable, CaseIterable {
     case approved
     case denied
     case expired
+    /// The run that asked ended first: its computer stopped, was restored, exited or was closed.
+    case cancelled
 }
 
 public enum OperationKind: String, Codable, Sendable, CaseIterable {

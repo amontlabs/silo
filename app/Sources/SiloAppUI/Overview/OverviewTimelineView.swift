@@ -1816,7 +1816,7 @@ private struct TimelinePainter {
             case .stopped:
                 context.stroke(path, with: .color(palette.factRail), style: StrokeStyle(lineWidth: TimelineLayout.lineWidth))
                 context.fill(Path(CGRect(x: lane.endX - 0.75, y: ly - 5, width: 1.5, height: 10)), with: .color(palette.ink2))
-            case .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring:
+            case .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .notObserved:
                 path = Path()
                 path.move(to: CGPoint(x: start, y: ly))
                 path.addLine(to: CGPoint(x: lane.endX - 8, y: ly))

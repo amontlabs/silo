@@ -379,6 +379,9 @@ struct JumpToPalette: View {
         case .paused:
             add("resume", "play", .resume(computer: id))
             add("stop", "stop", .stop(computer: id))
+        // A stop is how a computer not observed is brought back to a known state.
+        case .notObserved:
+            add("stop", "stop", .stop(computer: id))
         case .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring:
             break
         }

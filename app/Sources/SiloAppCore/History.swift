@@ -255,6 +255,7 @@ public enum HistoryBuilder {
                 case (.resuming, .running): return make(.lifecycle, c, "Resumed \(name(c))")
                 case (.pausing, .paused): return make(.lifecycle, c, "Paused \(name(c))")
                 case (.stopping, .stopped): return make(.lifecycle, c, "Stopped \(name(c))")
+                case (_, .notObserved): return make(.lifecycle, c, "Lost sight of \(name(c))")
                 default: return nil
                 }
             case .computerCheckpoint(let e):
@@ -299,7 +300,7 @@ public enum HistoryBuilder {
                 switch outcome {
                 case .approved: return make(.boundary, computer, "Approved a browser sign-in link")
                 case .denied: return make(.boundary, computer, "Denied a browser sign-in link")
-                case .expired: return nil
+                case .expired, .cancelled: return nil
                 }
             case .portOpening(let row):
                 portComputers[row.id] = (row.computer, row.guestPort)
@@ -308,7 +309,7 @@ public enum HistoryBuilder {
                 guard let port = portComputers[p] else { return make(.boundary, computer, "Closed a port of \(name(computer))") }
                 return make(.boundary, port.computer, "Closed port \(port.guestPort) of \(name(port.computer))")
             case .sessionRegistered, .sessionEvicted, .callRefused, .secretHost, .linkRequested, .portState,
-                 .operationStarted, .operationFinished:
+                 .operationStarted, .operationFinished, .computerEpochs:
                 return nil
             }
         }
