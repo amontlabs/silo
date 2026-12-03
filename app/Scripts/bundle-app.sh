@@ -17,7 +17,9 @@ esac
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 app="$(cd "$here/.." && pwd)"
 
-"$here/build-engine-lib.sh" safe
+if [[ "${SILO_SKIP_ENGINE_LIB:-0}" != "1" ]]; then
+  "$here/build-engine-lib.sh" safe
+fi
 
 cd "$app"
 bin_dir="$(swift build -c "$config" --show-bin-path -Xswiftc -warnings-as-errors)"

@@ -18,13 +18,49 @@ deps() { step website-deps npm_deps "$WEBSITE"; }
 
 typecheck() { step website-typecheck npm --prefix "$WEBSITE" run typecheck; }
 
-# Every test suite, in order: the website's (node --test, then vitest), the plan tool's, the
-# Workshop tool's, after the check of the verdict on them.
+# run_step_bg NAME LOG COMMAND...: runs one check in the background, capturing its output in LOG.
+run_step_bg() {
+  local name=$1 log=$2
+  shift 2
+  (
+    local started=$SECONDS
+    echo "== $name: $*"
+    if "$@"; then
+      echo "== $name: ok ($((SECONDS - started)) s)"
+    else
+      echo "== $name: FAILED ($((SECONDS - started)) s)" >&2
+      exit 1
+    fi
+  ) >"$log" 2>&1 &
+}
+
+# Every test suite, run concurrently and reported in order: the verdict check, the website's
+# (node --test, then vitest), the plan tool's, and the Workshop tool's.
 tests() {
-  step tests-verdict node_tests_selfcheck
-  step website-tests node_suite 2 "$WEBSITE" -- --maxWorkers=2
-  step plan-tests node_suite 1 "$ROOT/tools/plan"
-  step workshop-tests node_suite 1 "$ROOT/tools/workshop"
+  prefer_direct_git
+  setup_ramdisk
+  local dir names pids logs i
+  names=(tests-verdict website-tests plan-tests workshop-tests)
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/silo-tests-par.XXXXXX") || { failed+=(tests); return 1; }
+  logs=("$dir/0.log" "$dir/1.log" "$dir/2.log" "$dir/3.log")
+  pids=()
+  run_step_bg tests-verdict "${logs[0]}" node_tests_selfcheck
+  pids+=($!)
+  run_step_bg website-tests "${logs[1]}" node_suite 2 "$WEBSITE" -- --maxWorkers=2
+  pids+=($!)
+  run_step_bg plan-tests "${logs[2]}" node_suite 1 "$ROOT/tools/plan"
+  pids+=($!)
+  run_step_bg workshop-tests "${logs[3]}" node_suite 1 "$ROOT/tools/workshop"
+  pids+=($!)
+  for i in 0 1 2 3; do
+    if wait "${pids[$i]}"; then
+      cat "${logs[$i]}"
+    else
+      cat "${logs[$i]}" >&2
+      failed+=("${names[$i]}")
+    fi
+  done
+  rm -rf "$dir"
 }
 
 # strip_colors FILE: FILE without the terminal's color codes, which runners print when told to.
@@ -171,33 +207,63 @@ zig_present() {
 zig_engine() {
   local zig=${ZIG:-zig}
   zig_present "$zig" || return 1
+  setup_ramdisk
   # In order: the check of how test steps are counted, the header as C reads it, the build, the
-  # source check (which also checks every test the tree holds runs), every test with the limits
-  # of a release and with the tiny ones, the C interface built for debugging (whose frames are
-  # the largest, and must fit the stack of a thread an app starts), then the simulators of the
-  # core, at both limits, of its loop, of the report-to-fact matcher, and of the helper's world.
+  # source check (which also checks every test the tree holds runs), then in two bounded parallel
+  # waves: (1) every test with release limits alongside all six simulators concurrently, and
+  # (2) every limit-dependent test with tiny limits alongside the C interface built for debugging
+  # (whose frames are the largest, and must fit the stack of a thread an app starts).
   zig_tests_selfcheck || return 1
   (
-    cd "$ENGINE" &&
-      cc -std=c11 -Wall -Wextra -Werror -fsyntax-only include/silo_client.h &&
-      "$zig" build &&
-      "$zig" build check-source &&
-      zig_tests "$zig" &&
-      zig_tests "$zig" -Dlimits_profile=tiny &&
-      "$zig" build test-c-api -Doptimize=debug &&
-      "$zig" build sim &&
-      "$zig" build sim-tiny &&
-      "$zig" build loop-sim &&
-      "$zig" build matcher-sim &&
-      "$zig" build storage-sim &&
-      "$zig" build helper-sim
+    local log_dir p1= p2= s1 s2
+    log_dir=$(mktemp -d "${TMPDIR:-/tmp}/silo-engine-par.XXXXXX") || exit 1
+    trap 'rm -rf "$log_dir"' EXIT
+    trap 'kill ${p1:+$p1} ${p2:+$p2} 2>/dev/null || true; rm -rf "$log_dir"; exit 130' INT
+    trap 'kill ${p1:+$p1} ${p2:+$p2} 2>/dev/null || true; rm -rf "$log_dir"; exit 143' TERM
+    cd "$ENGINE" || exit 1
+    cc -std=c11 -Wall -Wextra -Werror -fsyntax-only include/silo_client.h || exit 1
+    "$zig" build || exit 1
+    "$zig" build check-source || exit 1
+
+    zig_tests "$zig" >"$log_dir/prod.log" 2>&1 &
+    p1=$!
+    "$zig" build sims >"$log_dir/sims.log" 2>&1 &
+    p2=$!
+    wait "$p1"; s1=$?
+    wait "$p2"; s2=$?
+    p1=; p2=
+    if [ "$s1" -ne 0 ]; then cat "$log_dir/prod.log" >&2; else cat "$log_dir/prod.log"; fi
+    if [ "$s2" -ne 0 ]; then cat "$log_dir/sims.log" >&2; else cat "$log_dir/sims.log"; fi
+    if [ "$s1" -ne 0 ] || [ "$s2" -ne 0 ]; then
+      exit 1
+    fi
+
+    zig_tests "$zig" -Dlimits_profile=tiny >"$log_dir/tiny.log" 2>&1 &
+    p1=$!
+    "$zig" build test-c-api -Doptimize=debug >"$log_dir/capi.log" 2>&1 &
+    p2=$!
+    wait "$p1"; s1=$?
+    wait "$p2"; s2=$?
+    p1=; p2=
+    if [ "$s1" -ne 0 ]; then cat "$log_dir/tiny.log" >&2; else cat "$log_dir/tiny.log"; fi
+    if [ "$s2" -ne 0 ]; then cat "$log_dir/capi.log" >&2; else cat "$log_dir/capi.log"; fi
+    if [ "$s1" -ne 0 ] || [ "$s2" -ne 0 ]; then
+      exit 1
+    fi
   )
 }
 
-# tested_roots: how many modules of engine/build.zig's table run their tests: each a test step.
+# tested_roots [prod|tiny]: how many modules of engine/build.zig's table run their tests for the
+# given limits profile: each a test step.
 tested_roots() {
-  awk '/^const modules = \[_\]Mod\{/ { on = 1; next } on && /^\};/ { on = 0 } on' "$ENGINE/build.zig" |
-    grep '\.name = ' | grep -vc '\.tested = false'
+  local profile=${1:-prod} rows
+  rows=$(awk '/^const modules = \[_\]Mod\{/ { on = 1; next } on && /^\};/ { on = 0 } on' "$ENGINE/build.zig" |
+    grep '\.name = ' | grep -v '\.tested = false')
+  if [ "$profile" = "tiny" ]; then
+    printf '%s\n' "$rows" | grep -vc '\.tiny = false'
+  else
+    printf '%s\n' "$rows" | grep -c .
+  fi
 }
 
 # test_steps LOG: the lines of the build summary of LOG that are test steps, one per step. What
@@ -251,12 +317,17 @@ zig_tests_selfcheck() {
   return "$status"
 }
 
-# zig_tests ZIG [OPTION...]: runs every test step of the engine, none from its cache, and fails
-# unless each module that runs its tests ran some (`tests_verdict`).
+# zig_tests ZIG [OPTION...]: runs every test step of the engine for its profile, none from its
+# cache, and fails unless each module that runs its tests ran some (`tests_verdict`).
 zig_tests() {
-  local zig=$1 log status expected
+  local zig=$1 log status expected profile=prod arg
   shift
-  expected=$(tested_roots) || return 1
+  for arg in "$@"; do
+    case "$arg" in
+      -Dlimits_profile=tiny) profile=tiny ;;
+    esac
+  done
+  expected=$(tested_roots "$profile") || return 1
   log=$(mktemp "${TMPDIR:-/tmp}/silo-engine-tests.XXXXXX") || return 1
   "$zig" build test --summary all -Drerun=true "$@" >"$log" 2>&1
   status=$?
@@ -395,12 +466,13 @@ mac_app() {
     return 1
   fi
   zig_present "$zig" || return 1
+  setup_ramdisk
   swift_tests_selfcheck || return 1
   ZIG=$zig "$app/Scripts/build-engine-lib.sh" safe || return 1
   (cd "$ENGINE" && "$zig" build e2e-engine --prefix "$app/.zig-out") || return 1
   (cd "$app" && swift build --build-tests -Xswiftc -warnings-as-errors) || return 1
   swift_tests "$app" || return 1
-  ZIG=$zig "$app/Scripts/bundle-app.sh" debug || return 1
+  SILO_SKIP_ENGINE_LIB=1 ZIG=$zig "$app/Scripts/bundle-app.sh" debug || return 1
   codesign --verify "$app/.build/Silo.app"
 }
 
