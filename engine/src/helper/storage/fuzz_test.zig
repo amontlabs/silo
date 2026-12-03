@@ -250,6 +250,7 @@ fn fuzzObserver(_: void, smith: *Smith) anyerror!void {
     for (rec.events.items) |e| switch (e) {
         .fact => |f| try testing.expect(f.fact.range_count <= f.fact.ranges.len),
         .gap => {},
+        .commit => {},
     };
 }
 

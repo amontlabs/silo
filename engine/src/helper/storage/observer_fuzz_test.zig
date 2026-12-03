@@ -37,6 +37,7 @@ const Recorder = struct {
         var n: usize = 0;
         for (self.events.items) |e| switch (e) {
             .gap => n += 1,
+            .commit => {},
             .fact => {},
         };
         return n;
@@ -51,6 +52,7 @@ const Recorder = struct {
                 .write, .change, .unowned, .link, .unlink, .rename => {},
             },
             .gap => {},
+            .commit => {},
         };
         return false;
     }
@@ -58,6 +60,7 @@ const Recorder = struct {
         for (self.events.items) |e| switch (e) {
             .fact => |f| try testing.expect(f.fact.range_count <= f.fact.ranges.len),
             .gap => {},
+            .commit => {},
         };
     }
 };

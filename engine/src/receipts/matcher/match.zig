@@ -208,6 +208,15 @@ pub fn MatcherOf(comptime planted: Planted) type {
             self.unsettled = true;
         }
 
+        /// The disk source lost transaction `tid` of count `c`, or part of it: every fact of a
+        /// file of that commit or a later one in `c` is unattributed (`gap`), and every report of
+        /// a name, an attribute or a sync of such a commit gets no opinion (`disk_gap`). The
+        /// boundary's facts are not the disk's: a disk gap reaches none of them.
+        pub fn diskGap(self: *Self, c: Count, tid: Tid) Error!void {
+            try self.counts.diskLost(c, tid);
+            self.unsettled = true;
+        }
+
         /// Every report numbered below `through` in count `c` has been drained or counted lost.
         pub fn drained(self: *Self, c: Count, through: Number) Error!void {
             try self.counts.drainedTo(c, through);
@@ -374,6 +383,12 @@ pub fn MatcherOf(comptime planted: Planted) type {
             // to itself: a gap after it could hold another run's report of the same act.
             if (sum.lowest < lo and self.counts.gapIn(f.count, sum.lowest, lo)) gap = true;
             if (sum.metadata_raw) gap = true;
+            switch (f.body) {
+                .file => |ff| if (self.counts.diskGapUpTo(f.count, ff.commit)) {
+                    gap = true;
+                },
+                .connection => {},
+            }
             if (gap) {
                 if (planted == .smear_onto_latest_run and !sum.any) {
                     if (self.latestRun(f.count)) |run| return .{ .matched = run };
@@ -606,8 +621,9 @@ pub fn MatcherOf(comptime planted: Planted) type {
                     for (self.reports[0..self.report_len], 0..) |*r, j| {
                         if (!inWindow(r, f)) continue;
                         switch (r.body) {
-                            .blkwrite => |w| if (w.offset <= pos and pos < w.offset + w.len and self.spends(@intCast(j), f.count, c)) {
-                                pos = w.offset + w.len;
+                            // A range past the end of 64 bits ends there: the sum never wraps.
+                            .blkwrite => |w| if (w.offset <= pos and pos < w.offset +| w.len and self.spends(@intCast(j), f.count, c)) {
+                                pos = w.offset +| w.len;
                                 advanced = true;
                             },
                             else => {},
@@ -623,7 +639,7 @@ pub fn MatcherOf(comptime planted: Planted) type {
             for (ff.blocks()) |b| {
                 const lo = self.partition_offset + b.start * types.block_size;
                 const hi = self.partition_offset + (b.start + b.len) * types.block_size;
-                if (offset < hi and lo < offset + len) return true;
+                if (offset < hi and lo < offset +| len) return true;
             }
             return false;
         }
@@ -831,6 +847,7 @@ pub fn MatcherOf(comptime planted: Planted) type {
 
         fn settleName(self: *const Self, r: *const Report, key: FileKey, tid: Tid, closed: bool) Error!?ReportOpinion {
             if (key.dev != self.root_dev) return .{ .none = .not_read_from_outside };
+            if (self.counts.diskGapUpTo(r.count, tid)) return .{ .none = .disk_gap };
             const info = try self.counts.infoConst(r.count);
             const seen = (if (info.delivered >= tid) self.commitSeen(r.count, tid) else null) orelse {
                 if (closed) return .{ .none = .not_committed };
@@ -854,6 +871,7 @@ pub fn MatcherOf(comptime planted: Planted) type {
         /// mismatch for it and for each of them.
         fn settleSync(self: *Self, j: u32, r: *const Report, key: FileKey, next_tid: Tid, head: Number) Error!void {
             if (key.dev != self.root_dev) return self.opinions.setReport(j, .{ .none = .not_read_from_outside });
+            if (self.counts.diskGapUpTo(r.count, next_tid)) return self.opinions.setReport(j, .{ .none = .disk_gap });
             const closed = self.finished or r.count != self.current;
             const info = try self.counts.infoConst(r.count);
             if (info.delivered < next_tid) {

@@ -55,7 +55,12 @@ pub const ReplyRead = struct {
     lone_halves: u32,
 };
 
-/// Where a reader writes the facts it reads: one line of text each, written to the record.
+/// The longest line a reader hands its sink. A reader writes a short notice in place of a line
+/// that would be longer, and the record holds every line whole.
+pub const line_max = 2048;
+
+/// Where a reader writes the facts it reads: one line of text each, at most `line_max` bytes of
+/// valid UTF-8, written to the record.
 pub const Sink = struct {
     ctx: *anyopaque,
     line: *const fn (ctx: *anyopaque, side: Side, text: []const u8) void,

@@ -70,7 +70,8 @@ pub const Record = struct {
     }
 };
 
-/// `text` as the inside of a JSON string, in `buf`. What does not fit is cut.
+/// `text` as the inside of a JSON string, in `buf`. What does not fit is cut, never inside a
+/// UTF-8 sequence: a character whose bytes do not all fit is left out whole.
 pub fn esc(buf: []u8, text: []const u8) []const u8 {
     var n: usize = 0;
     for (text) |ch| {
@@ -83,11 +84,25 @@ pub fn esc(buf: []u8, text: []const u8) []const u8 {
             0...8, 11, 12, 14...0x1f, 0x7f => "?",
             else => &.{ch},
         };
-        if (piece.len > buf.len - n) break;
+        if (piece.len > buf.len - n) return buf[0..wholeUtf8(buf[0..n])];
         @memcpy(buf[n..][0..piece.len], piece);
         n += piece.len;
     }
     return buf[0..n];
+}
+
+/// The length of `bytes` without a UTF-8 sequence its end cuts short.
+fn wholeUtf8(bytes: []const u8) usize {
+    // A sequence is at most four bytes: its lead is among the last four.
+    var back: usize = 0;
+    while (back < 4 and back < bytes.len) : (back += 1) {
+        const at = bytes.len - 1 - back;
+        const b = bytes[at];
+        if (b & 0xc0 == 0x80) continue;
+        const want = std.unicode.utf8ByteSequenceLength(b) catch return bytes.len;
+        return if (at + want > bytes.len) at else bytes.len;
+    }
+    return bytes.len;
 }
 
 test "a string's quotes, backslashes and line breaks are escaped" {
@@ -95,4 +110,19 @@ test "a string's quotes, backslashes and line breaks are escaped" {
     try std.testing.expectEqualStrings("a\\\"b\\\\c\\nd?", esc(&buf, "a\"b\\c\nd\x01"));
     var small: [4]u8 = undefined;
     try std.testing.expectEqualStrings("abcd", esc(&small, "abcdef"));
+}
+
+test "a string cut to its buffer is never cut inside a character" {
+    var five: [5]u8 = undefined;
+    // "é" is two bytes, "😀" four: the cut leaves out what does not fit whole.
+    try std.testing.expectEqualStrings("abcé", esc(&five, "abcéé"));
+    try std.testing.expectEqualStrings("a", esc(five[0..4], "a😀b"));
+    try std.testing.expectEqualStrings("a😀", esc(&five, "a😀b"));
+    var seven: [7]u8 = undefined;
+    try std.testing.expectEqualStrings("ab😀", esc(&seven, "ab😀😀"));
+    for (0..12) |n| {
+        var buf: [12]u8 = undefined;
+        const out = esc(buf[0..n], "é😀\\a€");
+        try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+    }
 }

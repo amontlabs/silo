@@ -346,6 +346,9 @@ pub const Silence = enum {
     count_closed,
     /// No fact the comparer could hold it against.
     nothing_to_compare,
+    /// The disk source could not read a transaction up to its own: what the disk shows of it is
+    /// not known.
+    disk_gap,
 };
 
 /// An opinion of a report.
