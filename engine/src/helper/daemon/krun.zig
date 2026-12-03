@@ -265,6 +265,7 @@ const diag_vtable: KrunPushStrVtable = .{
 pub const CallError = error{Krun};
 pub const OpenError = error{ OpenFailed, MissingSymbol };
 pub const CloseError = error{StillInUse};
+pub const RetainError = error{LibClosed};
 
 fn str(s: []const u8) KrunStr {
     return .{ .data = s.ptr, .len = s.len };
@@ -276,8 +277,12 @@ pub const Lib = struct {
     /// The `dlopen` handle; null for a table a test made.
     dl: ?*anyopaque,
     syms: Syms,
-    /// Machines and handles not yet freed: each runs, or may run, libkrun's code.
+    /// Builds under way, and machines and handles not yet freed: each runs, or may run,
+    /// libkrun's code. `closed_bit` set once the library is closed, in the same word, so a
+    /// close and a build never both pass.
     refs: std.atomic.Value(usize) = .init(0),
+
+    const closed_bit: usize = 1 << (@bitSizeOf(usize) - 1);
 
     /// Opens libkrun at `path` (an explicit path, or `@executable_path/../Frameworks/libkrun.dylib`)
     /// and resolves every symbol of `Syms`. A missing symbol closes the library again and is
@@ -305,14 +310,22 @@ pub const Lib = struct {
 
     /// Closes the library, refused while a machine or a handle it made is not freed: their
     /// threads and calls run libkrun's code.
+    /// A library closed already stays closed.
     pub fn close(lib: *Lib) CloseError!void {
-        if (lib.refs.load(.acquire) != 0) return error.StillInUse;
+        if (lib.refs.cmpxchgStrong(0, closed_bit, .acq_rel, .acquire)) |now| {
+            if (now & closed_bit != 0) return;
+            return error.StillInUse;
+        }
         if (lib.dl) |dl| _ = std.c.dlclose(dl);
         lib.dl = null;
     }
 
-    fn retain(lib: *Lib) void {
-        _ = lib.refs.fetchAdd(1, .acq_rel);
+    fn retain(lib: *Lib) RetainError!void {
+        var now = lib.refs.load(.acquire);
+        while (true) {
+            if (now & closed_bit != 0) return error.LibClosed;
+            now = lib.refs.cmpxchgWeak(now, now + 1, .acq_rel, .acquire) orelse return;
+        }
     }
 
     fn release(lib: *Lib) void {
@@ -508,7 +521,8 @@ pub const VmConfig = struct {
     ring_bytes: usize = 0,
 };
 
-pub const BuildError = error{ Krun, BadConfig, ConsoleNotATty };
+pub const BuildError = error{ Krun, BadConfig, ConsoleNotATty, LibClosed };
+pub const HandleError = error{ Krun, AlreadyRun, LibClosed };
 pub const RingError = error{ NoRing, Unaligned, TooSmall, TooLarge };
 pub const RunError = error{
     AlreadyRun,
@@ -532,7 +546,6 @@ pub const Vm = struct {
     lib: *Lib,
     /// Null once `run` took it.
     vmm: KrunVmm,
-    handle_ptr: *anyopaque,
     /// The network descriptor while libkrun holds it as a bare number: until `run`.
     net_fd: ?c_int,
     ring_address: u64,
@@ -548,6 +561,9 @@ pub const Vm = struct {
         errdefer if (net_fd) |fd| {
             _ = std.c.close(fd);
         };
+        // Before any call into libkrun: the library is not closed under the build.
+        try lib.retain();
+        errdefer lib.release();
         try validate(cfg);
 
         const s = &lib.syms;
@@ -645,15 +661,9 @@ pub const Vm = struct {
         // Built or not, the builder is gone.
         builder = null;
         const vmm = try lib.checkHandle(built, &err, "krun_vmm_builder_build", diag);
-        errdefer s.krun_vmm_destroy(vmm);
-
-        // Taken before `run`, which consumes the machine.
-        const handle_ptr = try lib.checkHandle(s.krun_vmm_handle(vmm, &err), &err, "krun_vmm_handle", diag);
-        lib.retain();
         return .{
             .lib = lib,
             .vmm = vmm,
-            .handle_ptr = handle_ptr,
             .net_fd = net_fd,
             .ring_address = s.krun_vmm_silo_ring_address(vmm),
             .ring_size = s.krun_vmm_silo_ring_size(vmm),
@@ -690,12 +700,16 @@ pub const Vm = struct {
         return base[0..size];
     }
 
-    /// The machine's handle, usable from any thread until `Vm.deinit`, which frees libkrun's
-    /// handle. Each one taken is let go with `Handle.deinit`; the library stays open until
-    /// every one is.
-    pub fn handle(vm: *const Vm) Handle {
-        vm.lib.retain();
-        return .{ .lib = vm.lib, .ptr = vm.handle_ptr };
+    /// A handle of the machine, usable from any thread, its own until `Handle.deinit`: it
+    /// outlives the `Vm`, and once the machine is gone its calls fail. Taken before `run`,
+    /// which consumes the machine.
+    pub fn handle(vm: *const Vm, diag: ?*Diag) HandleError!Handle {
+        const vmm = vm.vmm orelse return error.AlreadyRun;
+        try vm.lib.retain();
+        errdefer vm.lib.release();
+        var err: KrunError = null;
+        const ptr = try vm.lib.checkHandle(vm.lib.syms.krun_vmm_handle(vmm, &err), &err, "krun_vmm_handle", diag);
+        return .{ .lib = vm.lib, .ptr = ptr };
     }
 
     /// Runs the machine on this thread until the guest stops it; libkrun then ends the process.
@@ -704,6 +718,9 @@ pub const Vm = struct {
     pub fn run(vm: *Vm) RunError!void {
         const vmm = vm.vmm orelse return error.AlreadyRun;
         vm.vmm = null;
+        // From here the network worker may own the descriptor: it is never closed here again.
+        // If the event loop fails before the worker started, the descriptor stays open until
+        // the helper, which exits once `run` returns, ends and the kernel closes it.
         vm.net_fd = null;
         vm.lib.syms.krun_vmm_run(vmm);
         vm.ring_address = 0;
@@ -711,8 +728,8 @@ pub const Vm = struct {
         return error.EventLoopExited;
     }
 
-    /// Frees the machine, unless `run` took it, its network descriptor if it never ran, and
-    /// its handle. Once.
+    /// Frees the machine, unless `run` took it, and its network descriptor if it never ran.
+    /// Once. Handles taken stay valid until their own `deinit`.
     pub fn deinit(vm: *Vm) void {
         if (vm.vmm) |vmm| vm.lib.syms.krun_vmm_destroy(vmm);
         vm.vmm = null;
@@ -720,7 +737,6 @@ pub const Vm = struct {
         vm.net_fd = null;
         vm.ring_address = 0;
         vm.ring_size = 0;
-        vm.lib.syms.krun_vmm_handle_destroy(vm.handle_ptr);
         vm.lib.release();
     }
 };
@@ -730,8 +746,9 @@ pub const Handle = struct {
     lib: *Lib,
     ptr: *anyopaque,
 
-    /// Lets go of the handle: the library may close once the machine is freed too. Once.
+    /// Frees libkrun's handle. Once.
     pub fn deinit(h: Handle) void {
+        h.lib.syms.krun_vmm_handle_destroy(h.ptr);
         h.lib.release();
     }
 
@@ -780,6 +797,8 @@ const Mock = struct {
     var parent: [max]?usize = @splat(null);
     var next: usize = 0;
     var bad_frees: u32 = 0;
+    /// Calls made on a handle already freed.
+    var dead_uses: u32 = 0;
 
     var fail_name: []const u8 = "";
     var fail_result: KrunResult = error_vmm_internal;
@@ -816,6 +835,7 @@ const Mock = struct {
         parent = @splat(null);
         next = 0;
         bad_frees = 0;
+        dead_uses = 0;
         fail_name = "";
         fail_result = error_vmm_internal;
         fail_message = "";
@@ -1082,8 +1102,12 @@ const Mock = struct {
         net_fd_held = -1;
         free(v);
     }
+    fn use(h: KrunHandle) void {
+        const i = index(h);
+        if (i >= max or !alive[i]) dead_uses += 1;
+    }
     fn pause_wait(h: KrunVmmHandle, timeout_ms: u32, err_out: *KrunError) callconv(.c) KrunResult {
-        _ = h;
+        use(h);
         _ = timeout_ms;
         return if (failing("krun_vmm_handle_pause_wait", err_out)) fail_result else result_success;
     }
@@ -1317,7 +1341,7 @@ test "a machine with every device builds, runs until its event loop fails, and f
     // The kernel has written no header yet: the reader takes the region and refuses it.
     try testing.expectError(error.BadMagic, ring_drain.Reader.init(region));
 
-    const h = vm.handle();
+    const h = try vm.handle(null);
     try h.pauseWait(5000, null);
     try h.resumeWait(5000, null);
     try h.shutdown(null);
@@ -1361,7 +1385,7 @@ test "the library stays open while a machine or a handle it made is not freed" {
     const cfg = f.config();
     var vm = try Vm.build(&lib, &cfg, null);
     try testing.expectError(error.StillInUse, lib.close());
-    const h = vm.handle();
+    const h = try vm.handle(null);
     try testing.expectError(error.StillInUse, lib.close());
     vm.deinit();
     // The handle still holds it.
@@ -1408,7 +1432,7 @@ test "every call that fails leaves nothing behind: no handle, no error, no descr
         "krun_balloon_device_new",                  "krun_rng_device_new",
         "krun_payload_load_external",               "krun_net_device_new_unixgram_fd",
         "krun_vmm_builder_vcpus",                   "krun_vmm_builder_ram_mib",
-        "krun_vmm_builder_build",                   "krun_vmm_handle",
+        "krun_vmm_builder_build",
     };
     for (steps) |step| {
         Mock.reset();
@@ -1465,7 +1489,7 @@ test "a log that cannot start is reported and its error freed" {
 
 test "a ring at no address, off its alignment, too small or past the address space is refused" {
     var lib = Lib.fromTable(Mock.table);
-    var vm: Vm = .{ .lib = &lib, .vmm = null, .handle_ptr = &Mock.tokens[0], .net_fd = null, .ring_address = 0, .ring_size = 1 << 20 };
+    var vm: Vm = .{ .lib = &lib, .vmm = null, .net_fd = null, .ring_address = 0, .ring_size = 1 << 20 };
     try testing.expectError(error.NoRing, vm.ringSlice());
     vm.ring_address = 0x10000;
     vm.ring_size = 0;
@@ -1578,4 +1602,55 @@ test "the bytes of a captured write reach the hook piece by piece, each of at mo
     writtenTrampoline(null, base, piece.ptr, 512);
     writtenTrampoline(&hook, base, null, 512);
     try testing.expectEqual(3, seen.pieces);
+}
+
+test "a handle outlives the machine it was taken from, and is freed once, by its own deinit" {
+    Mock.reset();
+    var lib = Lib.fromTable(Mock.table);
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const cfg = f.config();
+    var vm = try Vm.build(&lib, &cfg, null);
+    const h = try vm.handle(null);
+    vm.deinit();
+    try h.pauseWait(1000, null);
+    try testing.expectEqual(0, Mock.dead_uses);
+    try testing.expectError(error.StillInUse, lib.close());
+    h.deinit();
+    try lib.close();
+    try testing.expectEqual(0, Mock.live());
+    try testing.expectEqual(0, Mock.bad_frees);
+}
+
+test "a closed library builds nothing and calls nothing, and a handle that fails is freed" {
+    Mock.reset();
+    var lib = Lib.fromTable(Mock.table);
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const cfg = f.config();
+    var vm = try Vm.build(&lib, &cfg, null);
+
+    Mock.fail_name = "krun_vmm_handle";
+    var diag: Diag = .{};
+    try testing.expectError(error.Krun, vm.handle(&diag));
+    try testing.expectEqualStrings("krun_vmm_handle", diag.step);
+    try testing.expectError(error.EventLoopExited, vm.run());
+    try testing.expectError(error.AlreadyRun, vm.handle(null));
+    vm.deinit();
+    try lib.close();
+    try lib.close();
+    try testing.expectEqual(0, Mock.live());
+    try testing.expectEqual(0, Mock.bad_frees);
+
+    // A build after the close is refused before libkrun is reached; its descriptor is closed.
+    const made = Mock.next;
+    var g: Fixture = undefined;
+    try g.init();
+    defer g.deinit();
+    const cfg2 = g.config();
+    try testing.expectError(error.LibClosed, Vm.build(&lib, &cfg2, null));
+    try testing.expectEqual(made, Mock.next);
+    try testing.expect(!isOpen(g.net[0]));
 }
