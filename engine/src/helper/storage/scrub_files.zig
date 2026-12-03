@@ -645,6 +645,41 @@ fn wipePem(window: []u8, from: usize, final: bool, dirty: []bool, carry: *Carry)
     return end;
 }
 
+/// The most bytes of blank lines read between a key's first line and its body, and of the
+/// body's first line.
+const pem_body_look = 128;
+
+/// Whether the `-----BEGIN ` at `i` starts a private key, as a PEM file writes one: on its own
+/// line, `-----BEGIN <label>PRIVATE KEY-----` with a label of capitals, digits, spaces and dashes,
+/// then the end of the line; after any blank lines, a first line of text, printable ASCII and
+/// spaces with something printed. Programs and Python's compiled files hold the markers with
+/// no key after them: a NUL or a quote after the header, or binary bytes where the body would
+/// be. A key once started is wiped through its end line whatever its later lines hold.
+fn pemStart(window: []const u8, i: usize) bool {
+    const tail = "PRIVATE KEY-----";
+    const label = i + "-----BEGIN ".len;
+    const t = std.mem.indexOfPos(u8, window[0..@min(window.len, i + pem_line)], label, tail) orelse return false;
+    for (window[label..t]) |ch| {
+        if (!std.ascii.isUpper(ch) and !std.ascii.isDigit(ch) and ch != ' ' and ch != '-') return false;
+    }
+    var at = t + tail.len;
+    if (at < window.len and window[at] == '\r') at += 1;
+    if (at >= window.len or window[at] != '\n') return false;
+    at += 1;
+    const blank_end = @min(window.len, at + pem_body_look);
+    while (at < blank_end and std.ascii.isWhitespace(window[at])) at += 1;
+    var printed = false;
+    for (window[at..@min(window.len, at + pem_body_look)]) |ch| {
+        switch (ch) {
+            '\n' => break,
+            ' ', '\t', '\r' => {},
+            0x21...0x7E => printed = true,
+            else => return false,
+        }
+    }
+    return printed;
+}
+
 /// Overwrites every token and private key that starts in `window[0..starts]`, reading what
 /// follows up to the window's end, and first the rest of a key `carry` says runs on into it.
 /// `final` says no window follows. Marks the blocks it changed in `dirty`; returns whether any.
@@ -671,9 +706,7 @@ pub fn scrubWindow(window: []u8, starts: usize, tokens: []const []const u8, dirt
     while (from < starts and !carry.active) {
         const i = std.mem.indexOfPos(u8, window, from, begin) orelse break;
         if (i >= starts) break;
-        // A key's first line names it: "-----BEGIN ... PRIVATE KEY-----".
-        const line_end = std.mem.indexOfScalarPos(u8, window, i, '\n') orelse window.len;
-        if (std.mem.indexOf(u8, window[i..@min(line_end, i + pem_line)], "PRIVATE KEY-----") == null) {
+        if (!pemStart(window, i)) {
             from = i + begin.len;
             continue;
         }

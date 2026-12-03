@@ -1015,3 +1015,69 @@ test "a block-mapped file with a pointer past the disk, or a tree that loops, fa
         try testing.expectError(error.Extent, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
     }
 }
+
+/// A disk of 112 blocks with file 26 of `bytes` at block 30: `head`, then binary bytes, no `-`
+/// among them, to `len`.
+fn binaryDisk(head: []const u8, len: usize) ![]u8 {
+    const d = try testing.allocator.alloc(u8, 112 * block_size);
+    errdefer testing.allocator.free(d);
+    try image.format(d, true);
+    const bytes = try testing.allocator.alloc(u8, len);
+    defer testing.allocator.free(bytes);
+    for (bytes, 0..) |*b, i| {
+        const v: u8 = @truncate(i *% 37 +% (i >> 9));
+        b.* = if (v == '-') 0 else v;
+    }
+    @memcpy(bytes[0..head.len], head);
+    try bigFile(d, bytes);
+    return d;
+}
+
+test "a private key's markers in a program's bytes, with no key after them, are left as they are" {
+    const heads = [_][]const u8{
+        // libcrypto's .rodata: no end of line after the header, then no end line at all.
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----\x00\x00\x00Cannot decrypt PEM-encoded private key\x00",
+        // sshd's and ssh-keygen's .rodata: the two markers, NUL bytes between.
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n\x00\x00\x00\x00-----END OPENSSH PRIVATE KEY-----\n\x00",
+        "-----BEGIN OPENSSH PRIVATE KEY-------END OPENSSH PRIVATE KEY----\x00",
+        // A .pyc: the header and its end of line, then marshaled bytes and no end line.
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nr\xa6\x00\x00\x00",
+        // Python source: the marker as a literal.
+        "    b\"-----BEGIN OPENSSH PRIVATE KEY-----\",\n",
+    };
+    for (heads) |head| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try binaryDisk(head, 76 * block_size);
+        defer testing.allocator.free(d);
+        const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+        try testing.expectEqualSlices(u8, d[30 * block_size ..][0 .. 76 * block_size], out[30 * block_size ..][0 .. 76 * block_size]);
+    }
+}
+
+test "a private key goes whole with CR LF, a blank line, a header line, or a NUL on a later line" {
+    const keys = [_][]const u8{
+        "-----BEGIN RSA PRIVATE KEY-----\r\nTUlJRXBRSUJBQUtD\r\nZm9vYmFy\r\n-----END RSA PRIVATE KEY-----\r\n",
+        "-----BEGIN PRIVATE KEY-----\n\nTUlJRXBRSUJBQUtD\n-----END PRIVATE KEY-----\n",
+        "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00FF\n\nTUlJRXBRSUJBQUtD\n-----END RSA PRIVATE KEY-----\n",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk+/AAA=\nTUlJ\x00RXBRSUJBQUtD\n-----END OPENSSH PRIVATE KEY-----\n",
+    };
+    for (keys) |key| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        var text: [512]u8 = undefined;
+        const body = try std.fmt.bufPrint(&text, "before {s}after", .{key});
+        try image.makeFile(d, 26, 30, image.root_block, "key.pem", body);
+        const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+        for ([_][]const u8{ "BEGIN", "TUlJ", "PRIVATE KEY", "Proc-Type" }) |gone| {
+            if (std.mem.indexOf(u8, out, gone) != null) {
+                std.debug.print("still there: {s} of {s}\n", .{ gone, key[0..20] });
+                return error.TestUnexpectedResult;
+            }
+        }
+        try testing.expect(std.mem.indexOf(u8, out, "before ") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "after") != null);
+    }
+}
