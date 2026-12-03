@@ -29,15 +29,24 @@ const modules = [_]Mod{
     // The core and the protocol: no libc, no system.
     .{ .name = "engine", .root = "src/engine.zig", .imports = &.{}, .libc = false },
     .{ .name = "io", .root = "src/io/io.zig", .imports = &.{"engine"} },
-    .{ .name = "drivers", .root = "src/drivers/driver.zig", .imports = &.{ "engine", "io" } },
+    // How a Mac reaches a computer over SSH: the managed entries, the include line, and the check `silo proxy` makes.
+    .{ .name = "ssh", .root = "src/ssh/ssh.zig", .imports = &.{"io"}, .step = "test-ssh", .about = "SSH access: the entries file, the include line, the proxy's check of ssh -G, descriptor passing and the relay" },
+    // The sign-in's helper side (`sign-in-from-a-computer`): link reading, the one-shot callback port on the Mac, the opener and the guest's `BROWSER` command. It reaches the system and imports no other module.
+    .{ .name = "signin", .root = "src/helper/signin/signin.zig", .imports = &.{}, .step = "test-signin", .about = "The sign-in's strict link reading, its one-shot loopback callback port, its opener and the guest's BROWSER command, live on loopback" },
+    // The helper of a computer on a Mac: its lease and lock, its launchd job, gvproxy, and its
+    // readers of the computer's report rings and console.
+    .{ .name = "helper_daemon", .root = "src/helper/daemon/daemon.zig", .imports = &.{"io"}, .step = "test-helper-daemon", .about = "The helper: lease, lock, launchd job, gvproxy, report rings, console, sign-in ports and secrets" },
+    .{ .name = "matcher", .root = "src/receipts/matcher/matcher.zig", .imports = &.{}, .libc = false, .step = "test-matcher", .about = "The report-to-fact matcher: the audit's synthetic runs and the trial MatcherRing's cases" },
+    .{ .name = "storage", .root = "src/helper/storage/storage.zig", .imports = &.{"matcher"}, .step = "test-storage", .about = "The helper's storage: deltas, restores, forks, thinning, the journal's observer and their fuzz targets" },
+    // The drivers: the local one, the mock of the tests, and the helper driver, which carries
+    // effects out with the helpers, their storage, the SSH entries and the sign-in's opener.
+    .{ .name = "drivers", .root = "src/drivers/driver.zig", .imports = &.{ "engine", "io", "helper_daemon", "storage", "ssh", "signin" }, .step = "test-drivers", .about = "The drivers: the sink, the local and mock drivers, and the helper driver against fake helpers" },
     .{ .name = "recorder", .root = "src/recorder/recorder.zig", .imports = &.{ "engine", "io" } },
     .{ .name = "receipts", .root = "src/receipts/export.zig", .imports = &.{"io"} },
     .{ .name = "loop", .root = "src/loop/server.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "receipts" } },
     .{ .name = "client", .root = "src/client/client.zig", .imports = &.{ "engine", "io" } },
     .{ .name = "silo_client", .root = "src/client/c.zig", .imports = &.{ "engine", "io", "client" } },
     .{ .name = "main_engine", .root = "src/main_engine.zig", .imports = &.{ "io", "loop", "drivers" } },
-    // How a Mac reaches a computer over SSH: the managed entries, the include line, and the check `silo proxy` makes.
-    .{ .name = "ssh", .root = "src/ssh/ssh.zig", .imports = &.{"io"}, .step = "test-ssh", .about = "SSH access: the entries file, the include line, the proxy's check of ssh -G, descriptor passing and the relay" },
     // `silo`, the command, on the client.
     .{ .name = "command", .root = "src/command/command.zig", .imports = &.{ "engine", "io", "client", "ssh" } },
     // The helper's decoders of model calls: no libc, no system, no other module.
@@ -45,17 +54,10 @@ const modules = [_]Mod{
     // The helper's network boundary: TLS, HTTP/1.1, WebSocket, the secret swap and the search of
     // replies. It links OpenSSL, zstd, brotli and zlib (`linkBoundary`).
     .{ .name = "boundary", .root = "src/helper/boundary/boundary.zig", .imports = &.{}, .native = true, .step = "test-boundary", .about = "The network boundary: TLS, HTTP/1.1, WebSocket, the secret swap, the search of replies, the policy's epochs, and the audits' exploits" },
-    // The sign-in's helper side (`sign-in-from-a-computer`): link reading, the one-shot callback port on the Mac, the opener and the guest's `BROWSER` command. It reaches the system and imports no other module.
-    .{ .name = "signin", .root = "src/helper/signin/signin.zig", .imports = &.{}, .step = "test-signin", .about = "The sign-in's strict link reading, its one-shot loopback callback port, its opener and the guest's BROWSER command, live on loopback" },
-    // The helper of a computer on a Mac: its lease and lock, its launchd job, gvproxy, and its
-    // readers of the computer's report rings and console.
-    .{ .name = "helper_daemon", .root = "src/helper/daemon/daemon.zig", .imports = &.{"io"}, .step = "test-helper-daemon", .about = "The helper: lease, lock, launchd job, gvproxy, report rings, console, sign-in ports and secrets" },
     // The checks.
     .{ .name = "source_check", .root = "check/source_check.zig", .imports = &.{}, .libc = false },
     .{ .name = "sim", .root = "sim/sim.zig", .imports = &.{"engine"}, .libc = false },
-    .{ .name = "matcher", .root = "src/receipts/matcher/matcher.zig", .imports = &.{}, .libc = false, .step = "test-matcher", .about = "The report-to-fact matcher: the audit's synthetic runs and the trial MatcherRing's cases" },
     .{ .name = "matcher_sim", .root = "sim/matcher_sim.zig", .imports = &.{"matcher"}, .libc = false, .step = "test-matcher-sim", .about = "The matcher's simulator's fixed seeds, scripted traces and planted faults" },
-    .{ .name = "storage", .root = "src/helper/storage/storage.zig", .imports = &.{"matcher"}, .step = "test-storage", .about = "The helper's storage: deltas, restores, forks, thinning, the journal's observer and their fuzz targets" },
     // The helper's adapters: the decoders as the boundary reaches them, the report rings and
     // the journal's observer fed to the matcher, and the write hook over the delta store. It
     // links no C of its own: the boundary's comes with its module.
