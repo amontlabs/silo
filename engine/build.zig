@@ -47,6 +47,9 @@ const modules = [_]Mod{
     .{ .name = "boundary", .root = "src/helper/boundary/boundary.zig", .imports = &.{}, .native = true, .step = "test-boundary", .about = "The network boundary: TLS, HTTP/1.1, WebSocket, the secret swap, the search of replies, the policy's epochs, and the audits' exploits" },
     // The sign-in's helper side (`sign-in-from-a-computer`): link reading, the one-shot callback port on the Mac, the opener and the guest's `BROWSER` command. It reaches the system and imports no other module.
     .{ .name = "signin", .root = "src/helper/signin/signin.zig", .imports = &.{}, .step = "test-signin", .about = "The sign-in's strict link reading, its one-shot loopback callback port, its opener and the guest's BROWSER command, live on loopback" },
+    // The helper of a computer on a Mac: its lease and lock, its launchd job, gvproxy, and its
+    // readers of the computer's report rings and console.
+    .{ .name = "helper_daemon", .root = "src/helper/daemon/daemon.zig", .imports = &.{"io"}, .step = "test-helper-daemon", .about = "The helper: lease, lock, launchd job, gvproxy, report rings, console, sign-in ports and secrets" },
     // The checks.
     .{ .name = "source_check", .root = "check/source_check.zig", .imports = &.{}, .libc = false },
     .{ .name = "sim", .root = "sim/sim.zig", .imports = &.{"engine"}, .libc = false },
@@ -55,6 +58,7 @@ const modules = [_]Mod{
     .{ .name = "storage", .root = "src/helper/storage/storage.zig", .imports = &.{"matcher"}, .step = "test-storage", .about = "The helper's storage: deltas, restores, forks, thinning, the journal's observer and their fuzz targets" },
     .{ .name = "storage_sim", .root = "sim/storage_sim.zig", .imports = &.{"storage"}, .step = "test-storage-sim", .about = "The storage's simulator's fixed seeds and planted faults" },
     .{ .name = "loop_sim", .root = "sim/loop_sim.zig", .imports = &.{ "engine", "io", "recorder", "receipts", "loop" }, .step = "test-loop-sim", .about = "The loop's simulator's fixed seeds and planted faults" },
+    .{ .name = "helper_sim", .root = "sim/helper_sim.zig", .imports = &.{"helper_daemon"}, .step = "test-helper-sim", .about = "The helper world's simulator: fixed seeds, every action fired, every planted fault caught" },
     // What the suites share; its own code is tested through them, and it holds no test.
     .{ .name = "support", .root = "test/support.zig", .imports = &.{ "engine", "io", "loop", "drivers", "client" }, .tested = false },
     .{ .name = "test_auth", .root = "test/auth_hostile.zig", .imports = &suite_imports, .header = true, .step = "test-auth", .about = "Every call is authenticated: hostile peers, frames and secrets" },
@@ -117,6 +121,18 @@ pub fn build(b: *std.Build) void {
     };
 
     const made = makeModules(b, target, optimize, limits_profile, paths, header_mod, native);
+
+    // `gvguard`, gvproxy's guard as a program of its own, and its path for the helper's tests.
+    // Its module is gvproxy's file alone, so that the helper's module, which the tests import
+    // with the path, is not part of it.
+    const guard_mod = b.createModule(.{ .root_source_file = b.path("src/helper/daemon/gvproxy.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    guard_mod.addImport("io", moduleOf(made, "io"));
+    const guard_main = b.createModule(.{ .root_source_file = b.path("src/helper/daemon/gvguard_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    guard_main.addImport("helper_guard", guard_mod);
+    const gvguard_exe = b.addExecutable(.{ .name = "gvguard", .root_module = guard_main });
+    const gvguard = b.addOptions();
+    gvguard.addOptionPath("path", gvguard_exe.getEmittedBin());
+    moduleOf(made, "helper_daemon").addOptions("gvguard", gvguard);
 
     // `silo`, the command, and its path for the suite that runs it as a program.
     const silo_exe = b.addExecutable(.{ .name = "silo", .root_module = moduleOf(made, "command") });
@@ -208,6 +224,15 @@ pub fn build(b: *std.Build) void {
     const storage_steps = b.option(u64, "storage_steps", "Steps of each random history of the storage's simulator (default 300)") orelse 300;
     run_storage_sim.addArgs(&.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{@max(seeds, 32)}), b.fmt("{d}", .{storage_steps}) });
     b.step("storage-sim", "Run the storage's simulator: every call struck by every crash and a full volume, random histories, and every planted fault caught").dependOn(&run_storage_sim.step);
+
+    // The helper world's simulator: random histories with faults, each settled within its
+    // number of steps and probed when it had no fault, then every planted fault caught.
+    const helper_sim_exe = b.addExecutable(.{ .name = "helper-sim", .root_module = moduleOf(made, "helper_sim") });
+    const run_helper_sim = b.addRunArtifact(helper_sim_exe);
+    const helper_seeds = b.option(u64, "helper_seeds", "Seeds of the helper world's simulator (default 300)") orelse 300;
+    const helper_steps = b.option(u64, "helper_steps", "Steps of each history of the helper world's simulator (default 400)") orelse 400;
+    run_helper_sim.addArgs(&.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{helper_seeds}), b.fmt("{d}", .{helper_steps}) });
+    b.step("helper-sim", "Run the helper world's simulator: random histories, settles, probes and planted faults").dependOn(&run_helper_sim.step);
 
     // `silo-engine`, the engine's program.
     const engine_exe = b.addExecutable(.{ .name = "silo-engine", .root_module = moduleOf(made, "main_engine") });
