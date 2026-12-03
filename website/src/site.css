@@ -32,6 +32,7 @@
   --opinion: #5a4fc4;
   --opinion-ink: #4a3fae;
   --opinion-wash: #eeecfb;
+  --serif: "IBM Plex Serif", "Plex Serif Fallback", Georgia, serif;
   --sans: "IBM Plex Sans", "Plex Sans Fallback", Arial, sans-serif;
   --mono: "IBM Plex Mono", "Plex Mono Fallback", ui-monospace, monospace;
   /* One left and right inset for every row: header, sections, footer. */

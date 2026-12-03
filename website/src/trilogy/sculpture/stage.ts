@@ -1214,6 +1214,8 @@ export function createSculptureStage(
       fieldDirty = false;
     }
     painter.begin(pal, k, viewScale);
+    // On a phone-sized poster, labels that would render under 7 px are left out rather than drawn as specks.
+    painter.minTextPx = last.poster && !options.exportMode ? 7 : 0;
 
     if (transition && !options.exportMode && !reduced) {
       const u = trProgress(transition);

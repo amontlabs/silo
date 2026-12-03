@@ -1,5 +1,5 @@
 // Planar spatial architecture map (OUTSIDE · YOUR MAC -> INSIDE · ISOLATED VMs -> THE BOUNDARY -> WORLD)
-// plus Verification bedrock and inline contextual part inspector directly underneath.
+// plus the Checked in code row and an inline part inspector directly underneath.
 import type { KeyboardEvent } from 'react';
 import { MAP_ROLES } from './map';
 import { featureBadge, featurePip, partInspectorFeatures } from './plan';
@@ -76,11 +76,6 @@ export function MapView({
               <span className="ws-leg"><i className="ws-leg-dot plan" />Full vision</span>
               <span className="ws-leg"><i className="ws-leg-tick" />Validated</span>
             </div>
-            <div className="ws-map-legend">
-              <span className="ws-leg"><i className="ws-leg-rail fact" />Fact</span>
-              <span className="ws-leg"><i className="ws-leg-rail report" />Report</span>
-              <span className="ws-leg"><i className="ws-leg-opinion" />Opinion</span>
-            </div>
           </div>
 
           <svg className="ws-map-svg" viewBox="0 0 980 464" role="img" aria-label="Silo spatial architecture map">
@@ -92,20 +87,20 @@ export function MapView({
 
             {/* OUTSIDE · YOUR MAC: the calm field of points Silo's own parts sit on */}
             <rect className="z-field" x="10" y="44" width="392" height="348" />
-            <text className="z-tag" x="24" y="30">outside · your Mac</text>
+            <text className="z-tag" x="24" y="30">your Mac</text>
 
             {/* INSIDE: one membrane, doubled once Silo holds it */}
             <rect className="z-vm-2" x="414" y="44" width="234" height="314" rx="40" />
             <rect className="z-vm" x="420" y="50" width="222" height="302" rx="34" />
-            <text className="z-tag" x="531" y="30" textAnchor="middle">inside · computers</text>
+            <text className="z-tag" x="531" y="30" textAnchor="middle">computers</text>
 
             {/* THE BOUNDARY: two rails; Silo's control sits on them where calls cross */}
             <path className="z-rail" d="M664 44 V358" />
             <path className="z-rail" d="M818 44 V358" />
-            <text className="z-tag z-tag-hot" x="741" y="30" textAnchor="middle">the boundary</text>
+            <text className="z-tag z-tag-hot" x="741" y="30" textAnchor="middle">boundary</text>
 
             {/* WORLD */}
-            <text className="z-tag" x="834" y="30">world</text>
+            <text className="z-tag" x="834" y="30">internet</text>
             <rect className="ext-box" x="834" y="64" width="136" height="46" rx="3" />
             <text className="ext-t" x="844" y="84">Model providers</text>
             <text className="ext-s" x="844" y="100">Claude · OpenAI</text>
@@ -138,13 +133,13 @@ export function MapView({
             <path className="w-line" d="M806 87 H830" /><polygon className="w-arr" points="834,87 827,83 827,91" />
             <path className="w-line" d="M806 172 H830" /><polygon className="w-arr" points="834,172 827,168 827,176" />
             {/* facts: seen at the boundary, solid, into the record */}
-            <path className="w-fact" d="M718 226 V370 H392 V258 H386" /><polygon className="w-arr-fact" points="382,258 389,254 389,262" />
-            <text className="w-lbl w-lbl-fact" x="710" y="362" textAnchor="end">facts</text>
+            <path className="w-fact" d="M700 226 V374 H392 V258 H386" /><polygon className="w-arr-fact" points="382,258 389,254 389,262" />
+            <text className="w-lbl w-lbl-fact" x="546" y="369" textAnchor="middle">facts</text>
             {/* reports: told from inside, dotted, unverified */}
             <path className="w-report" d="M430 186 H404 V240 H388" /><polygon className="w-arr" points="384,240 391,236 391,244" />
             <text className="w-lbl" x="398" y="182" textAnchor="end">reports</text>
-            <path className="w-line" d="M336 364 V382 H752 V230" /><polygon className="w-arr" points="752,226 748,233 756,233" />
-            <text className="w-lbl" x="759" y="300">enforces</text>
+            <path className="w-line" d="M299 364 V390 H790 V230" /><polygon className="w-arr" points="790,226 786,233 794,233" />
+            <text className="w-lbl" x="782" y="300" textAnchor="end">enforces</text>
             <path className="w-line" d="M216 258 H196" /><polygon className="w-arr" points="192,258 199,254 199,262" />
             <path className="w-line" d="M299 294 V306" /><polygon className="w-arr" points="299,310 295,303 303,303" />
             {/* opinions: kept apart, they reach only precautions and bypass the engine */}
@@ -243,7 +238,7 @@ export function MapView({
             {/* BOTTOM BEDROCK: VERIFICATION */}
             <g className="ws-node is-check" data-part="checking" role="button" tabIndex={0} aria-label="Open Technical view to inspect validated guarantees" onClick={onOpenTechnical} onKeyDown={(e) => onNodeKey(e, onOpenTechnical)}>
               <rect className="nbox" x="10" y="404" width="960" height="50" rx="3" />
-              <text className="n-title" x="26" y="434">Verification bedrock</text>
+              <text className="n-title" x="26" y="434">Checked in code</text>
               <text className="n-role" x="192" y="434">TLA+ models · Zig fault simulator · OOM &amp; fuzz · Hostile tests</text>
               <rect className="n-bar-bg" x="622" y="427" width="110" height="5" rx="2.5" />
               {valWidth > 0 ? <rect className="n-bar-ok" x="622" y="427" width={valWidth} height="5" rx="2.5" /> : null}

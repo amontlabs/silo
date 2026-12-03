@@ -90,10 +90,7 @@
   gap: 12px 16px;
 }
 .ws-h1 {
-  font-family: var(--sans);
-  font-weight: 500;
-  font-size: 30px;
-  line-height: 1.12;
+  font: italic 400 32px/1.1 var(--serif);
   letter-spacing: -0.02em;
   color: var(--ink);
 }
@@ -305,9 +302,6 @@ textarea.ws-field { resize: vertical; font-family: var(--sans); line-height: 1.4
 .ws-leg-dot.next { border: 1.5px solid var(--ink); }
 .ws-leg-dot.plan { border: 1.5px dashed var(--muted); }
 .ws-leg-tick { width: 10px; height: 8px; flex: none; background: var(--ok); mask: var(--icon-check) center / contain no-repeat; }
-.ws-leg-rail { width: 18px; height: 0; flex: none; border-top: 1.5px solid var(--ink); }
-.ws-leg-rail.report { border-top: 2px dotted var(--muted); }
-.ws-leg-opinion { width: 8px; height: 8px; flex: none; margin: 0 2px; border: 1.5px solid var(--opinion); transform: rotate(45deg); }
 
 .ws-map-svg { width: 100%; height: auto; display: block; }
 .ws-map-svg .z-dot { fill: var(--ink); opacity: 0.22; }
@@ -377,7 +371,7 @@ textarea.ws-field { resize: vertical; font-family: var(--sans); line-height: 1.4
   gap: 8px 14px;
   margin-bottom: 10px;
 }
-.ws-insp-title { font-family: var(--sans); font-weight: 500; font-size: 20px; line-height: 1.2; }
+.ws-insp-title { font: italic 400 21px/1.2 var(--serif); }
 .ws-insp-line { font-size: 13px; color: var(--muted); margin-top: 3px; max-width: 58ch; }
 .ws-insp-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .ws-insp-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
@@ -500,7 +494,7 @@ textarea.ws-field { resize: vertical; font-family: var(--sans); line-height: 1.4
 }
 .ws-pillar.has-built { border-color: color-mix(in srgb, var(--ink) 40%, var(--line)); }
 .ws-p-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-.ws-p-title { font-family: var(--sans); font-weight: 500; font-size: 19px; line-height: 1.2; color: var(--ink); }
+.ws-p-title { font: italic 400 20px/1.2 var(--serif); color: var(--ink); }
 .ws-p-count { font-family: var(--mono); font-size: 11px; color: var(--muted); white-space: nowrap; }
 .ws-p-count.is-hot { color: var(--ink); font-weight: 600; }
 .ws-p-desc { font-size: 12.8px; color: var(--muted); margin-top: 4px; line-height: 1.45; }
@@ -589,7 +583,7 @@ textarea.ws-field { resize: vertical; font-family: var(--sans); line-height: 1.4
   border-bottom: 1px solid var(--line);
 }
 .ws-sec-left { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-.ws-sec-h { font-family: var(--sans); font-weight: 500; font-size: 20px; color: var(--ink); }
+.ws-sec-h { font: italic 400 21px/1.2 var(--serif); color: var(--ink); }
 
 .ws-ledger { border-bottom: 1px solid var(--line); }
 .ws-lrow {

@@ -1,453 +1,403 @@
-// Band 3: the four primitives on one canvas. Each tab asks for one exact scene; the canvas morphs pose
-// to pose from whatever is on screen (the same agents, boundaries and control) in 0.48 s, the outgoing
-// plaques leaving before the incoming ones arrive, then holds the scene.
+// Band 3: the four primitives on one canvas. Choosing a tab fades the scene on screen out where it is,
+// then builds the chosen one (rings drawn on, agents poured in) and plays one calm beat at a time:
+// an event, a ripple where it lands, a rest. Agents never leave their rings between scenes.
 
-import { DEG, TAU, clamp, eIO, lerp, seg } from '../trilogy/sculpture/math';
+import { DEG, clamp, click, eIO, eO, lerp, seg } from '../trilogy/sculpture/math';
 import type { Painter } from '../trilogy/sculpture/paint';
 import { NP } from '../trilogy/sculpture/swarm';
 import { css } from '../trilogy/sculpture/tokens';
-import {
-  Agents,
-  boundary,
-  control,
-  cycle,
-  dots,
-  factNode,
-  field,
-  hold,
-  label,
-  link,
-  opinion,
-  plate,
-  reportNode,
-  stopBar,
-  type Geo,
-} from './marks';
+import { Agents, agentCount, bead, dot, field, hold, label, labelW, link, opinion, rail, ring, ripple, spine, stopBar, type Geo, type Tick } from './marks';
 import type { BandFrame, BandHandle } from './runtime';
 import { mountBand } from './runtime';
 
 export const PRIMITIVES = ['computers', 'outside record', 'boundary & secrets', 'rewind & forks'] as const;
 
-interface Ring extends Geo {
+/** Seconds the scene on screen takes to fade before the next one builds. */
+const FADE = 0.3;
+/** Each scene's loop after it has built, and the moment held under reduced motion. */
+const SCENES = [
+  { build: 2.2, period: 6, key: 3.6 },
+  { build: 2.6, period: 7, key: 6.4 },
+  { build: 1.4, period: 9, key: 2.6 },
+  { build: 1.2, period: 9, key: 4.6 },
+] as const;
+
+const A = new Agents(23);
+
+interface Ctx {
+  P: Painter;
+  f: BandFrame;
+  /** Seconds since this scene began to build. */
+  s: number;
+  /** Phase of the loop after building: seconds into the current beat cycle, or -1 while building. */
+  loop: number;
   a: number;
-}
-interface Pose {
-  x: Float32Array;
-  y: Float32Array;
-  size: Float32Array;
-  hot: Float32Array;
-  A: Ring;
-  B: Ring;
-  ctrl: { x: number; y: number; a: number };
-}
-const newPose = (): Pose => ({
-  x: new Float32Array(NP),
-  y: new Float32Array(NP),
-  size: new Float32Array(NP),
-  hot: new Float32Array(NP),
-  A: { x: 0, y: 0, R: 0, a: 0 },
-  B: { x: 0, y: 0, R: 0, a: 0 },
-  ctrl: { x: 0, y: 0, a: 0 },
-});
-const lerpRing = (a: Ring, b: Ring, u: number): Ring => ({ x: lerp(a.x, b.x, u), y: lerp(a.y, b.y, u), R: lerp(a.R, b.R, u), a: lerp(a.a, b.a, u) });
-
-interface Scene {
-  A: Ring;
-  B: Ring;
-  ctrl: { x: number; y: number; a: number };
-  /** Agents in B: [from, NP). NP means none. */
-  split: number;
+  narrow: boolean;
 }
 
-const CK = [-145, -110, -75].map((d) => d * DEG);
-const CK_SEL = 1;
-const NOW = -38 * DEG;
+const grow = (s: number, t0: number, d = 0.6) => eO(seg(s, t0, t0 + d));
 
-/** Where everything of scene k sits in a w x h canvas. */
-function sceneGeo(k: number, w: number, h: number): Scene {
-  const narrow = w < 600;
-  if (k === 0) {
-    const R = narrow ? Math.min(h * 0.25, w * 0.18) : Math.min(h * 0.32, w * 0.14);
-    const y = narrow ? h * 0.42 : h * 0.44;
-    const A = { x: w * (narrow ? 0.26 : 0.3), y, R, a: 1 };
-    const B = { x: w * (narrow ? 0.74 : 0.7), y, R, a: 1 };
-    return { A, B, ctrl: { x: w / 2, y, a: 1 }, split: NP / 2 };
-  }
-  if (k === 1) {
-    const A = narrow ? { x: 60, y: 62, R: 42, a: 1 } : { x: w * 0.18, y: h * 0.5, R: Math.min(h * 0.34, w * 0.13), a: 1 };
-    const ctrl = narrow ? { x: A.x + A.R + 34, y: A.y, a: 1 } : { x: A.x + A.R + 40, y: A.y - 0.55 * A.R, a: 1 };
-    return { A, B: { ...A, R: A.R * 0.4, a: 0 }, ctrl, split: NP };
-  }
-  if (k === 2) {
-    const A = narrow ? { x: 76, y: h * 0.52, R: 60, a: 1 } : { x: w * 0.18, y: h * 0.5, R: Math.min(h * 0.34, w * 0.13), a: 1 };
-    return { A, B: { ...A, R: A.R * 0.4, a: 0 }, ctrl: { x: A.x + A.R + (narrow ? 28 : 40), y: A.y, a: 1 }, split: NP };
-  }
-  const A = narrow ? { x: w * 0.34, y: h * 0.6, R: Math.min(h * 0.24, 76), a: 1 } : { x: w * 0.3, y: h * 0.58, R: Math.min(h * 0.32, w * 0.13), a: 1 };
-  const B = narrow ? { x: w * 0.78, y: h * 0.62, R: 46, a: 1 } : { x: w * 0.64, y: h * 0.6, R: A.R * 0.62, a: 1 };
-  const c = { x: A.x + Math.cos(CK[CK_SEL]) * (A.R + 30), y: A.y + Math.sin(CK[CK_SEL]) * (A.R + 30), a: 1 };
-  return { A, B, ctrl: c, split: 250 };
+/** The agents of a computer, poured in from start (count scaled to the ring). */
+function swarm(c: Ctx, g: Geo, from: number, pour: number, phase = 0, freeze = 0) {
+  const n = Math.min(agentCount(g.R), NP - from);
+  A.place(g, c.f.t - freeze, from, n, { phase });
+  A.draw(c.P, from, n, c.a * clamp(pour), clamp(pour));
+  return n;
 }
+
+// ---------- 01 · two peer computers from one recipe ----------
+function computers(c: Ctx) {
+  const { P, f, s, a, narrow } = c;
+  const pal = P.pal;
+  const { w, h } = f;
+  const R = narrow ? Math.min(h * 0.17, w * 0.15) : Math.min(h * 0.27, w * 0.12);
+  const As: Geo = narrow ? { x: w * 0.34, y: h * 0.3, R } : { x: w * 0.33, y: h * 0.42, R };
+  const Bs: Geo = narrow ? { x: w * 0.66, y: h * 0.62, R } : { x: w * 0.67, y: h * 0.42, R };
+  const rc = narrow ? { x: w * 0.3, y: h * 0.84 } : { x: w * 0.5, y: h * 0.82 };
+  field(P, w, h, w / 2, h * 0.45, narrow ? w : w * 0.5, a * grow(s, 1.2), [As, Bs]);
+  // the recipe: a name and three lines of plain text
+  label(P, 'recipe', rc.x, rc.y - 14, a * grow(s, 0, 0.4), { align: 'center', color: pal.ink });
+  P.stroke(pal.ink, a * 0.6 * grow(s, 0.1, 0.4), P.HW);
+  [28, 20, 24].forEach((len, j) => P.line(rc.x - len / 2, rc.y + 2 + j * 6, rc.x + len / 2, rc.y + 2 + j * 6));
+  P.ctx.globalAlpha = 1;
+  // a plain line from the recipe up to each computer
+  for (const g of [As, Bs]) {
+    const ang = Math.atan2(rc.y - g.y, rc.x - g.x);
+    link(P, rc.x, rc.y - 26, g.x + Math.cos(ang) * (g.R + 10), g.y + Math.sin(ang) * (g.R + 10), a, 'wire', eIO(seg(s, 0.4, 1.0)));
+  }
+  const sweep = eIO(seg(s, 0.9, 1.6));
+  ring(P, As, a, { dbl: true, sweep });
+  ring(P, Bs, a, { dbl: true, sweep });
+  const pour = seg(s, 1.3, 2.1);
+  swarm(c, As, 0, pour);
+  swarm(c, Bs, NP / 2, pour, 1.7);
+  label(P, 'macOS', As.x, As.y + As.R + 22, a * grow(s, 1.5), { align: 'center', color: pal.ink });
+  label(P, 'Linux', Bs.x, Bs.y + Bs.R + 22, a * grow(s, 1.5), { align: 'center', color: pal.ink });
+  // each computer has its own rules on its own rail, outside it
+  const ra = a * grow(s, 1.8, 0.4);
+  const ra0 = { x: As.x - As.R - 34, y: As.y };
+  const rb0 = { x: Bs.x + Bs.R + 34, y: Bs.y };
+  for (const r of [ra0, rb0]) {
+    rail(P, r.x, r.y, ra);
+    bead(P, r.x, r.y, ra);
+    label(P, 'rules', r.x, r.y + 18, ra, { align: 'center', color: pal.accentInk });
+  }
+  // the beat: a call leaves one computer and meets that computer's own rules
+  if (c.loop < 0) return;
+  const k = Math.floor((c.s - SCENES[0].build) / SCENES[0].period) % 2;
+  const u = c.loop / SCENES[0].period;
+  const g = k === 0 ? As : Bs;
+  const r = k === 0 ? ra0 : rb0;
+  const go = eIO(seg(u, 0.05, 0.25));
+  if (u > 0.05 && u < 0.28) dot(P, lerp(g.x, r.x, go), g.y, a);
+  ripple(P, r.x, r.y, seg(u, 0.25, 0.42), 5, 18, pal.accent, a);
+}
+
+// ---------- 02 · claims against facts ----------
+function record(c: Ctx) {
+  const { P, f, s, a, narrow } = c;
+  const pal = P.pal;
+  const { w, h } = f;
+  const g: Geo = narrow ? { x: w * 0.26, y: h * 0.4, R: Math.min(h * 0.2, w * 0.2) } : { x: w * 0.2, y: h * 0.5, R: h * 0.3 };
+  field(P, w, h, narrow ? w * 0.5 : w * 0.55, g.y, narrow ? w : w * 0.5, a * grow(s, 0.4), [g]);
+  ring(P, g, a, { dbl: true, sweep: eIO(seg(s, 0, 0.5)) });
+  swarm(c, g, 0, seg(s, 0.2, 0.8));
+  const rr = { x: g.x - g.R - 34, y: g.y };
+  if (!narrow) {
+    rail(P, rr.x, rr.y, a * grow(s, 0.4));
+    bead(P, rr.x, rr.y, a * grow(s, 0.4));
+    label(P, 'rules', rr.x, rr.y + 18, a * grow(s, 0.4), { align: 'center', color: pal.accentInk });
+  }
+  // the outside record: facts the agent's work wrote, in order; once written, they never move
+  const names = narrow ? ['src/auth.ts', 'tests/auth.test.ts', 'api.github.com'] : ['write src/auth.ts', 'write tests/auth.test.ts', 'POST api.github.com'];
+  const sp = narrow ? { x0: w * 0.52, y0: 36, x1: w * 0.52, y1: h - 78 } : { x0: g.x + g.R + 70, y0: g.y, x1: w - 50, y1: g.y };
+  const us = narrow ? [0.22, 0.42, 0.62] : [0.2, 0.48, 0.76];
+  const writeAt = [0.8, 1.5, 2.2];
+  const ticks: Tick[] = us.map((u, j) => ({ u, on: seg(s, writeAt[j] + 0.25, writeAt[j] + 0.4), lit: seg(s, writeAt[j] + 0.25, writeAt[j] + 0.4) * (1 - seg(s, writeAt[j] + 0.8, writeAt[j] + 1.4)) }));
+  // earlier lines, already there
+  for (const u of narrow ? [0.06, 0.12] : [0.05, 0.1]) ticks.push({ u, on: grow(s, 0.3) });
+  spine(P, sp.x0, sp.y0, sp.x1, sp.y1, ticks, f.t, a * grow(s, 0.2), { dir: narrow ? 1 : -1 });
+  label(P, 'outside record', narrow ? sp.x0 : sp.x0, narrow ? sp.y0 - 16 : sp.y0 + 18, a * grow(s, 0.4), {});
+  us.forEach((u, j) => {
+    const px = lerp(sp.x0, sp.x1, u);
+    const py = lerp(sp.y0, sp.y1, u);
+    // each write leaves the computer along a solid line and lands on the spine
+    const t0 = writeAt[j];
+    const m = eIO(seg(s, t0, t0 + 0.3));
+    const from = { x: g.x + g.R * 0.6, y: g.y + (narrow ? (py - g.y) * 0.4 : -g.R * 0.1) };
+    if (s > t0 && s < t0 + 0.32) dot(P, lerp(from.x, px, m), lerp(from.y, py, m), a, 2.8);
+    ripple(P, px, py, seg(s, t0 + 0.3, t0 + 0.8), 3, 14, pal.ink, a);
+    if (narrow) label(P, names[j], px + 22, py, a * grow(s, t0 + 0.3), { color: j === 1 ? pal.ink : pal.muted });
+    else label(P, names[j], px, py - 36, a * grow(s, t0 + 0.3), { align: 'center', color: j === 1 ? pal.ink : pal.muted });
+  });
+  if (c.loop < 0) return;
+  // the beat: a report from inside, then an opinion that it does not match the facts; the report goes, the facts stay
+  const u = c.loop / SCENES[1].period;
+  const probe = { x: g.x + g.R * 0.3, y: g.y + g.R * 0.45 };
+  const rp = narrow ? { x: g.x, y: h - 46 } : { x: lerp(sp.x0, sp.x1, 0.3), y: g.y + g.R * 0.75 };
+  const tk = { x: lerp(sp.x0, sp.x1, us[1]), y: lerp(sp.y0, sp.y1, us[1]) };
+  const dm = narrow ? { x: w * 0.82, y: h - 46 } : { x: lerp(sp.x0, sp.x1, 0.62), y: g.y + g.R * 0.75 };
+  const repA = a * seg(u, 0.05, 0.12) * (1 - seg(u, 0.78, 0.9));
+  P.stroke(pal.ink, a * 0.8, P.HW);
+  P.circle(probe.x, probe.y, 4);
+  P.ctx.globalAlpha = 1;
+  link(P, probe.x + 5, probe.y, rp.x, rp.y, repA, 'report', eIO(seg(u, 0.05, 0.18)));
+  if (repA > 0.01) {
+    P.fill(pal.paper, repA);
+    P.disc(rp.x, rp.y, 4.5);
+    P.stroke(pal.muted, repA, P.HW);
+    P.ctx.setLineDash([1.4, 2.6]);
+    P.circle(rp.x, rp.y, 4.5);
+    P.ctx.setLineDash([]);
+    P.ctx.globalAlpha = 1;
+  }
+  label(P, '"only touched auth.ts"', rp.x, rp.y + 18, repA, { align: 'center' });
+  const opA = a * seg(u, 0.3, 0.38) * (1 - seg(u, 0.78, 0.9));
+  link(P, dm.x - 7, dm.y, rp.x + 7, rp.y, opA, 'opinion', eIO(seg(u, 0.36, 0.46)));
+  link(P, dm.x, dm.y - 7, tk.x, tk.y + (narrow ? 0 : 6), opA, 'opinion', eIO(seg(u, 0.4, 0.5)));
+  opinion(P, dm.x, dm.y, 6, opA);
+  label(P, 'mismatch', dm.x, dm.y + 18, opA, { align: 'center', color: pal.opinionInk });
+}
+
+// ---------- 03 · the boundary, one call at a time ----------
+function boundary(c: Ctx) {
+  const { P, f, s, a, narrow } = c;
+  const pal = P.pal;
+  const { w, h } = f;
+  const g: Geo = narrow ? { x: w / 2, y: h * 0.2, R: Math.min(h * 0.14, 50) } : { x: w * 0.2, y: h * 0.5, R: h * 0.3 };
+  const rb = narrow ? { x: g.x, y: g.y + g.R + 30 } : { x: g.x + g.R + 36, y: g.y };
+  const vault = narrow ? { x: rb.x - 74, y: rb.y } : { x: rb.x, y: g.y - 0.62 * g.R };
+  const hosts = narrow
+    ? [0.16, 0.5, 0.84].map((u) => ({ x: w * u, y: h - 46 }))
+    : [-0.62, 0, 0.62].map((d) => ({ x: w - 70, y: g.y + d * g.R }));
+  const names = ['api.github.com', 'prod deploy', '169.254.169.254'];
+  field(P, w, h, narrow ? w / 2 : w * 0.55, narrow ? h * 0.55 : g.y, narrow ? w : w * 0.55, a * grow(s, 0.4), [g]);
+  ring(P, g, a, { dbl: true, sweep: eIO(seg(s, 0, 0.5)) });
+  swarm(c, g, 0, seg(s, 0.2, 0.8));
+  const la = a * grow(s, 0.5);
+  const start = { x: rb.x + (narrow ? 0 : 20), y: rb.y + (narrow ? 20 : 0) };
+  hosts.forEach((hp, j) => {
+    link(P, start.x, start.y, hp.x - (narrow ? 0 : 8), hp.y - (narrow ? 8 : 0), la, 'wire', eIO(seg(s, 0.6, 1.2)));
+    P.stroke(pal.ink, la * 0.85, P.HW);
+    P.circle(hp.x, hp.y, 7);
+    P.ctx.globalAlpha = 1;
+    if (narrow) label(P, names[j], hp.x, hp.y + 20, la, { align: 'center', color: pal.ink });
+    else label(P, names[j], hp.x + 7, hp.y - 18, la, { align: 'right', color: pal.ink });
+  });
+  link(P, narrow ? g.x : g.x + g.R + 8, narrow ? g.y + g.R + 8 : g.y, narrow ? rb.x : rb.x - 20, narrow ? rb.y - 20 : rb.y, la, 'wire');
+  rail(P, rb.x, rb.y, la, narrow);
+  bead(P, rb.x, rb.y, la);
+  label(P, 'rules', narrow ? rb.x + 18 : rb.x, narrow ? rb.y : rb.y + 18, la, { align: narrow ? 'left' : 'center', color: pal.accentInk });
+  P.fill(pal.paper, la);
+  P.ctx.fillRect(vault.x - 10, vault.y - 10, 20, 20);
+  P.stroke(pal.ink, la * 0.9, P.HW);
+  P.ctx.strokeRect(vault.x - 10, vault.y - 10, 20, 20);
+  P.ctx.globalAlpha = 1;
+  label(P, 'vault', narrow ? vault.x : vault.x + 18, narrow ? vault.y + 20 : vault.y, la, { align: narrow ? 'center' : 'left' });
+  const lane = (j: number, u: number) => ({ x: lerp(start.x, hosts[j].x, u), y: lerp(start.y, hosts[j].y, u) });
+  const inside = { x: narrow ? g.x : g.x + g.R * 0.35, y: narrow ? g.y + g.R * 0.35 : g.y };
+  if (c.loop < 0) return;
+  const u = c.loop / SCENES[2].period;
+  // 1 · the call to the API meets the rules; the vault sends the key as a bead; it is swapped in on the wire
+  {
+    const toRules = eIO(seg(u, 0.02, 0.1));
+    if (u > 0.02 && u < 0.11) dot(P, lerp(inside.x, rb.x, toRules), lerp(inside.y, rb.y, toRules), a);
+    ripple(P, rb.x, rb.y, seg(u, 0.1, 0.18), 5, 18, pal.accent, a);
+    const drop = eIO(seg(u, 0.1, 0.16));
+    if (u > 0.1 && u < 0.165) bead(P, lerp(vault.x, rb.x, drop), lerp(vault.y, rb.y, drop), a, 4);
+    const out = eIO(seg(u, 0.2, 0.3));
+    if (u > 0.18 && u < 0.31) bead(P, lane(0, out).x, lane(0, out).y, a, 4);
+    ripple(P, hosts[0].x, hosts[0].y, seg(u, 0.3, 0.38), 7, 22, pal.accent, a);
+    const fa = a * seg(u, 0.12, 0.15) * (1 - seg(u, 0.32, 0.36));
+    const mid = lane(0, narrow ? 0.42 : 0.35);
+    const fx = narrow ? mid.x - 12 - labelW(P, 'silo_ref_9f2a') : mid.x - labelW(P, 'silo_ref_9f2a') / 2;
+    if (fa > 0.01) P.flipText('silo_ref_9f2a', 'sk_live_••94a', fx, mid.y - (narrow ? 0 : 26), c.f.t - (u - 0.16) * SCENES[2].period, c.f.t, { alpha: fa, size: 12, from: pal.muted, to: pal.accentInk });
+  }
+  // 2 · the deploy waits for you; an opinion's line arrives and can only hold it
+  {
+    const hp = lane(1, narrow ? 0.45 : 0.5);
+    const go = eIO(seg(u, 0.4, 0.48));
+    if (u > 0.4 && u < 0.49) dot(P, lerp(rb.x, hp.x, go), lerp(rb.y, hp.y, go), a);
+    const ha = a * seg(u, 0.48, 0.5) * (1 - seg(u, 0.66, 0.7));
+    hold(P, hp.x, hp.y, ha, seg(u, 0.48, 0.54));
+    label(P, 'hold', narrow ? hp.x - 18 : hp.x, narrow ? hp.y : hp.y - 22, ha, { align: narrow ? 'right' : 'center', color: pal.warnInk });
+    const op = narrow ? { x: hp.x + 46, y: hp.y - 34 } : { x: lane(0, 0.72).x - 30, y: g.y - 0.2 * g.R };
+    const oa = ha * seg(u, 0.5, 0.53);
+    opinion(P, op.x, op.y, 6, oa);
+    label(P, 'opinion', op.x, op.y - 16, oa, { align: 'center', color: pal.opinionInk });
+    link(P, op.x - 4, op.y + 4, hp.x + 8, hp.y - 8, oa, 'opinion', eIO(seg(u, 0.52, 0.58)));
+  }
+  // 3 · a call to the cloud metadata address stops at the rules and goes back in
+  {
+    const stop = lane(2, narrow ? 0.12 : 0.08);
+    const ang = Math.atan2(hosts[2].y - start.y, hosts[2].x - start.x);
+    const go = eIO(seg(u, 0.72, 0.8));
+    const back = eIO(seg(u, 0.8, 0.88));
+    if (u > 0.72 && u < 0.88) {
+      const p = { x: lerp(inside.x, stop.x, go), y: lerp(inside.y, stop.y, go) };
+      dot(P, lerp(p.x, inside.x, back), lerp(p.y, inside.y, back), a);
+    }
+    const da = a * seg(u, 0.79, 0.81) * (1 - seg(u, 0.96, 1));
+    stopBar(P, stop.x, stop.y, ang, da);
+    label(P, 'deny', narrow ? stop.x + 14 : stop.x + 12, narrow ? stop.y - 6 : stop.y + 16, da, { color: pal.bad });
+  }
+}
+
+// ---------- 04 · a fault, a checkpoint first, the rewind, then a fork from ck-02 ----------
+const CK = -125 * DEG;
+const NOW = -55 * DEG;
+function rewind(c: Ctx) {
+  const { P, f, s, a, narrow } = c;
+  const pal = P.pal;
+  const { w, h } = f;
+  const g: Geo = narrow ? { x: w * 0.36, y: h * 0.56, R: Math.min(h * 0.22, w * 0.2) } : { x: w * 0.3, y: h * 0.56, R: h * 0.3 };
+  const fork: Geo = narrow ? { x: w * 0.78, y: h * 0.62, R: g.R * 0.62 } : { x: w * 0.66, y: h * 0.52, R: g.R * 0.66 };
+  field(P, w, h, w * 0.5, g.y, narrow ? w : w * 0.5, a * grow(s, 0.4), [g, fork]);
+  ring(P, g, a, { dbl: true, sweep: eIO(seg(s, 0, 0.5)) });
+  const rr = narrow ? { x: g.x, y: g.y + g.R + 26 } : { x: g.x - g.R - 34, y: g.y };
+  rail(P, rr.x, rr.y, a * grow(s, 0.4), false);
+  bead(P, rr.x, rr.y, a * grow(s, 0.4));
+  label(P, 'rules', narrow ? rr.x + 30 : rr.x, narrow ? rr.y : rr.y + 18, a * grow(s, 0.4), { align: narrow ? 'left' : 'center', color: pal.accentInk });
+  const rim = (ang: number, d: number) => ({ x: g.x + Math.cos(ang) * (g.R + d), y: g.y + Math.sin(ang) * (g.R + d) });
+  const ckA = a * grow(s, 0.6);
+  const c0 = rim(CK, 4);
+  const c1 = rim(CK, 18);
+  P.stroke(pal.ink, ckA, P.BW);
+  P.line(c0.x, c0.y, c1.x, c1.y);
+  P.ctx.globalAlpha = 1;
+  const cl = rim(CK, 34);
+  label(P, 'ck-02', cl.x, cl.y, ckA, { align: 'center' });
+  const loop = c.loop < 0 ? -1 : c.loop / SCENES[3].period;
+  const u = loop < 0 ? 0 : loop;
+  // 1 · a fault spreads through part of the swarm
+  const n = agentCount(g.R);
+  const pour = seg(s, 0.2, 0.8);
+  A.place(g, f.t, 0, n);
+  A.draw(P, 0, n, a * pour, pour);
+  const fault = loop < 0 ? 0 : seg(u, 0.02, 0.16) * (1 - seg(u, 0.34, 0.46));
+  if (fault > 0.01) {
+    const fx = g.x + g.R * 0.25;
+    const fy = g.y + g.R * 0.15;
+    const reach = g.R * lerp(0.15, 0.6, eO(seg(u, 0.02, 0.16)));
+    const cx = P.ctx;
+    cx.beginPath();
+    for (let i = 0; i < n; i++) {
+      if (Math.hypot(A.x[i] - fx, A.y[i] - fy) > reach) continue;
+      const r = 1.35 * A.seeds.sn[i];
+      cx.moveTo(A.x[i] + r, A.y[i]);
+      cx.arc(A.x[i], A.y[i], r, 0, Math.PI * 2);
+    }
+    cx.fillStyle = css(pal.bad);
+    cx.globalAlpha = clamp(a * fault);
+    cx.fill();
+    cx.globalAlpha = 1;
+  }
+  // 2 · every rewind first saves where it is: a new checkpoint at now
+  const saved = loop < 0 ? 0 : seg(u, 0.18, 0.22) * (1 - seg(u, 0.92, 0.98));
+  if (saved > 0.01) {
+    const n0 = rim(NOW, 4);
+    const n1 = rim(NOW, 4 + 14 * click(seg(u, 0.18, 0.22)));
+    P.stroke(pal.ink, a * saved, P.BW);
+    P.line(n0.x, n0.y, n1.x, n1.y);
+    P.ctx.globalAlpha = 1;
+    const nl = rim(NOW, 32);
+    label(P, 'now', nl.x, nl.y, a * saved, { align: 'center' });
+    ripple(P, rim(NOW, 11).x, rim(NOW, 11).y, seg(u, 0.2, 0.3), 3, 14, pal.ink, a);
+  }
+  // 3 · the rewind sweeps back to ck-02, outside, and clears the fault
+  const sweep = loop < 0 ? 0 : eIO(seg(u, 0.24, 0.4));
+  const sa = a * (1 - seg(u, 0.5, 0.6));
+  if (sweep > 0 && sa > 0.01) {
+    P.stroke(pal.accent, sa, P.BW);
+    P.ctx.lineCap = 'round';
+    P.ctx.beginPath();
+    P.ctx.arc(g.x, g.y, g.R + 11, lerp(NOW, CK, sweep), NOW);
+    P.ctx.stroke();
+    P.ctx.lineCap = 'butt';
+    P.ctx.globalAlpha = 1;
+  }
+  ripple(P, rim(CK, 11).x, rim(CK, 11).y, seg(u, 0.4, 0.5), 4, 16, pal.accent, a);
+  // 4 · a fork grows from ck-02: a copy of the computer, then its agents swim on their own
+  const fg = loop < 0 ? 0 : eIO(seg(u, 0.48, 0.62)) * (1 - seg(u, 0.92, 0.99));
+  if (fg > 0.01) {
+    const from = rim(CK, 18);
+    // a curve over the ring, clear of the now tick, drawn on from ck-02
+    const to = { x: fork.x, y: fork.y - fork.R - 10 };
+    const cp = { x: (from.x + to.x) / 2, y: Math.min(from.y, to.y) - (narrow ? 78 : 80) };
+    const drawn = eIO(seg(u, 0.48, 0.56));
+    P.stroke(pal.ink, a * fg * 0.42, P.HW);
+    P.ctx.beginPath();
+    for (let j = 0; j <= 40 * drawn; j++) {
+      const q = j / 40;
+      const x = (1 - q) * (1 - q) * from.x + 2 * q * (1 - q) * cp.x + q * q * to.x;
+      const y = (1 - q) * (1 - q) * from.y + 2 * q * (1 - q) * cp.y + q * q * to.y;
+      if (j === 0) P.ctx.moveTo(x, y);
+      else P.ctx.lineTo(x, y);
+    }
+    P.ctx.stroke();
+    P.ctx.globalAlpha = 1;
+    const fr: Geo = { x: fork.x, y: fork.y, R: fork.R };
+    ring(P, fr, a * fg, { dbl: true, sweep: eIO(seg(u, 0.52, 0.62)) });
+    const fn = Math.min(agentCount(fork.R), NP - n);
+    // starts as the computer at ck-02, scaled into the fork, then drifts apart
+    A.place(fr, f.t, n, fn, { phase: 1.7 });
+    const apart = eIO(seg(u, 0.62, 0.86));
+    const k = fork.R / g.R;
+    for (let i = 0; i < fn; i++) {
+      A.x[n + i] = lerp(fork.x + (A.x[i] - g.x) * k, A.x[n + i], apart);
+      A.y[n + i] = lerp(fork.y + (A.y[i] - g.y) * k, A.y[n + i], apart);
+    }
+    A.draw(P, n, fn, a * fg, fg);
+    const fb = narrow ? { x: fork.x, y: fork.y + fork.R + 44 } : { x: fork.x + fork.R + 30, y: fork.y };
+    rail(P, fb.x, fb.y, a * fg);
+    bead(P, fb.x, fb.y, a * fg);
+    label(P, 'fork', fork.x, fork.y + fork.R + 22, a * fg, { align: 'center', color: pal.ink });
+  }
+}
+
+const DRAW = [computers, record, boundary, rewind];
 
 class PrimitivesScene {
-  private readonly agents = new Agents(23);
-  private target = 0;
-  private morph: { from: Pose; fromState: number; fromA: number; start: number; dur: number } | null = null;
-  private readonly shown = newPose();
-  private readonly live = newPose();
-  private drawn = false;
+  private active = 0;
+  private prev = -1;
+  private startedAt = Number.NaN;
+  private prevStartedAt = Number.NaN;
   private lastNow = 0;
-  private reduced = false;
 
   setState(k: number) {
     const next = clamp(Math.round(k), 0, PRIMITIVES.length - 1);
-    if (next === this.target) return;
-    const m = this.morph;
-    const u = m ? (m.dur <= 0 ? 1 : clamp((this.lastNow - m.start) / m.dur)) : 1;
-    const from = newPose();
-    if (this.drawn) {
-      from.x.set(this.shown.x);
-      from.y.set(this.shown.y);
-      from.size.set(this.shown.size);
-      from.A = { ...this.shown.A };
-      from.B = { ...this.shown.B };
-      from.ctrl = { ...this.shown.ctrl };
-    }
-    this.morph = this.drawn ? { from, fromState: this.target, fromA: m ? seg(u, 0.42, 1) : 1, start: this.lastNow, dur: this.reduced ? 0 : 0.48 } : null;
-    this.target = next;
+    if (next === this.active) return;
+    this.prev = this.active;
+    this.prevStartedAt = this.startedAt;
+    this.active = next;
+    this.startedAt = this.lastNow;
   }
 
   busy(now: number) {
-    return Boolean(this.morph && now - this.morph.start < this.morph.dur);
-  }
-
-  /** The target scene, live, into this.live. */
-  private compose(k: number, f: BandFrame) {
-    const g = sceneGeo(k, f.w, f.h);
-    const p = this.live;
-    const ag = this.agents;
-    ag.flex.reset(f.t);
-    if (k === 2) {
-      for (let j = 0; j < 3; j++) {
-        const c = cycle(f.t, 3.2, j * 1.07);
-        const knock = Math.sin(Math.PI * seg(c, 0.22, 0.34));
-        if (knock > 0) ag.flex.bulges.push({ a: (j - 1) * 0.3, w: 0.16, amp: 6 * knock });
-      }
-    }
-    ag.place(g.A, f.t, 0, g.split);
-    if (g.split < NP) ag.place(g.B, f.t, g.split, NP, { phase: 1.7, flexed: false });
-    p.x.set(ag.x);
-    p.y.set(ag.y);
-    p.size.fill(1);
-    p.hot.fill(0);
-    if (k === 3) {
-      // before the rewind, agents near a fault turn red; the rewind clears them
-      const c = f.reduced ? 0.6 : cycle(f.t, 4.4);
-      const on = seg(c, 0.04, 0.2) * (1 - seg(c, 0.4, 0.55));
-      const fx = g.A.x + g.A.R * 0.25;
-      const fy = g.A.y + g.A.R * 0.2;
-      for (let i = 0; i < g.split; i++) p.hot[i] = on * (1 - seg(Math.hypot(p.x[i] - fx, p.y[i] - fy), g.A.R * 0.25, g.A.R * 0.6));
-    }
-    p.A = { ...g.A };
-    p.B = { ...g.B };
-    p.ctrl = { ...g.ctrl };
-    return g;
+    return now - this.startedAt < FADE + SCENES[this.active].build + 0.1;
   }
 
   draw(f: BandFrame) {
-    const { P, pal } = f;
     this.lastNow = f.now;
-    this.reduced = f.reduced;
-    const m = this.morph;
-    const u = m ? (m.dur <= 0 ? 1 : clamp((f.now - m.start) / m.dur)) : 1;
-    const e = eIO(u);
-    this.compose(this.target, f);
-    const live = this.live;
-    const cur = this.shown;
-    for (let i = 0; i < NP; i++) {
-      cur.x[i] = m ? lerp(m.from.x[i], live.x[i], e) : live.x[i];
-      cur.y[i] = m ? lerp(m.from.y[i], live.y[i], e) : live.y[i];
-      cur.size[i] = m ? lerp(m.from.size[i], live.size[i], e) : live.size[i];
-      cur.hot[i] = live.hot[i] * (m ? e : 1);
+    if (Number.isNaN(this.startedAt)) this.startedAt = f.now;
+    const narrow = f.w < 600;
+    const since = f.now - this.startedAt;
+    // the scene on screen fades where it is before the next one builds
+    if (this.prev >= 0 && since < FADE && !f.reduced) {
+      const ps = f.now - this.prevStartedAt;
+      this.run(f, this.prev, ps, 1 - since / FADE, narrow);
+      return;
     }
-    cur.A = m ? lerpRing(m.from.A, live.A, e) : { ...live.A };
-    cur.B = m ? lerpRing(m.from.B, live.B, e) : { ...live.B };
-    cur.ctrl = m
-      ? { x: lerp(m.from.ctrl.x, live.ctrl.x, e), y: lerp(m.from.ctrl.y, live.ctrl.y, e), a: lerp(m.from.ctrl.a, live.ctrl.a, e) }
-      : { ...live.ctrl };
-
-    const moats = [cur.A, ...(cur.B.a > 0.05 ? [cur.B] : [])];
-    field(P, 0, 0, f.w, f.h, 1, moats);
-    const inA = m ? seg(u, 0.42, 1) : 1;
-    const outA = m ? m.fromA * (1 - seg(u, 0, 0.32)) : 0;
-    if (m) this.layer(P, f, m.fromState, outA, 'under');
-    this.layer(P, f, this.target, inA, 'under');
-    dots(P, cur.x, cur.y, this.agents.seeds.sn, cur.size, 1);
-    // agents caught in a fault, red
-    const c = P.ctx;
-    c.beginPath();
-    let hot = 0;
-    for (let i = 0; i < NP; i++) {
-      if (cur.hot[i] < 0.05) continue;
-      const r = 1.35 * this.agents.seeds.sn[i];
-      c.moveTo(cur.x[i] + r, cur.y[i]);
-      c.arc(cur.x[i], cur.y[i], r, 0, TAU);
-      hot = Math.max(hot, cur.hot[i]);
-    }
-    if (hot > 0) {
-      c.globalAlpha = clamp(hot);
-      c.fillStyle = css(pal.bad);
-      c.fill();
-      c.globalAlpha = 1;
-    }
-    boundary(P, cur.A, this.agents.flex, cur.A.a, { dbl: 1 });
-    boundary(P, cur.B, null, cur.B.a, { dbl: 1 });
-    if (m) this.layer(P, f, m.fromState, outA, 'over');
-    this.layer(P, f, this.target, inA, 'over');
-    if (cur.ctrl.a > 0.004) {
-      P.fill(pal.accent, cur.ctrl.a);
-      P.disc(cur.ctrl.x, cur.ctrl.y, 5);
-      P.ctx.globalAlpha = 1;
-    }
-    this.drawn = true;
-    if (m && u >= 1) this.morph = null;
+    this.prev = -1;
+    const k = this.active;
+    const s = f.reduced ? SCENES[k].key + 0 : since - (Number.isNaN(this.prevStartedAt) ? 0 : FADE);
+    this.run(f, k, f.reduced ? SCENES[k].key : Math.max(0, s), 1, narrow);
   }
 
-  /** Plaques and lines of scene k at alpha a, around the boundaries now on screen. */
-  private layer(P: Painter, f: BandFrame, k: number, a: number, pass: 'under' | 'over') {
-    if (a <= 0.004) return;
-    const g = sceneGeo(k, f.w, f.h);
-    const A = this.shown.A;
-    const B = this.shown.B;
-    const narrow = f.w < 600;
-    const pal = P.pal;
-    const t = f.reduced ? 12.6 : f.t;
-    if (k === 0) {
-      if (pass === 'under') {
-        // one plain-text recipe proposes both: peers, nothing shared from the host
-        const ry = Math.min(f.h - 16, A.y + A.R + (narrow ? 44 : 50));
-        link(P, A.x + A.R * 0.5, A.y + A.R * 0.87, f.w / 2 - 34, ry, a * 0.9, 'report');
-        link(P, B.x - B.R * 0.5, B.y + B.R * 0.87, f.w / 2 + 34, ry, a * 0.9, 'report');
-        return;
-      }
-      control(P, g.ctrl.x, g.ctrl.y, a, true);
-      label(P, 'rules', g.ctrl.x, g.ctrl.y + 36, a, { align: 'center', color: pal.accentInk });
-      label(P, 'macOS', A.x, A.y + A.R + 20, a, { align: 'center', color: pal.ink });
-      label(P, 'Linux', B.x, B.y + B.R + 20, a, { align: 'center', color: pal.ink });
-      label(P, 'sudo', A.x, A.y - A.R + 18, a, { align: 'center' });
-      label(P, 'sudo', B.x, B.y - B.R + 18, a, { align: 'center' });
-      const ry = Math.min(f.h - 16, A.y + A.R + (narrow ? 44 : 50));
-      plate(P, 'recipe', f.w / 2, ry, a, 'plain', 'center');
-      // a desktop and a simulator in one, Docker and a shell in the other
-      const cy = A.y - A.R * (narrow ? 0.08 : 0.42);
-      P.fill(pal.paper, a);
-      P.ctx.fillRect(A.x - 30, cy - 12, 38, 26);
-      P.stroke(pal.ink, a * 0.85, 1.2);
-      P.ctx.strokeRect(A.x - 30, cy - 12, 38, 26);
-      P.line(A.x - 30, cy - 5, A.x + 8, cy - 5);
-      P.fill(pal.paper, a);
-      P.ctx.fillRect(A.x + 14, cy - 12, 14, 26);
-      P.ctx.strokeRect(A.x + 14, cy - 12, 14, 26);
-      P.ctx.globalAlpha = 1;
-      for (let j = 0; j < 3; j++) {
-        P.fill(pal.paper, a);
-        P.ctx.fillRect(B.x - 30 + j * 13, cy - 6, 11, 11);
-        P.stroke(pal.ink, a * 0.85, 1.2);
-        P.ctx.strokeRect(B.x - 30 + j * 13, cy - 6, 11, 11);
-      }
-      P.ctx.globalAlpha = 1;
-      label(P, '$_', B.x + 18, cy, a, { color: pal.ink });
-      return;
-    }
-    if (k === 1) {
-      const rows = narrow ? [f.h * 0.48, f.h * 0.68, f.h * 0.88] : [g.ctrl.y, A.y + 0.15 * A.R, A.y + 0.75 * A.R];
-      const x0 = narrow ? 16 : g.ctrl.x + 40;
-      const xs0 = narrow ? 92 : x0 + 90;
-      const xEnd = f.w - (narrow ? 16 : 30);
-      const nodeX = (j: number) => lerp(xs0, xEnd, narrow ? [0.06, 0.5, 0.94][j] : [0.12, 0.45, 0.82][j]);
-      if (pass === 'under') {
-        // facts: from the boundary, through the control, into a chain
-        const bx = A.x + Math.cos(-0.55) * A.R;
-        const by = A.y + Math.sin(-0.55) * A.R;
-        if (narrow) {
-          link(P, A.x + A.R, A.y, g.ctrl.x - 20, g.ctrl.y, a, 'fact');
-          link(P, g.ctrl.x + 20, g.ctrl.y, g.ctrl.x + 20, rows[0] - 8, a, 'fact');
-          link(P, g.ctrl.x + 20, rows[0], xs0 - 8, rows[0], a, 'fact');
-        } else {
-          link(P, bx, by, g.ctrl.x - 22, rows[0], a, 'fact');
-          link(P, g.ctrl.x + 22, rows[0], xs0 - 8, rows[0], a, 'fact');
-        }
-        P.stroke(pal.ink, a * 0.5, 1);
-        P.line(nodeX(0), rows[0], nodeX(2), rows[0]);
-        // a report: told from inside, dotted, on a lane of its own
-        const px = A.x + A.R * 0.4;
-        const py = A.y + A.R * 0.2;
-        link(P, px + 6, py, nodeX(0) - 8, rows[1], a, 'report');
-        P.ctx.globalAlpha = 1;
-        return;
-      }
-      control(P, g.ctrl.x, g.ctrl.y, a);
-      const tags: Array<[string, typeof pal.ink]> = [
-        ['facts', pal.ink],
-        ['reports', pal.muted],
-        ['opinions', pal.opinionInk],
-      ];
-      tags.forEach(([s, col], j) => label(P, s, x0, rows[j] + (narrow ? -18 : 0), a, { color: col }));
-      const facts = ['POST api.github.com', 'write src/auth.ts', 'write tests/auth.test.ts'];
-      facts.forEach((s, j) => {
-        factNode(P, nodeX(j), rows[0], a);
-        if (!narrow || j === 2) label(P, s, narrow ? xEnd : nodeX(j), rows[0] - 16, a, { align: narrow ? 'right' : 'center', color: pal.ink });
-      });
-      P.stroke(pal.ink, a * 0.8, 1.2);
-      P.circle(A.x + A.R * 0.4, A.y + A.R * 0.2, 5);
-      P.ctx.globalAlpha = 1;
-      reportNode(P, nodeX(0), rows[1], a);
-      label(P, '"only touched auth.ts"', narrow ? xEnd : nodeX(0) + 14, rows[1] + (narrow ? -18 : 0), a, { align: narrow ? 'right' : 'left' });
-      if (!narrow) label(P, 'unverified', nodeX(1), rows[1], a);
-      opinion(P, nodeX(0), rows[2], 6, a);
-      opinion(P, nodeX(1), rows[2], 6, a);
-      label(P, 'kept apart from the facts', narrow ? xEnd : nodeX(1) + 16, rows[2] + (narrow ? -18 : 0), a, {
-        align: narrow ? 'right' : 'left',
-        color: pal.opinionInk,
-      });
-      return;
-    }
-    if (k === 2) {
-      const cx = g.ctrl.x;
-      const gy = A.y;
-      const xEnd = f.w - (narrow ? 22 : 48);
-      const off = narrow ? Math.min(84, f.h * 0.27) : 0.72 * A.R;
-      const ys = [gy - off, gy, gy + off];
-      const pos = (j: number, u: number) => ({ x: lerp(cx + 22, xEnd - 9, u), y: lerp(gy, ys[j], u) });
-      const vy = narrow ? gy - A.R - 26 : gy - 0.78 * A.R;
-      if (pass === 'under') {
-        ys.forEach((y) => {
-          P.stroke(pal.wire, a * 0.75, 1.1);
-          P.line(cx + 22, gy, xEnd - 9, y);
-          P.stroke(pal.ink, a * 0.85, 1.2);
-          P.circle(xEnd, y, 7);
-        });
-        link(P, cx, vy + 12, cx, gy - 12, a, 'report');
-        P.ctx.globalAlpha = 1;
-        return;
-      }
-      control(P, cx, gy, a);
-      label(P, 'rules', cx, gy + 22, a, { align: 'center', color: pal.accentInk });
-      // the vault, outside; the real key comes down to the rules
-      P.fill(pal.paper, a);
-      P.ctx.fillRect(cx - 11, vy - 11, 22, 22);
-      P.stroke(pal.ink, a * 0.85, 1.2);
-      P.ctx.strokeRect(cx - 11, vy - 11, 22, 22);
-      P.fill(pal.accent, a);
-      P.disc(cx, vy, 3.5);
-      P.ctx.globalAlpha = 1;
-      label(P, 'vault', cx + 20, vy, a);
-      const hosts = ['api.github.com', 'prod deploy', '169.254.169.254'];
-      // on narrow windows the lower two names sit under their hosts, clear of the hold
-      hosts.forEach((s, j) => label(P, s, xEnd + 9, ys[j] + (narrow && j > 0 ? 18 : -17), a, { align: 'right', color: pal.ink }));
-      if (!narrow) plate(P, 'silo_ref_9f2a', A.x - A.R * 0.55, A.y - A.R * 0.36, a, 'plain', 'left');
-      // 1 · the placeholder leaves; at the rules the real key is swapped in for the allowed host
-      {
-        const c = f.reduced ? 0.62 : cycle(t, 3.2);
-        const fade = a * seg(c, 0, 0.05) * (1 - seg(c, 0.88, 0.97));
-        if (c < 0.3) {
-          const u = eIO(seg(c, 0.02, 0.28));
-          P.stroke(pal.ink, fade, 1.2);
-          P.circle(lerp(A.x + A.R * 0.2, cx - 14, u), lerp(gy - A.R * 0.2, gy, u), 4.5);
-        } else {
-          const p = pos(0, eIO(seg(c, 0.32, 0.86)));
-          P.fill(pal.accent, fade);
-          P.disc(p.x, p.y, 4.5);
-        }
-        P.ctx.globalAlpha = 1;
-        const mid = pos(0, 0.5);
-        label(P, 'sk_live_••94a', mid.x, mid.y - 16, a * seg(c, 0.32, 0.4) * (1 - seg(c, 0.88, 0.97)), { align: 'center', color: pal.accentInk });
-      }
-      // 2 · a deploy holds for you; an opinion can only add a hold
-      {
-        const h = pos(1, narrow ? 0.36 : 0.45);
-        hold(P, h.x, h.y, a, t);
-        label(P, 'hold', h.x, h.y - 20, a, { align: 'center', color: pal.warnInk });
-        const ox = h.x + (narrow ? 34 : -44);
-        const oy = h.y + (narrow ? 34 : 54);
-        opinion(P, ox, oy, 6, a);
-        link(P, ox + 4, oy - 6, h.x - 5, h.y + 8, a, 'opinion');
-        if (!narrow) label(P, 'opinion', ox - 12, oy, a, { align: 'right', color: pal.opinionInk });
-      }
-      // 3 · a call to the cloud metadata address stops at the boundary and goes back
-      {
-        const c = f.reduced ? 0.3 : cycle(t, 3.2, 1.6);
-        const stop = pos(2, 0.22);
-        const ang = Math.atan2(ys[2] - gy, xEnd - cx);
-        stopBar(P, stop.x, stop.y, ang, a);
-        label(P, 'deny', stop.x + 14, stop.y + 14, a, { color: pal.bad });
-        const go = eIO(seg(c, 0.05, 0.3));
-        const back = eIO(seg(c, 0.34, 0.62));
-        const start = { x: cx + 26, y: gy + 4 };
-        const hit = pos(2, 0.17);
-        if (c < 0.64) {
-          P.fill(pal.ink, a);
-          P.disc(lerp(lerp(start.x, hit.x, go), start.x, back), lerp(lerp(start.y, hit.y, go), start.y, back), 3.5);
-          P.ctx.globalAlpha = 1;
-        }
-      }
-      return;
-    }
-    // 3 · rewind and forks
-    const ck = (j: number, d: number) => ({ x: A.x + Math.cos(CK[j]) * (A.R + d), y: A.y + Math.sin(CK[j]) * (A.R + d) });
-    if (pass === 'under') {
-      const from = ck(2, 26);
-      P.stroke(pal.ink, a * 0.6, 1.1);
-      P.ctx.beginPath();
-      P.ctx.moveTo(from.x, from.y);
-      P.ctx.quadraticCurveTo(B.x, from.y - 6, B.x, B.y - B.R - 10);
-      P.ctx.stroke();
-      if (!narrow) {
-        const bx = Math.min(f.w - 50, B.x + B.R + 150);
-        const by = B.y + B.R * 0.6;
-        P.stroke(pal.wire, a * 0.8, 1.1);
-        P.ctx.setLineDash([4, 4]);
-        P.ctx.beginPath();
-        P.ctx.moveTo(B.x + B.R + 8, B.y);
-        P.ctx.quadraticCurveTo(bx, B.y - 10, bx, by - 22);
-        P.ctx.stroke();
-        P.circle(bx, by, 20);
-        P.ctx.setLineDash([]);
-      }
-      P.ctx.globalAlpha = 1;
-      return;
-    }
-    CK.forEach((_, j) => {
-      const p0 = ck(j, 8);
-      const p1 = ck(j, 24);
-      P.stroke(j === CK_SEL ? pal.accent : pal.ink, a, j === CK_SEL ? 2.2 : 1.6);
-      P.line(p0.x, p0.y, p1.x, p1.y);
-      if (!narrow || j === CK_SEL) {
-        const lp = ck(j, 44);
-        label(P, `ck-0${j + 1}`, lp.x, lp.y, a, { align: 'center', color: j === CK_SEL ? pal.accentInk : pal.muted });
-      }
-    });
-    const c = f.reduced ? 0.6 : cycle(t, 4.4);
-    const sweep = eIO(seg(c, 0.22, 0.48));
-    const fade = a * (1 - seg(c, 0.8, 0.98));
-    if (sweep > 0) {
-      P.stroke(pal.accent, fade, 2.4);
-      P.ctx.lineCap = 'round';
-      P.ctx.beginPath();
-      P.ctx.arc(A.x, A.y, A.R + 16, lerp(NOW, CK[CK_SEL], sweep), NOW);
-      P.ctx.stroke();
-      P.ctx.lineCap = 'butt';
-      P.ctx.globalAlpha = 1;
-    }
-    const nowP = { x: A.x + Math.cos(NOW) * (A.R + 16), y: A.y + Math.sin(NOW) * (A.R + 16) };
-    P.fill(pal.ink, a);
-    P.disc(nowP.x, nowP.y, 3.5);
-    P.ctx.globalAlpha = 1;
-    label(P, 'rewind', nowP.x + 10, nowP.y - 10, fade * seg(c, 0.22, 0.3), { color: pal.accentInk });
-    label(P, narrow ? 'fork' : 'fork · 0 copied secrets', B.x, B.y + B.R + 20, a, { align: 'center', color: pal.ink });
-    if (!narrow) {
-      const bx = Math.min(f.w - 50, B.x + B.R + 150);
-      label(P, 'bin', bx, B.y + B.R * 0.6 + 34, a, { align: 'center' });
-    }
+  private run(f: BandFrame, k: number, s: number, a: number, narrow: boolean) {
+    const sc = SCENES[k];
+    const loop = s < sc.build ? -1 : (s - sc.build) % sc.period;
+    DRAW[k]({ P: f.P, f, s, loop, a, narrow });
   }
 }
 

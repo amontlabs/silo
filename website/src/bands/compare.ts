@@ -1,166 +1,241 @@
-// Band 2: today and with Silo, on one canvas, split by a slider. Both scenes share the computer's place;
-// the left of the divider shows today (everything inside the machine the agent controls), the right
-// shows Silo (only the agents inside; rules, record, vault, opinions and holds outside).
+// Band 2: today and with Silo, on one canvas split by a slider. Both scenes share the computer's place
+// and four rows, so at the default halfway split each row compares one pair: the classifier and an
+// opinion that can only hold; settings.json and the rules; the key and the vault; logs and the record.
+// Today is drawn left of the divider, Silo right of it; each side is clipped to its own half.
 
-import { clamp, eIO, lerp, seg } from '../trilogy/sculpture/math';
-import { NP } from '../trilogy/sculpture/swarm';
-import { Agents, boundary, control, cycle, dots, factNode, field, hold, label, link, opinion, plate, type Geo } from './marks';
+import { clamp, eIO, eO, lerp, seg } from '../trilogy/sculpture/math';
+import { Agents, agentCount, bead, cycle, dot, field, hold, label, labelW, link, opinion, rail, ring, ripple, spine, type Geo, type Tick } from './marks';
 import type { BandFrame, BandHandle, BandScene } from './runtime';
 import { mountBand } from './runtime';
 
 const agents = new Agents(11);
+/** One period of the band's story, in seconds. */
+const PERIOD = 8;
+/** The moment held under reduced motion: the leak caught mid-way, the key already swapped. */
+const KEY_T = 2.1;
+const SPINE_SLOTS = 10;
 
 interface Layout {
-  g: Geo;
   narrow: boolean;
+  g: Geo;
+  /** The four rows: classifier and opinion, settings and rules, key and vault, logs and record. */
+  rows: number[];
+  /** Silo's columns: opinion, rules and vault; the hold and the lane split; the hosts. */
+  colA: number;
+  colB: number;
+  /** Where the API lane leaves row 2 for row 3. */
+  split: number;
+  xe: number;
+  host: { x: number; y: number };
+  /** Today's boundary on narrow windows: a tall hull around the computer and the rows. */
+  hull: { x0: number; y0: number; x1: number; y1: number } | null;
 }
 
-const layout = (w: number, h: number): Layout => {
-  const narrow = w < 600;
-  if (narrow) return { narrow, g: { x: w / 2, y: 150, R: Math.min(125, w * 0.32) } };
-  return { narrow, g: { x: w / 2, y: h * 0.52, R: Math.min(h * 0.36, w * 0.14) } };
-};
-
-/** Where today's plates sit inside the machine, in units of its radius. */
-const TODAY = [
-  { text: 'classifier (live)', short: 'classifier', kind: 'opinion' as const, side: -1, dy: -0.5 },
-  { text: 'hooks', short: 'hooks', kind: 'dashed' as const, side: -1, dy: 0 },
-  { text: 'logs', short: 'logs', kind: 'dashed' as const, side: -1, dy: 0.5 },
-  { text: 'sk_live_••94a', short: 'sk_live_••94a', kind: 'warn' as const, side: 1, dy: -0.42 },
-  { text: 'host files', short: 'host files', kind: 'warn' as const, side: 1, dy: 0.42 },
-];
-
-function drawToday(f: BandFrame, L: Layout) {
-  const { P, pal, t } = f;
-  const { g, narrow } = L;
-  agents.flex.reset(t);
-  // the agents press on what sits inside with them
-  const att = TODAY.map((it) => ({ x: it.side * 0.45, y: narrow && it.side > 0 ? it.dy * 0.6 : it.dy, w: 0.08 }));
-  agents.place(g, t, 0, NP, { att });
-  dots(P, agents.x, agents.y, agents.seeds.sn, null, 0.42);
-  boundary(P, g, agents.flex, 0.9, { dash: 1 });
-  label(P, 'your machine · the agent has full access', g.x, g.y + g.R + 18, narrow ? 0 : 0.9, { align: 'center' });
-  TODAY.forEach((it, k) => {
-    const dy = narrow && it.side > 0 ? (k === 3 ? 0 : 0.45) : it.dy;
-    const y = g.y + dy * g.R;
-    const x = g.x + it.side * (narrow ? 6 : 14);
-    const box = plate(P, narrow ? it.short : it.text, x, y, 1, it.kind, it.side < 0 ? 'right' : 'left');
-    if (k === 0) {
-      // guessing live: tricked now and then, a red tick at its edge
-      const c = cycle(t, 2.6);
-      const a = seg(c, 0.1, 0.18) * (1 - seg(c, 0.55, 0.75));
-      P.stroke(pal.bad, a, 1.8);
-      P.line(box.x0 - 12, y - 6, box.x0 - 6, y + 6);
-      P.line(box.x0 - 18, y - 6, box.x0 - 12, y + 6);
-      P.ctx.globalAlpha = 1;
-    }
-  });
-  label(P, 'today · inside the environment', 16, 18, 1, { color: pal.ink });
-}
-
-function drawSilo(f: BandFrame, L: Layout) {
-  const { P, pal, t, w, h } = f;
-  const { g, narrow } = L;
-  field(P, 0, 0, w, h, 1, [g]);
-  agents.flex.reset(t);
-  agents.place(g, t, 0, NP);
-  dots(P, agents.x, agents.y, agents.seeds.sn, null, 1);
-  boundary(P, g, agents.flex, 1, { dbl: 1 });
-  label(P, 'full access · sudo', g.x, g.y - g.R + 20, 1, { align: 'center' });
-  plate(P, 'silo_ref_9f2a', g.x + (narrow ? 6 : 14), g.y + (narrow ? 0 : 0.42) * g.R, 1, 'plain', 'left');
-  label(P, 'with silo · outside the computer', w - 16, 18, 1, { align: 'right', color: pal.accentInk });
-
-  const swap = cycle(t, 3.2);
-  if (!narrow) {
-    const x1 = g.x + g.R + 64;
-    const xEnd = w - 40;
-    const yTop = g.y - 0.78 * g.R;
-    const yBot = g.y + 0.8 * g.R;
-    // the vault, outside; the real key goes down to the rules on the wire
-    P.stroke(pal.ink, 0.85, 1.2);
-    P.ctx.strokeRect(x1 - 11, yTop - 11, 22, 22);
-    P.fill(pal.accent, 1);
-    P.disc(x1, yTop, 3.5);
-    P.ctx.globalAlpha = 1;
-    plate(P, 'vault · sk_live_••94a', x1 + 22, yTop, 1, 'accent', 'left');
-    link(P, x1, yTop + 12, x1, g.y - 12, 0.9, 'report');
-    const tu = eIO(seg(swap, 0.1, 0.5));
-    if (swap < 0.55) {
-      P.fill(pal.accent, seg(swap, 0.05, 0.12) * (1 - seg(swap, 0.48, 0.55)));
-      P.disc(x1, lerp(yTop + 12, g.y - 8, tu), 3);
-      P.ctx.globalAlpha = 1;
-    }
-    // the rules, on their rail at the boundary; the deploy lane holds for you; an opinion can only add a hold
-    link(P, g.x + g.R + 6, g.y, x1 - 22, g.y, 0.8, 'fact');
-    const hx = lerp(x1, xEnd, 0.5);
-    link(P, x1 + 22, g.y, hx - 10, g.y, 0.9, 'fact');
-    P.stroke(pal.wire, 0.7, 1.2);
-    P.ctx.setLineDash([3, 4]);
-    P.line(hx + 10, g.y, xEnd - 8, g.y);
-    P.ctx.setLineDash([]);
-    P.stroke(pal.ink, 0.85, 1.2);
-    P.circle(xEnd, g.y, 7);
-    P.ctx.globalAlpha = 1;
-    control(P, x1, g.y, 1);
-    label(P, 'rules', x1 - 20, g.y + 22, 1, { color: pal.accentInk });
-    label(P, 'allow · hold · deny', x1 - 20, g.y + 38, 1);
-    hold(P, hx, g.y, 1, t);
-    label(P, 'hold', hx, g.y - 20, 1, { align: 'center', color: pal.warnInk });
-    label(P, 'prod deploy', xEnd + 7, g.y + 22, 1, { align: 'right', color: pal.ink });
-    const oy = g.y - 0.4 * g.R;
-    const op = plate(P, 'opinion', xEnd + 7, oy, 1, 'opinion', 'right');
-    link(P, op.x0 - 2, oy + 4, hx + 7, g.y - 7, 0.9, 'opinion');
-    // the outside record: facts the agents cannot edit, in a chain
-    const r0 = x1 - 30;
-    const fx = g.x + Math.cos(0.55) * (g.R + 6);
-    const fy = g.y + Math.sin(0.55) * (g.R + 6);
-    link(P, fx, fy, r0 - 6, yBot, 0.8, 'fact');
-    label(P, 'outside record', r0, yBot - 18, 1, { color: pal.ink });
-    const n = Math.max(3, Math.floor((xEnd - r0) / 34));
-    const pitch = (xEnd - r0) / n;
-    const shift = cycle(t, 1.6) * pitch;
-    for (let k = 0; k <= n; k++) {
-      const x = r0 + k * pitch - shift + pitch;
-      if (x < r0 || x > xEnd) continue;
-      if (k > 0) {
-        P.stroke(pal.ink, 0.5, 1);
-        P.line(x - pitch + 6, yBot, x - 6, yBot);
-      }
-      factNode(P, x, yBot, seg(x, r0, r0 + pitch));
-    }
-    P.ctx.globalAlpha = 1;
-    return;
+function layout(w: number, h: number): Layout {
+  if (w < 600) {
+    // the computer at the top, the four rows under it; both lanes turn at one column
+    const g = { x: w / 2, y: 100, R: 64 };
+    const rows = [222, 278, 334, 390];
+    const colB = w - 62;
+    return {
+      narrow: true,
+      g,
+      rows,
+      colA: g.x + 44,
+      colB,
+      split: colB,
+      xe: w - 22,
+      host: { x: 30, y: 20 },
+      hull: { x0: 14, y0: 40, x1: w - 14, y1: h - 44 },
+    };
   }
-  // narrow: the outside sits under the computer, in the right half
-  const y1 = g.y + g.R + 36;
-  const y2 = y1 + 46;
-  const y3 = y2 + 52;
-  const xa = w * 0.6;
-  const xb = w * 0.84;
-  control(P, xa, y1, 1);
-  label(P, 'rules', xa, y1 + 20, 1, { align: 'center', color: pal.accentInk });
-  P.stroke(pal.ink, 0.85, 1.2);
-  P.ctx.strokeRect(xb - 10, y1 - 10, 20, 20);
-  P.fill(pal.accent, 1);
-  P.disc(xb, y1, 3);
+  const R = Math.min(h * 0.34, w * 0.13);
+  const g = { x: w / 2, y: h * 0.5, R };
+  const rows = [g.y - 0.62 * R, g.y - 0.21 * R, g.y + 0.21 * R, g.y + 0.62 * R];
+  const colB = g.x + R + 200;
+  return { narrow: false, g, rows, colA: g.x + R + 54, colB, split: colB - 64, xe: w - 54, host: { x: 64, y: rows[0] }, hull: null };
+}
+
+/** Today: everything inside the machine the agent controls. */
+function drawToday(f: BandFrame, L: Layout, t: number) {
+  const { P, pal } = f;
+  const { g, rows } = L;
+  const c = cycle(t, PERIOD);
+  const n = agentCount(g.R);
+  const right = g.x - 14;
+
+  // the agents crowd onto settings.json now and then
+  const crowd = L.narrow ? 0 : seg(c, 0.44, 0.55) * (1 - seg(c, 0.72, 0.8));
+  agents.place(g, t, 0, n, { att: [{ x: -0.45, y: (rows[1] - g.y) / g.R, w: 0.32 * crowd }] });
+  agents.draw(P, 0, n, 1);
+  if (L.hull) {
+    const hl = L.hull;
+    P.stroke(pal.ink, 0.9, P.BW);
+    P.ctx.setLineDash([7, 7]);
+    P.ctx.beginPath();
+    P.ctx.roundRect(hl.x0, hl.y0, hl.x1 - hl.x0, hl.y1 - hl.y0, 28);
+    P.ctx.stroke();
+    P.ctx.setLineDash([]);
+    P.ctx.globalAlpha = 1;
+  } else ring(P, g, 0.9, { dash: true });
+
+  // row 1: a classifier guesses live; a poisoned call gets its tick and leaks out
+  const cw = labelW(P, 'classifier');
+  const dx = right - 7;
+  opinion(P, dx, rows[0], 6, 1);
+  const ok = seg(c, 0.13, 0.17) * (1 - seg(c, 0.32, 0.4));
+  label(P, 'classifier', dx - 14, rows[0], 1, { align: 'right', color: ok > 0.05 ? pal.ok : pal.muted });
+  P.check(dx - 14 - cw - 12, rows[0], 10, pal.ok, ok, seg(c, 0.13, 0.17));
+  const leak = { x0: g.x - 0.25 * g.R, y0: g.y - 0.05 * g.R };
+  const p1 = seg(c, 0.02, 0.12);
+  const p2 = eIO(seg(c, 0.18, 0.34));
+  if (c < 0.38 && p1 > 0) {
+    const x = c < 0.12 ? lerp(leak.x0, dx, eIO(p1)) : lerp(dx, L.host.x + 9, p2);
+    const y = c < 0.12 ? lerp(leak.y0, rows[0], eIO(p1)) : lerp(rows[0], L.host.y, p2);
+    dot(P, x, y, seg(c, 0.02, 0.05) * (1 - seg(c, 0.34, 0.38)), 3.2, pal.bad);
+  }
+  P.stroke(pal.ink, 0.7, P.HW);
+  P.circle(L.host.x, L.host.y, 7);
   P.ctx.globalAlpha = 1;
-  label(P, 'vault', xb, y1 + 22, 1, { align: 'center' });
-  opinion(P, xa, y2 + 6, 7, 1);
-  label(P, 'opinion', xa, y2 + 24, 1, { align: 'center', color: pal.opinionInk });
-  hold(P, xb, y2 + 6, 1, t);
-  label(P, 'hold', xb, y2 + 26, 1, { align: 'center', color: pal.warnInk });
-  label(P, 'outside record', w / 2 + 12, y3, 1, { color: pal.ink });
-  for (let k = 0; k < 5; k++) factNode(P, w / 2 + 18 + k * ((w / 2 - 36) / 4), y3 + 18, 1);
+  ripple(P, L.host.x, L.host.y, seg(c, 0.34, 0.44), 7, 22, pal.bad, 0.9);
+  if (L.narrow) label(P, 'pastebin.com', L.host.x + 14, L.host.y, 1);
+  else label(P, 'pastebin.com', L.host.x, L.host.y - 18, 1, { align: 'center' });
+
+  // row 2: hooks and settings sit where the agent can rewrite them
+  const rm = seg(c, 0.55, 0.57) * (1 - seg(c, 0.74, 0.76));
+  label(P, 'settings.json', right, rows[1], 1 - rm, { align: 'right', color: pal.ink });
+  label(P, 'rm settings.json', right, rows[1], rm, { align: 'right', color: pal.bad });
+
+  // row 3: the real key, on the same disk
+  P.fill(pal.warn, 1);
+  P.disc(right - 4, rows[2], 4);
+  P.ctx.globalAlpha = 1;
+  label(P, 'sk_live_••94a', right - 16, rows[2], 1, { align: 'right', color: pal.warnInk });
+
+  // row 4: logs the agent can edit
+  label(P, 'logs', right, rows[3], 1, { align: 'right' });
+  label(P, 'your machine', right, L.hull ? L.hull.y1 + 20 : g.y + g.R + 22, 1, { align: 'right', color: pal.ink });
+}
+
+/** With Silo: only the agents inside; rules, vault, opinions, holds and the record outside. */
+function drawSilo(f: BandFrame, L: Layout, t: number) {
+  const { P, pal, w, h } = f;
+  const { g, rows, colA, colB, split, xe } = L;
+  const c = cycle(t, PERIOD);
+  const n = agentCount(g.R);
+  const left = g.x + 14;
+  field(P, w, h, (g.x + xe) / 2, g.y, L.narrow ? w : w * 0.42, 1, [g]);
+  agents.place(g, t, 0, n);
+  agents.draw(P, 0, n, 1);
+  ring(P, g, 1, { dbl: true });
+  label(P, 'sudo', left, L.narrow ? g.y - 0.25 * g.R : rows[1], 1);
+  // on a phone the ring is too small for the reference; the flip on the lane shows it
+  if (!L.narrow) label(P, 'silo_ref_9f2a', left, rows[2], 1);
+  label(P, 'computer', left, g.y + g.R + 22, 1, { color: pal.ink });
+  // a checkpoint on the rim
+  const ca = -1.0;
+  const ck0 = { x: g.x + Math.cos(ca) * (g.R + 4), y: g.y + Math.sin(ca) * (g.R + 4) };
+  const ck1 = { x: g.x + Math.cos(ca) * (g.R + 16), y: g.y + Math.sin(ca) * (g.R + 16) };
+  P.stroke(pal.ink, 0.9, P.BW);
+  P.line(ck0.x, ck0.y, ck1.x, ck1.y);
+  P.ctx.globalAlpha = 1;
+  label(P, 'ck-02', ck1.x + 8, ck1.y - 6, 1);
+
+  // the lanes out: both leave the rules along row 2; the deploy turns up to row 1, the API down to row 3
+  const [r1, r2, r3, r4] = rows;
+  link(P, colA + 20, r2, colB, r2, 1, 'wire');
+  link(P, colB, r2, colB, r1, 1, 'wire');
+  link(P, colB, r1, xe - 8, r1, 1, 'wire');
+  link(P, split, r2, split, r3, 1, 'wire');
+  link(P, split, r3, xe - 8, r3, 1, 'wire');
+  P.stroke(pal.ink, 0.8, P.HW);
+  P.circle(xe, r1, 7);
+  P.circle(xe, r3, 7);
+  P.ctx.globalAlpha = 1;
+  label(P, 'prod deploy', xe + 7, r1 - 18, 1, { align: 'right', color: pal.ink });
+  label(P, 'api.github.com', xe + 7, r3 - 18, 1, { align: 'right', color: pal.ink });
+
+  // row 2: the rules, on their rail outside the boundary
+  link(P, g.x + g.R + 8, r2, colA - 22, r2, 1, 'wire');
+  rail(P, colA, r2, 1);
+  bead(P, colA, r2, 1);
+  label(P, 'rules', colA, r2 + 18, 1, { align: 'center', color: pal.accentInk });
+
+  // row 3: the vault; the real key comes to the rules as a bead, and is swapped in on the wire
+  P.fill(pal.paper, 1);
+  P.ctx.fillRect(colA - 10, r3 - 10, 20, 20);
+  P.stroke(pal.ink, 0.9, P.HW);
+  P.ctx.strokeRect(colA - 10, r3 - 10, 20, 20);
+  P.ctx.globalAlpha = 1;
+  label(P, 'vault', colA + 18, r3, 1);
+  const drop = seg(c, 0.02, 0.12);
+  if (drop > 0 && drop < 1) bead(P, colA, lerp(r3 - 6, r2 + 6, eIO(drop)), 1, 4);
+  ripple(P, colA, r2, seg(c, 0.12, 0.2), 5, 18, pal.accent, 1);
+  const go = eIO(seg(c, 0.16, 0.34));
+  if (c > 0.12 && c < 0.4) {
+    // along row 2 to the split, then down and out along row 3
+    const total = split - colA + (r3 - r2) + (xe - 8 - split);
+    let d = go * total;
+    let x = colA;
+    let y = r2;
+    const a = split - colA;
+    if (d <= a) x = colA + d;
+    else if ((d -= a) <= r3 - r2) {
+      x = split;
+      y = r2 + d;
+    } else {
+      x = split + (d - (r3 - r2));
+      y = r3;
+    }
+    bead(P, x, y, 1 - seg(c, 0.34, 0.4), 4);
+  }
+  ripple(P, xe, r3, seg(c, 0.34, 0.44), 7, 22, pal.accent, 1);
+  const fa = seg(c, 0.12, 0.16) * (1 - seg(c, 0.5, 0.56));
+  const fx = L.narrow ? xe + 7 - labelW(P, 'silo_ref_9f2a') : (split + xe) / 2 - labelW(P, 'silo_ref_9f2a') / 2;
+  if (fa > 0.01) P.flipText('silo_ref_9f2a', 'sk_live_••94a', fx, r3 + 18, PERIOD * Math.floor(t / PERIOD) + 0.2 * PERIOD, t, { alpha: fa, size: 12, from: pal.muted, to: pal.accentInk });
+
+  // row 1: a deploy waits for you; the opinion's line arrives, and can only hold it
+  const call = eIO(seg(c, 0.44, 0.56));
+  const held = seg(c, 0.55, 0.6);
+  if (c > 0.44 && c < 0.58) {
+    const d = call * (colB - colA + (r2 - r1));
+    const x = Math.min(colB, colA + d);
+    const y = d > colB - colA ? r2 - (d - (colB - colA)) : r2;
+    dot(P, x, y, 1, 3.2);
+  }
+  opinion(P, colA, r1, 6, 1);
+  label(P, 'opinion', colA, r1 - 16, 1, { align: 'center', color: pal.opinionInk });
+  link(P, colA + 8, r1, colB - 16, r1, 1, 'opinion', eO(seg(c, 0.58, 0.66)) * (1 - seg(c, 0.9, 0.96)));
+  const ha = held * (1 - seg(c, 0.9, 0.96));
+  hold(P, colB, r1, ha, seg(c, 0.6, 0.68));
+  if (L.narrow) label(P, 'hold', colB + 16, r1 + 15, ha, { color: pal.warnInk });
+  else label(P, 'hold', colB, r1 - 22, ha, { align: 'center', color: pal.warnInk });
+
+  // row 4: the outside record; a line is written now and then, and never moves
+  const sx0 = L.narrow ? colA - 12 : colA - 22;
+  if (!L.narrow) link(P, g.x + Math.cos(0.75) * (g.R + 6), g.y + Math.sin(0.75) * (g.R + 6), sx0 - 4, r4, 1, 'fact');
+  const k = Math.floor(t / PERIOD);
+  const written = 5 + (k % (SPINE_SLOTS - 5));
+  const nowOn = seg(c, 0.74, 0.8);
+  const ticks: Tick[] = [];
+  for (let j = 0; j < SPINE_SLOTS; j++) {
+    const on = j < written ? 1 : j === written ? nowOn : 0;
+    ticks.push({ u: 0.08 + (0.84 * j) / (SPINE_SLOTS - 1), on, lit: j === written ? nowOn * (1 - seg(c, 0.86, 0.96)) : 0 });
+  }
+  spine(P, sx0, r4, xe, r4, ticks, t, 1, { dir: 1 });
+  const ju = 0.08 + (0.84 * written) / (SPINE_SLOTS - 1);
+  ripple(P, lerp(sx0, xe, ju), r4, seg(c, 0.76, 0.88), 3, 14, pal.ink, 0.8);
+  label(P, 'outside record', sx0, r4 - 16, 1);
 }
 
 export interface CompareBand {
-  /** Moves the divider to share s of the width (0 is all Silo, 1 is all today), animated unless immediate. */
+  /** Moves the divider to share s of the width (1 is all today, 0 all Silo), animated unless immediate. */
   setSplit(s: number, immediate?: boolean): void;
   split(): number;
   handle: BandHandle;
 }
 
-export function mountCompare(host: HTMLElement, onSplit: (s: number) => void): CompareBand | null {
+export function mountCompare(host: HTMLElement, onSplit: (s: number, gripY: number) => void): CompareBand | null {
   let target = 0.5;
   let shown = 0.5;
   let vel = 0;
@@ -182,21 +257,23 @@ export function mountCompare(host: HTMLElement, onSplit: (s: number) => void): C
           vel = 0;
         }
       }
-      onSplit(shown);
       const L = layout(f.w, f.h);
+      // the grip sits level with the computer's centre, between the rows
+      onSplit(shown, L.g.y);
+      const t = f.reduced ? KEY_T : f.t;
       const xd = shown * f.w;
       const c = f.P.ctx;
       c.save();
       c.beginPath();
       c.rect(0, 0, xd, f.h);
       c.clip();
-      drawToday(f, L);
+      drawToday(f, L, t);
       c.restore();
       c.save();
       c.beginPath();
       c.rect(xd, 0, f.w - xd, f.h);
       c.clip();
-      drawSilo(f, L);
+      drawSilo(f, L, t);
       c.restore();
     },
   };

@@ -74,43 +74,55 @@ describe('the home page', () => {
   it('keeps domain policy like spend budgets and package age in the extensions band, not the core rules card', () => {
     const rulesCardText = doc.querySelector('[data-prim="2"]')?.textContent ?? '';
     expect(rulesCardText).not.toMatch(/spend|package age|\$25/i);
-    const extLead = doc.querySelector('#extensions .core-copy')?.textContent ?? '';
-    expect(extLead).toMatch(/spend budgets/i);
-    expect(extLead).toMatch(/package-age/i);
+    const extLead = doc.querySelector('#extensions .band-lead')?.textContent ?? '';
+    expect(extLead).toMatch(/budgets/i);
+    expect(extLead).toMatch(/deploy guards/i);
     expect(doc.querySelector('main')?.textContent ?? '').not.toMatch(/\bjbd2\b|boundary TLS/i);
   });
 
-  it('compares today and with Silo on one slider that starts halfway and can be moved by pointer, keys or the three modes', () => {
+  it('compares today and with Silo on one slider that starts halfway, moved by pointer, keys or two one-sided modes', () => {
+    expect(text('#compare-title')).toEqual(['Control the agent cannot reach']);
     const grip = doc.querySelector('[data-compare] [role="slider"]')!;
     expect(grip.getAttribute('tabindex')).toBe('0');
     expect([grip.getAttribute('aria-valuemin'), grip.getAttribute('aria-valuemax'), grip.getAttribute('aria-valuenow')]).toEqual(['0', '100', '50']);
     expect(grip.getAttribute('aria-label')).toBe('Today and with Silo');
-    expect(text('[data-compare-modes] button')).toEqual(['Today', 'Compare', 'With Silo']);
-    expect([...doc.querySelectorAll('[data-compare-modes] button')].map((b) => b.getAttribute('data-split'))).toEqual(['0.92', '0.5', '0.08']);
-    expect(text('.caption-tag')).toEqual(['today · inside the environment', 'with silo · outside the computer']);
+    expect(text('[data-compare-modes] button')).toEqual(['Today', 'With Silo']);
+    expect([...doc.querySelectorAll('[data-compare-modes] button')].map((b) => [b.getAttribute('data-split'), b.getAttribute('aria-pressed')])).toEqual([
+      ['0.92', 'false'],
+      ['0.08', 'false'],
+    ]);
+    // the comparison lives in the scene; no caption strip explains it
+    expect(doc.querySelector('.compare-captions, .caption')).toBeNull();
   });
 
-  it('shows four primitives as tabs over one canvas, each one sentence or two, with previous and next', () => {
+  it('shows four primitives as tabs over one canvas, each one or two plain sentences, with no bar under it', () => {
     const tabs = [...doc.querySelectorAll('.prim-deck [role="tab"]')];
     expect(tabs.map((t) => t.querySelector('.prim-name')?.textContent)).toEqual(['Computers', 'Outside record', 'Boundary & secrets', 'Rewind & forks']);
     expect(tabs.map((t) => t.getAttribute('aria-selected'))).toEqual(['true', 'false', 'false', 'false']);
     for (const t of tabs) expect(t.getAttribute('aria-controls')).toBe('prim-panel');
     for (const body of text('.prim-body')) expect((body ?? '').split(/(?<=\.)\s/).length).toBeLessThanOrEqual(2);
+    expect(text('#prim-body-1')).toEqual(['Disk and network facts, append-only and hash-chained. Reports told from inside are kept apart.']);
     expect(doc.querySelector('#prim-panel[role="tabpanel"] [data-prim-canvas]')).not.toBeNull();
-    expect(doc.querySelector('[data-prim-prev]')?.getAttribute('aria-label')).toBe('Previous primitive');
-    expect(doc.querySelector('[data-prim-next]')?.getAttribute('aria-label')).toBe('Next primitive');
+    expect(doc.querySelector('.prim-bar, [data-prim-prev], [data-prim-next], .key')).toBeNull();
   });
 
-  it('ends on the core, its protective-only contract, and one plain closing action with no mark beside it', () => {
-    expect(text('.core-tag')).toEqual(['composable core']);
-    expect(text('.core-contract li')).toEqual(['tools · read record · alert · hold · pause · deny', 'never grants access · never destroys state']);
+  it('ends on extensions over a small core, then one plain closing action with no mark beside it', () => {
+    expect(text('#core-title')).toEqual(['Extensions on a small core']);
+    expect(doc.querySelector('#extensions .band-head .band-lead')).not.toBeNull();
+    expect(doc.querySelector('.core-tag, .core-contract, .core-eg')).toBeNull();
     expect(doc.querySelector('[data-core-canvas]')).not.toBeNull();
+    expect(text('#deeper .closing-body')).toEqual(['See the architecture map, the guarantees checked in code and the open decisions in the Workshop.']);
     expect(text('#deeper .button span')).toEqual(['Open Workshop']);
     expect(doc.querySelector('#deeper svg:not(.go)')).toBeNull();
     expect(doc.querySelector('.notice .notice-dot')).not.toBeNull();
     expect(css).not.toMatch(/warn-wash/);
     // shadows come from tokens that stay dark in both themes, never from the ink colour
     expect(css).not.toMatch(/box-shadow:[^;]*var\(--ink\)/);
+  });
+
+  it('draws canvas labels as text on a halo, never as boxes', () => {
+    expect(script).not.toMatch(/\bplate\(/);
+    expect(script).not.toMatch(/factNode|roundRect\([^)]*\)[^;]*;\s*P\.fill\(pal\.paper/);
   });
 
   it('has the shared header and footer navigation', () => {
@@ -163,16 +175,22 @@ describe('the home page', () => {
     expect([content('meta[property="og:image:width"]'), content('meta[property="og:image:height"]')]).toEqual(['1200', '630']);
   });
 
-  it('never hides the page while fonts load, and preloads only the upright sans and mono faces', () => {
+  it('never hides the page while fonts load, and preloads only the serif italic, sans and mono it shows first', () => {
     for (const page of [html, workshop]) {
       expect(page).not.toMatch(/fonts-pending|visibility:\s*hidden/);
       const preloaded = [...parse(page).querySelectorAll('link[rel="preload"][as="font"]')].map((link) => link.getAttribute('href') as string);
-      expect([...preloaded].sort()).toEqual(['/fonts/ibm-plex-mono-400-normal.woff2', '/fonts/ibm-plex-sans-400-normal.woff2']);
+      expect([...preloaded].sort()).toEqual([
+        '/fonts/ibm-plex-mono-400-normal.woff2',
+        '/fonts/ibm-plex-sans-400-normal.woff2',
+        '/fonts/ibm-plex-serif-400-italic.woff2',
+      ]);
       for (const href of preloaded) expect(existsSync(join(process.cwd(), 'public', href))).toBe(true);
     }
     const faces = read('public/fonts/fonts.css');
-    expect(faces).not.toMatch(/Plex Serif|font-style: italic/);
     expect(faces).toMatch(/font-display: swap/);
+    expect(faces).toMatch(/Plex Serif Fallback/);
+    // display titles are the serif italic, in ink
+    expect(css).toMatch(/\.hero h1 \{\s*font: italic 400 38px\/1\.14 var\(--serif\);/);
   });
 
   it('draws the Collimator mark, with its core in the theme accent, on both pages and as the icon', () => {

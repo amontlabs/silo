@@ -1,14 +1,14 @@
-// The marks the bands draw with, in the films' own language, in CSS pixels: agents in a flexing
-// boundary, the outside field, Silo's control on its rail, the record's chain, and plates that keep a
-// label legible over anything.
+// The marks the bands draw with, in the films' own language and in CSS pixels. Two stroke weights only:
+// P.HW for hairlines, P.BW for boundaries and emphasis (petrol is never thinner). Labels are text on a
+// paper halo, never boxes; one word or one real token each.
 
-import { TAU, clamp, seg } from '../trilogy/sculpture/math';
+import { TAU, clamp, click, eO, hash01, lerp, seg } from '../trilogy/sculpture/math';
 import { Flex } from '../trilogy/sculpture/membrane';
 import type { Painter } from '../trilogy/sculpture/paint';
 import { NP, evalSwarm, makeSeeds, type Attractor, type SwarmSeeds } from '../trilogy/sculpture/swarm';
 import { css, type RGB } from '../trilogy/sculpture/tokens';
 
-export const MONO_PX = 12;
+export const LABEL_PX = 12;
 
 export interface Geo {
   x: number;
@@ -16,18 +16,22 @@ export interface Geo {
   R: number;
 }
 
+/** The ring size a full swarm of NP agents is drawn for; smaller rings get fewer agents. */
+const R_FULL = 150;
+export const agentCount = (R: number) => Math.round(clamp(NP * (R / R_FULL) ** 2, 24, NP));
+
 export class Agents {
   readonly seeds: SwarmSeeds;
   readonly x = new Float32Array(NP);
   readonly y = new Float32Array(NP);
   readonly flex = new Flex();
+  private readonly sx = new Float32Array(NP);
+  private readonly sy = new Float32Array(NP);
   constructor(seed: number) {
     this.seeds = makeSeeds(seed);
   }
-  /** Places agents [from, to) in computer g at time t. */
-  place(g: Geo, t: number, from = 0, to = NP, o: { phase?: number; att?: readonly Attractor[]; flexed?: boolean } = {}) {
-    const sx = new Float32Array(NP);
-    const sy = new Float32Array(NP);
+  /** Places agents [from, from + n) inside g at time t, each with its own traits. */
+  place(g: Geo, t: number, from: number, n: number, o: { phase?: number; att?: readonly Attractor[]; flexed?: boolean } = {}) {
     evalSwarm(
       this.seeds,
       {
@@ -37,88 +41,123 @@ export class Agents {
         phi: t * 0.9,
         phase: o.phase ?? 0,
         flow: 0.05,
-        lim: 0.955,
+        lim: 0.94,
         band: 0.08,
         stretch: 1,
-        offset: o.flexed === false ? undefined : (a) => this.flex.at(a),
+        offset: o.flexed ? (a) => this.flex.at(a) : undefined,
         att: o.att,
       },
-      sx,
-      sy,
-      to,
+      this.sx,
+      this.sy,
+      Math.min(NP, from + n),
     );
-    for (let i = from; i < to; i++) {
-      this.x[i] = sx[i];
-      this.y[i] = sy[i];
+    for (let i = from; i < from + n && i < NP; i++) {
+      this.x[i] = this.sx[i];
+      this.y[i] = this.sy[i];
     }
   }
-}
-
-/** Agents as one path of points. */
-export function dots(P: Painter, xs: Float32Array, ys: Float32Array, sn: Float32Array, sizes: Float32Array | null, alpha: number, color?: RGB, n = NP) {
-  if (alpha <= 0.003) return;
-  const c = P.ctx;
-  c.beginPath();
-  for (let i = 0; i < n; i++) {
-    const r = 1.2 * sn[i] * (sizes ? sizes[i] : 1);
-    if (r < 0.1) continue;
-    c.moveTo(xs[i] + r, ys[i]);
-    c.arc(xs[i], ys[i], r, 0, TAU);
+  /** Draws agents [from, from + n) at alpha a, each scaled by grow (0 nothing, 1 full). */
+  draw(P: Painter, from: number, n: number, a: number, grow = 1, color?: RGB) {
+    if (a <= 0.003 || grow <= 0.01) return;
+    const c = P.ctx;
+    c.beginPath();
+    for (let i = from; i < from + n && i < NP; i++) {
+      const r = 1.2 * this.seeds.sn[i] * grow;
+      c.moveTo(this.x[i] + r, this.y[i]);
+      c.arc(this.x[i], this.y[i], r, 0, TAU);
+    }
+    c.fillStyle = css(color ?? P.pal.ink);
+    c.globalAlpha = clamp(a * P.pal.swarm);
+    c.fill();
+    c.globalAlpha = 1;
   }
-  c.fillStyle = css(color ?? P.pal.ink);
-  c.globalAlpha = clamp(alpha * P.pal.swarm);
-  c.fill();
-  c.globalAlpha = 1;
 }
 
-/** A computer's boundary: a flexing ring, dashed when the agent can reach through it, doubled once Silo holds it. */
-export function boundary(P: Painter, g: Geo, flex: Flex | null, a: number, o: { dash?: number; dbl?: number; color?: RGB } = {}) {
-  if (a <= 0.004 || g.R <= 1) return;
+/**
+ * A computer's boundary: a flexing ring drawn on from its top over sweep (0 to 1), dashed when the agent
+ * can reach through it, doubled with a hairline once Silo holds it.
+ */
+export function ring(P: Painter, g: Geo, a: number, o: { flex?: Flex | null; dash?: boolean; dbl?: boolean; color?: RGB; sweep?: number } = {}) {
+  const sweep = clamp(o.sweep ?? 1);
+  if (a <= 0.004 || g.R <= 1 || sweep <= 0.002) return;
   const c = P.ctx;
   const color = o.color ?? P.pal.ink;
-  P.stroke(color, a, 1.6);
-  if ((o.dash ?? 0) > 0.01) c.setLineDash([6, 6 * (o.dash ?? 0)]);
-  P.ring(g.x, g.y, g.R, 0, TAU, flex, 1);
+  const start = -Math.PI / 2;
+  P.stroke(color, a, P.BW);
+  if (o.dash) c.setLineDash([7, 7]);
+  P.ring(g.x, g.y, g.R, start, TAU * sweep, o.flex ?? null, 1);
   c.stroke();
   c.setLineDash([]);
-  if ((o.dbl ?? 0) > 0.01) {
-    P.stroke(color, a * (o.dbl ?? 0) * 0.4, 1);
-    P.ring(g.x, g.y, g.R + 5, 0, TAU, flex, 1);
+  if (o.dbl) {
+    P.stroke(color, a * 0.4, P.HW);
+    P.ring(g.x, g.y, g.R + 6, start, TAU * sweep, o.flex ?? null, 1);
     c.stroke();
   }
   c.globalAlpha = 1;
 }
 
-/** The outside: a quiet field of points over a region, kept off each computer by a moat of paper. */
-export function field(P: Painter, x0: number, y0: number, x1: number, y1: number, a: number, moats: readonly Geo[], pitch = 16) {
+/**
+ * The outside: a quiet field of points that falls off from the centre of a composition and melts into
+ * the paper, with a moat around each computer and nothing within 30 px of the canvas edge.
+ */
+export function field(P: Painter, w: number, h: number, cx: number, cy: number, reach: number, a: number, moats: readonly Geo[], clip?: { x0: number; x1: number }) {
   if (a <= 0.004) return;
+  const pitch = 26;
   const c = P.ctx;
   c.fillStyle = css(P.pal.ink);
-  for (let y = Math.ceil(y0 / pitch) * pitch; y < y1; y += pitch) {
-    for (let x = Math.ceil(x0 / pitch) * pitch; x < x1; x += pitch) {
+  const x0 = Math.max(30, clip?.x0 ?? 30);
+  const x1 = Math.min(w - 30, clip?.x1 ?? w - 30);
+  for (let y = 30 + ((h - 60) % pitch) / 2; y <= h - 30; y += pitch) {
+    for (let x = 30 + ((w - 60) % pitch) / 2; x <= w - 30; x += pitch) {
+      if (x < x0 || x > x1) continue;
+      const d = Math.hypot((x - cx) / reach, ((y - cy) / reach) * 1.4);
+      const fall = 1 - seg(d, 0.35, 1);
+      if (fall <= 0.01) continue;
       let m = 1;
-      for (const g of moats) m = Math.min(m, seg(Math.hypot(x - g.x, y - g.y), g.R + 8, g.R + 26));
+      for (const g of moats) m = Math.min(m, seg(Math.hypot(x - g.x, y - g.y), g.R + 10, g.R + 34));
       if (m <= 0.01) continue;
-      c.globalAlpha = a * m * P.pal.field * 0.7;
-      c.fillRect(x - 0.7, y - 0.7, 1.4, 1.4);
+      c.globalAlpha = a * fall * fall * m * P.pal.field;
+      c.fillRect(x - 0.75, y - 0.75, 1.5, 1.5);
     }
   }
   c.globalAlpha = 1;
 }
 
-/** Silo's control: a petrol bead in its detent on a short ink rail, outside the boundary. */
-export function control(P: Painter, x: number, y: number, a: number, vertical = false) {
+/** A short ink rail with its detent, outside a boundary; the petrol bead is drawn with bead(). */
+export function rail(P: Painter, x: number, y: number, a: number, vertical = false) {
   if (a <= 0.004) return;
-  P.stroke(P.pal.ink, a * 0.55, 1.2);
-  if (vertical) P.line(x, y - 22, x, y + 22);
-  else P.line(x - 22, y, x + 22, y);
-  P.stroke(P.pal.ink, a, 1.9);
+  P.stroke(P.pal.ink, a * 0.6, P.HW);
+  if (vertical) P.line(x, y - 20, x, y + 20);
+  else P.line(x - 20, y, x + 20, y);
+  P.stroke(P.pal.ink, a, P.BW);
   for (const s of [-1, 1]) {
     if (vertical) P.line(x - 5, y + s * 9, x + 5, y + s * 9);
     else P.line(x + s * 9, y - 5, x + s * 9, y + 5);
   }
+  P.ctx.globalAlpha = 1;
+}
+
+/** Silo's control: a petrol bead. */
+export function bead(P: Painter, x: number, y: number, a: number, r = 5) {
+  if (a <= 0.004 || r <= 0.05) return;
   P.fill(P.pal.accent, a);
-  P.disc(x, y, 5);
+  P.disc(x, y, r);
+  P.ctx.globalAlpha = 1;
+}
+
+/** A point in motion: ink by default. */
+export function dot(P: Painter, x: number, y: number, a: number, r = 3.2, color?: RGB) {
+  if (a <= 0.004) return;
+  P.fill(color ?? P.pal.ink, a);
+  P.disc(x, y, r);
+  P.ctx.globalAlpha = 1;
+}
+
+/** A knock that rings out from where something landed. Petrol rings use the boundary weight. */
+export function ripple(P: Painter, x: number, y: number, u: number, r0: number, r1: number, color: RGB, a: number) {
+  if (u <= 0 || u >= 1 || a <= 0.004) return;
+  P.stroke(color, (1 - u) * a, color === P.pal.accent ? P.BW : P.HW);
+  P.circle(x, y, lerp(r0, r1, eO(u)));
   P.ctx.globalAlpha = 1;
 }
 
@@ -134,127 +173,119 @@ export function opinion(P: Painter, x: number, y: number, s: number, a: number) 
   c.lineTo(x - s, y);
   c.closePath();
   c.fill();
-  P.stroke(P.pal.opinion, a, 1.6);
+  P.stroke(P.pal.opinion, a, P.HW);
   c.stroke();
   c.globalAlpha = 1;
 }
 
-/** An amber hold collar: a call that waits for you. */
-export function hold(P: Painter, x: number, y: number, a: number, t: number) {
+/** An amber collar around a call that waits for you; close (0 to 1) draws it in around the call. */
+export function hold(P: Painter, x: number, y: number, a: number, close = 1) {
   if (a <= 0.004) return;
+  const r = lerp(16, 10, click(clamp(close)));
   P.fill(P.pal.paper, a);
-  P.disc(x, y, 9);
-  P.stroke(P.pal.warn, a * (0.8 + 0.2 * Math.cos(t * 4)), 2);
-  P.circle(x, y, 9);
+  P.disc(x, y, r);
+  P.stroke(P.pal.warn, a, P.BW);
+  P.circle(x, y, r);
   P.fill(P.pal.ink, a);
-  P.disc(x, y, 3);
+  P.disc(x, y, 3.2);
   P.ctx.globalAlpha = 1;
 }
 
-/** A crimson stop: a short bar across a path, or a cross. */
-export function stopBar(P: Painter, x: number, y: number, angle: number, a: number) {
+/** A crimson bar across a path, at angle ang of the path. */
+export function stopBar(P: Painter, x: number, y: number, ang: number, a: number) {
   if (a <= 0.004) return;
-  const dx = Math.cos(angle + Math.PI / 2) * 9;
-  const dy = Math.sin(angle + Math.PI / 2) * 9;
-  P.stroke(P.pal.bad, a, 2.4);
+  const dx = Math.cos(ang + Math.PI / 2) * 9;
+  const dy = Math.sin(ang + Math.PI / 2) * 9;
+  P.stroke(P.pal.bad, a, P.BW);
   P.line(x - dx, y - dy, x + dx, y + dy);
   P.ctx.globalAlpha = 1;
 }
 
-/** A fact: a solid line from where Silo saw it. A report: a dotted one, unverified. */
-export function link(P: Painter, x0: number, y0: number, x1: number, y1: number, a: number, kind: 'fact' | 'report' | 'opinion' = 'fact') {
-  if (a <= 0.004) return;
+export type LinkKind = 'fact' | 'report' | 'opinion' | 'read' | 'wire';
+
+/**
+ * A line between two points: a fact solid ink, a report dotted (unverified), an opinion dashed indigo,
+ * a read dashed ink, a plain wire quiet ink. u (0 to 1) draws it on from its start.
+ */
+export function link(P: Painter, x0: number, y0: number, x1: number, y1: number, a: number, kind: LinkKind = 'wire', u = 1) {
+  if (a <= 0.004 || u <= 0.002) return;
   const c = P.ctx;
-  const color = kind === 'fact' ? P.pal.ink : kind === 'report' ? P.pal.muted : P.pal.opinion;
-  P.stroke(color, a * (kind === 'fact' ? 0.7 : 0.85), kind === 'fact' ? 1.2 : 1.4);
+  const color = kind === 'report' ? P.pal.muted : kind === 'opinion' ? P.pal.opinion : P.pal.ink;
+  const alpha = kind === 'fact' ? 0.75 : kind === 'wire' ? 0.42 : kind === 'read' ? 0.5 : 0.9;
+  P.stroke(color, a * alpha, P.HW);
   if (kind === 'report') {
-    c.setLineDash([1.5, 4]);
+    c.setLineDash([1.4, 4]);
     c.lineCap = 'round';
   } else if (kind === 'opinion') c.setLineDash([5, 4]);
-  P.line(x0, y0, x1, y1);
+  else if (kind === 'read') c.setLineDash([3, 6]);
+  P.line(x0, y0, lerp(x0, x1, clamp(u)), lerp(y0, y1, clamp(u)));
   c.setLineDash([]);
   c.lineCap = 'butt';
   c.globalAlpha = 1;
 }
 
-/** A chain node of the record: a solid point in a ring. */
-export function factNode(P: Painter, x: number, y: number, a: number) {
-  if (a <= 0.004) return;
-  P.fill(P.pal.paper, a);
-  P.disc(x, y, 5);
-  P.stroke(P.pal.ink, a, 1.2);
-  P.circle(x, y, 5);
-  P.fill(P.pal.ink, a);
-  P.disc(x, y, 2.2);
-  P.ctx.globalAlpha = 1;
+export interface Tick {
+  /** Position along the spine, 0 to 1. */
+  u: number;
+  /** 0 to 1: how far it has clicked in. */
+  on: number;
+  /** Heavier while it is the one just written. */
+  lit?: number;
+  label?: string;
 }
-
-/** A report node: a dotted ring, unverified. */
-export function reportNode(P: Painter, x: number, y: number, a: number) {
-  if (a <= 0.004) return;
-  P.fill(P.pal.paper, a);
-  P.disc(x, y, 5.5);
-  P.stroke(P.pal.muted, a, 1.4);
-  P.ctx.setLineDash([2, 2.5]);
-  P.circle(x, y, 5.5);
-  P.ctx.setLineDash([]);
-  P.ctx.globalAlpha = 1;
-}
-
-/** Plaque text. */
-export function label(P: Painter, s: string, x: number, y: number, a: number, o: { color?: RGB; align?: CanvasTextAlign; size?: number; face?: 'mono' | 'sans'; weight?: number } = {}) {
-  if (a <= 0.004 || !s) return;
-  P.text(s, x, y, { size: o.size ?? MONO_PX, color: o.color ?? P.pal.muted, align: o.align ?? 'left', alpha: a, face: o.face, weight: o.weight });
-}
-
-export type PlateKind = 'plain' | 'dashed' | 'warn' | 'opinion' | 'accent' | 'bad';
 
 /**
- * A plate: a label on paper, with a hairline edge and a mark at its start, so it reads over agents and
- * lines. align says which edge sits at x. Returns its box.
+ * The outside record, as in the films: a hairline that fades at both ends, with a breathing hash tick for
+ * each line written. Ticks never move once written. dir is the side the ticks hang on (+1 down or right).
  */
-export function plate(P: Painter, s: string, x: number, y: number, a: number, kind: PlateKind = 'plain', align: 'left' | 'right' | 'center' = 'left') {
-  if (a <= 0.004) return { x0: x, x1: x };
+export function spine(
+  P: Painter,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  ticks: readonly Tick[],
+  t: number,
+  a: number,
+  o: { dir?: number; labelSide?: number } = {},
+) {
+  if (a <= 0.004) return;
   const c = P.ctx;
-  const tw = P.measure(s, MONO_PX, 400, 'mono');
-  const mark = kind === 'plain' ? 0 : 14;
-  const wdt = tw + 14 + mark;
-  const hgt = 22;
-  const x0 = align === 'left' ? x : align === 'right' ? x - wdt : x - wdt / 2;
-  const y0 = y - hgt / 2;
-  const pal = P.pal;
-  P.fill(pal.paper, a);
-  c.beginPath();
-  c.roundRect(x0, y0, wdt, hgt, 3);
-  c.fill();
-  const edge = kind === 'warn' ? pal.warn : kind === 'opinion' ? pal.opinion : kind === 'accent' ? pal.accent : kind === 'bad' ? pal.bad : pal.wire;
-  P.stroke(edge, a * (kind === 'plain' || kind === 'dashed' ? 0.9 : 1), kind === 'accent' ? 1.9 : 1.2);
-  if (kind === 'dashed') c.setLineDash([3, 3]);
-  c.stroke();
-  c.setLineDash([]);
-  const mx = x0 + 7 + 5;
-  if (kind === 'warn') {
-    P.fill(pal.warn, a);
-    P.disc(mx, y, 3.5);
-  } else if (kind === 'opinion') opinion(P, mx, y, 4.5, a);
-  else if (kind === 'accent') {
-    P.fill(pal.accent, a);
-    P.disc(mx, y, 3.5);
-  } else if (kind === 'dashed') {
-    P.stroke(pal.ink, a * 0.8, 1);
-    c.setLineDash([2, 2]);
-    c.strokeRect(mx - 4, y - 4, 8, 8);
-    c.setLineDash([]);
-  } else if (kind === 'bad') {
-    P.stroke(pal.bad, a, 1.6);
-    P.line(mx - 3.5, y - 3.5, mx + 3.5, y + 3.5);
-    P.line(mx - 3.5, y + 3.5, mx + 3.5, y - 3.5);
-  }
-  const color = kind === 'warn' ? pal.warnInk : kind === 'opinion' ? pal.opinionInk : kind === 'accent' ? pal.accentInk : kind === 'bad' ? pal.bad : pal.ink;
-  P.text(s, x0 + 7 + mark, y, { size: MONO_PX, color, alpha: a, halo: false });
+  const dir = o.dir ?? 1;
+  const gr = c.createLinearGradient(x0, y0, x1, y1);
+  gr.addColorStop(0, css(P.pal.ink, 0));
+  gr.addColorStop(0.1, css(P.pal.ink, 0.45 * a));
+  gr.addColorStop(0.9, css(P.pal.ink, 0.45 * a));
+  gr.addColorStop(1, css(P.pal.ink, 0));
   c.globalAlpha = 1;
-  return { x0, x1: x0 + wdt };
+  c.strokeStyle = gr;
+  c.lineWidth = P.HW;
+  P.line(x0, y0, x1, y1);
+  const len = Math.hypot(x1 - x0, y1 - y0) || 1;
+  // ticks hang perpendicular to the spine
+  const nx = (-(y1 - y0) / len) * dir;
+  const ny = ((x1 - x0) / len) * dir;
+  ticks.forEach((tk, k) => {
+    if (tk.on <= 0.01) return;
+    const px = lerp(x0, x1, tk.u);
+    const py = lerp(y0, y1, tk.u);
+    const breathe = 0.75 + 0.25 * Math.sin(t * 1.1 - k * 0.75);
+    const l = (9 + hash01(k + 400) * 14) * click(clamp(tk.on));
+    const lit = tk.lit ?? 0;
+    P.stroke(P.pal.ink, a * Math.min(1, 0.55 * breathe + 0.45 * lit), lit > 0.05 ? P.BW : P.HW);
+    P.line(px, py, px + nx * l, py + ny * l);
+  });
+  P.ctx.globalAlpha = 1;
 }
 
-/** Position of a loop: phase in [0, 1) of a beat that repeats every `period` seconds. */
+/** Plaque text: 12 px mono on a paper halo. Muted unless a colour is the meaning. */
+export function label(P: Painter, s: string, x: number, y: number, a: number, o: { color?: RGB; align?: CanvasTextAlign } = {}) {
+  if (a <= 0.004 || !s) return;
+  P.text(s, x, y, { size: LABEL_PX, color: o.color ?? P.pal.muted, align: o.align ?? 'left', alpha: a });
+}
+
+/** Width of a label, for keeping it clear of strokes. */
+export const labelW = (P: Painter, s: string) => P.measure(s, LABEL_PX, 400, 'mono');
+
+/** Phase in [0, 1) of a beat that repeats every period seconds. */
 export const cycle = (t: number, period: number, offset = 0) => ((((t + offset) % period) + period) % period) / period;

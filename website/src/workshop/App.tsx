@@ -51,7 +51,7 @@ export function Account({
   return (
     <span key="signin" className="ws-signin-wrap">
       <a className="button small" href={signIn}>
-        Sign in <span className="ws-wide">with GitHub</span>
+        <span>Sign in<span className="ws-wide"> with GitHub</span></span>
       </a>
     </span>
   );

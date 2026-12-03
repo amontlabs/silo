@@ -2,9 +2,7 @@
 
 import { mountCompare } from './compare';
 import { mountCore } from './core';
-import { PRIMITIVES, mountPrimitives } from './primitives';
-
-const pad2 = (n: number) => String(n).padStart(2, '0');
+import { mountPrimitives } from './primitives';
 
 function wireCompare(root: ParentNode) {
   const stage = root.querySelector<HTMLElement>('[data-compare]');
@@ -12,8 +10,9 @@ function wireCompare(root: ParentNode) {
   const modes = [...root.querySelectorAll<HTMLButtonElement>('[data-compare-modes] [data-split]')];
   if (!stage || !grip) return;
   let shownPct = -1;
-  const band = mountCompare(stage, (s) => {
+  const band = mountCompare(stage, (s, gripY) => {
     stage.style.setProperty('--split', `${(s * 100).toFixed(3)}%`);
+    stage.style.setProperty('--grip-y', `${Math.round(gripY)}px`);
     const pct = Math.round(s * 100);
     if (pct === shownPct) return;
     shownPct = pct;
@@ -79,14 +78,11 @@ function wirePrimitives(root: ParentNode) {
   const host = root.querySelector<HTMLElement>('[data-prim-canvas]');
   const tabs = [...root.querySelectorAll<HTMLButtonElement>('[data-prim]')];
   const panel = root.querySelector<HTMLElement>('#prim-panel');
-  const stateLabel = root.querySelector<HTMLElement>('[data-prim-label]');
-  const prev = root.querySelector<HTMLButtonElement>('[data-prim-prev]');
-  const next = root.querySelector<HTMLButtonElement>('[data-prim-next]');
+  const desc = root.querySelector<HTMLElement>('[data-prim-desc]');
   if (!host || !tabs.length) return;
   const band = mountPrimitives(host);
-  let active = 0;
   const choose = (k: number, focus = false) => {
-    active = Math.max(0, Math.min(tabs.length - 1, k));
+    const active = Math.max(0, Math.min(tabs.length - 1, k));
     tabs.forEach((tab, i) => {
       const on = i === active;
       tab.classList.toggle('is-active', on);
@@ -95,9 +91,8 @@ function wirePrimitives(root: ParentNode) {
     });
     if (focus) tabs[active].focus();
     panel?.setAttribute('aria-labelledby', tabs[active].id);
-    if (stateLabel) stateLabel.textContent = `${pad2(active + 1)} / ${pad2(tabs.length)} · ${PRIMITIVES[active]}`;
-    if (prev) prev.disabled = active === 0;
-    if (next) next.disabled = active === tabs.length - 1;
+    // on phones the tabs show only their numbers; the chosen one's sentence sits under the canvas
+    if (desc) desc.textContent = tabs[active].querySelector('.prim-body')?.textContent ?? '';
     band?.setState(active);
   };
   tabs.forEach((tab, i) => {
@@ -118,8 +113,6 @@ function wirePrimitives(root: ParentNode) {
       choose(k, true);
     });
   });
-  prev?.addEventListener('click', () => choose(active - 1));
-  next?.addEventListener('click', () => choose(active + 1));
   choose(0);
 }
 

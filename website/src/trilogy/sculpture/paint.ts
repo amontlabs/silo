@@ -34,6 +34,10 @@ export class Painter {
   HW = 1.4;
   BW = 1.9;
   PR = 2.3;
+  /** CSS pixels per stage pixel, as given to begin(). */
+  viewScale = 1;
+  /** Text that would render smaller than this many CSS pixels is not drawn (0 draws all). */
+  minTextPx = 0;
   private readonly hasLetterSpacing: boolean;
 
   constructor(readonly ctx: CanvasRenderingContext2D) {
@@ -43,6 +47,7 @@ export class Painter {
   begin(pal: SculpturePalette, k: number, viewScale: number) {
     this.pal = pal;
     this.k = k;
+    this.viewScale = viewScale;
     // One CSS pixel in stage pixels. On a phone-sized stage the compensation stops growing, so
     // points and lines keep the sculpture's proportions instead of turning into blobs.
     const css1 = Math.min(3.2, 1 / Math.max(0.05, viewScale));
@@ -103,6 +108,7 @@ export class Painter {
   text(str: string, x: number, y: number, o: TextOptions = {}) {
     const a = o.alpha ?? 1;
     if (a <= 0.004 || !str) return;
+    if (this.minTextPx > 0 && (o.size ?? 22) * this.viewScale < this.minTextPx) return;
     const c = this.ctx;
     this.font(o.size ?? 22, o.weight ?? 400, o.face ?? 'mono');
     c.textAlign = o.align ?? 'left';

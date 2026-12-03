@@ -28,8 +28,8 @@
   opacity: 1;
 }
 .hero h1 {
-  font: 500 40px/1.12 var(--sans);
-  letter-spacing: -0.024em;
+  font: italic 400 38px/1.14 var(--serif);
+  letter-spacing: -0.02em;
   color: var(--ink);
   text-wrap: balance;
 }
@@ -341,6 +341,7 @@
 }
 .stage-bar-right {
   margin-left: auto;
+  transition: opacity 0.18s;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -766,8 +767,8 @@
   border-bottom: 1px solid var(--line);
 }
 .band-title {
-  font: 500 20px/1.25 var(--sans);
-  letter-spacing: -0.012em;
+  font: italic 400 24px/1.25 var(--serif);
+  letter-spacing: -0.014em;
   color: var(--ink);
 }
 /* One segmented control: three quiet buttons on one hairline. */
@@ -831,7 +832,7 @@
 .compare-handle {
   position: absolute;
   z-index: 2;
-  top: 50%;
+  top: var(--grip-y, 50%);
   left: var(--split);
   display: grid;
   place-items: center;
@@ -857,32 +858,6 @@
 .compare-handle:focus-visible {
   outline: 2px solid var(--accent-ink);
   outline-offset: 3px;
-}
-.compare-captions {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  border-top: 1px solid var(--line);
-}
-.caption {
-  padding: 13px var(--gutter) 15px;
-}
-.caption + .caption {
-  border-left: 1px solid var(--line);
-}
-.caption-tag,
-.core-tag {
-  font: 12px/1.4 var(--mono);
-  color: var(--muted);
-}
-.caption-tag.is-silo {
-  color: var(--accent-ink);
-}
-.caption-body {
-  margin-top: 4px;
-  font-size: 14px;
-  line-height: 1.5;
-  color: var(--ink);
-  text-wrap: pretty;
 }
 
 /* The four primitives: a deck of four tabs over one wide canvas. */
@@ -946,135 +921,21 @@
   position: relative;
   height: 430px;
 }
-.prim-bar {
-  display: flex;
-  align-items: center;
-  gap: 10px 20px;
-  min-height: 40px;
-  padding: 0 10px 0 var(--gutter);
-  border-top: 1px solid var(--line);
-}
-.prim-state {
-  font: 12px/1.4 var(--mono);
-  color: var(--ink);
-  white-space: nowrap;
-}
-.prim-nav {
-  display: flex;
-  gap: 2px;
-  margin-left: auto;
-}
-.icon-btn {
-  display: inline-grid;
-  place-items: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 3px;
-  background: transparent;
-  color: var(--muted);
-  transition: background 0.14s, color 0.14s;
-}
-.icon-btn:hover:not(:disabled) {
-  background: var(--surface-hover);
-  color: var(--ink);
-}
-.icon-btn:disabled {
-  opacity: 0.35;
-}
-.icon-btn svg {
-  width: 12px;
-  height: 12px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.5;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-/* The key of the marks, in one row. */
-.key {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 16px;
-  font: 12px/1.4 var(--mono);
-  color: var(--muted);
-}
-.key span,
-.core-contract li {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-}
-.key i,
-.core-contract i {
-  display: inline-block;
-  flex: none;
-}
-.key-control {
-  width: 9px;
-  height: 9px;
-  border-radius: 50%;
-  background: var(--accent);
-}
-.key-hold {
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  border: 2px solid var(--warn);
-}
-.key-opinion {
-  width: 8px;
-  height: 8px;
-  margin: 0 1px;
-  border: 1.5px solid var(--opinion);
-  transform: rotate(45deg);
-}
-.key-deny {
-  width: 10px;
-  height: 10px;
-  background: linear-gradient(45deg, transparent 43%, var(--bad) 43%, var(--bad) 57%, transparent 57%),
-    linear-gradient(-45deg, transparent 43%, var(--bad) 43%, var(--bad) 57%, transparent 57%);
-}
-
-/* The core: what it holds and promises on the left, the primitives converging on it on the right. */
-.core {
-  display: grid;
-  grid-template-columns: 420px minmax(0, 1fr);
-}
-.core-copy {
-  padding: 22px var(--gutter);
-  border-right: 1px solid var(--line);
-}
-.core-copy .band-title {
-  margin-top: 4px;
-}
-.core-body {
-  margin-top: 8px;
-  font-size: 14.5px;
+/* A band's one sentence, beside or under its title. */
+.band-lead {
+  flex: 1 1 420px;
+  max-width: 640px;
+  font-size: 14px;
   line-height: 1.55;
-  color: var(--ink);
-  text-wrap: pretty;
-}
-.core-contract {
-  margin: 16px 0 0;
-  padding: 0;
-  list-style: none;
-  border-top: 1px solid var(--line);
-}
-.core-contract li {
-  display: flex;
-  padding: 8px 0;
-  border-bottom: 1px solid var(--line);
-  font: 12px/1.4 var(--mono);
-  color: var(--ink);
-}
-.core-eg {
-  margin-top: 12px;
-  font: 12px/1.5 var(--mono);
   color: var(--muted);
+  text-wrap: pretty;
 }
 .core-canvas {
   position: relative;
-  min-height: 400px;
+  height: 420px;
+}
+.prim-desc {
+  display: none;
 }
 
 /* Closing: one line and one action. */
@@ -1156,45 +1017,57 @@
   .prim-tab:nth-child(n + 3) {
     border-top: 1px solid var(--line);
   }
-  .core {
-    grid-template-columns: 340px minmax(0, 1fr);
-  }
 }
 @media (max-width: 899px) {
-  .core {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .core-copy {
-    border-right: 0;
-    border-bottom: 1px solid var(--line);
-  }
-  .core-canvas {
-    min-height: 360px;
-  }
   .prim-canvas {
-    height: 360px;
-  }
-  .prim-bar .key {
-    display: none;
+    height: 380px;
   }
 }
 @media (max-width: 640px) {
-  .compare-captions {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .caption + .caption {
-    border-left: 0;
-    border-top: 1px solid var(--line);
-  }
+  /* The four tabs become one compact bar of numbers and the active name; its sentence sits under the canvas. */
   .prim-deck {
-    grid-template-columns: minmax(0, 1fr);
+    display: flex;
   }
-  .prim-tab + .prim-tab {
-    border-left: 0;
-    border-top: 1px solid var(--line);
+  .prim-tab {
+    flex: 0 0 auto;
+    padding: 10px 14px;
+    align-items: baseline;
+  }
+  .prim-tab.is-active {
+    flex: 1 1 auto;
+  }
+  .prim-tab:nth-child(n + 3) {
+    border-top: 0;
+  }
+  .prim-tab:nth-child(3) {
+    border-left: 1px solid var(--line);
+  }
+  .prim-tab .prim-name,
+  .prim-tab .prim-body {
+    display: none;
+  }
+  .prim-tab.is-active .prim-name {
+    display: inline;
+  }
+  .compare-stage {
+    height: 480px;
   }
   .prim-canvas {
-    height: 320px;
+    height: 340px;
+  }
+  .prim-desc {
+    display: block;
+    padding: 12px var(--gutter) 14px;
+    border-top: 1px solid var(--line);
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--muted);
+  }
+  .core-canvas {
+    height: 600px;
+  }
+  .band-title {
+    font-size: 22px;
   }
   .notice {
     grid-template-columns: minmax(0, 1fr);
@@ -1362,7 +1235,7 @@
   .reel-tab,
   .seg button,
   .prim-tab,
-  .icon-btn {
+  .stage-bar-right {
     transition: none !important;
   }
   .stage.is-buffering .stage-scrub-buffer::before {
@@ -1381,9 +1254,12 @@ html:not(.has-js) .core-canvas,
 html:not(.has-js) [data-compare-modes] {
   display: none;
 }
-html:not(.has-js) .core {
-  grid-template-columns: minmax(0, 1fr);
+
+/* Before playback starts, the player's secondary controls stay quiet. */
+.stage.is-idle .stage-bar-right {
+  opacity: 0.55;
 }
-html:not(.has-js) .core-copy {
-  border-right: 0;
+.stage.is-idle .stage-bar-right:hover,
+.stage.is-idle .stage-bar-right:focus-within {
+  opacity: 1;
 }
