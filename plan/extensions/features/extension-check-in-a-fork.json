@@ -1,0 +1,32 @@
+{
+  "name": "Checking a request in a disposable fork",
+  "what": "An extension granted a fork-check tool can ask Silo to run a check inside a disposable copy-on-write fork of a chosen computer, from a checkpoint, while a request waits at the boundary or during a hold. The disposable fork runs with its network closed, no secrets attached, no rotating logins, scheduled jobs off, and no channel back to the target computer. Silo stops and discards the disposable fork automatically when the check finishes, hits its time limit or fails, leaving the target computer untouched and nothing in the bin. Silo hands the extension the check's exit status, bounded output (unverified) and the facts Silo saw from the fork, including disk changes and denied network attempts. From that result the extension can record an opinion, raise an alert, or answer let it go on, deny, or hold with an explanation in the ask. Letting a request go on still leaves it to the rules. Importing the extension shows the fork-check tool as a read path from the chosen computers, and every check run is recorded as a fact. Disposable forks respect the target computer's budget and the Mac's limit on running computers.",
+  "needs": [
+    "extension-tools",
+    "forking-a-computer",
+    "what-a-fork-is-given",
+    "classifier-wait-limit",
+    "grant-shows-its-paths",
+    "budget-of-a-fork",
+    "extension-gives-an-opinion",
+    "request-content-to-an-extension",
+    "explanation-in-an-ask",
+    "extension-that-protects",
+    "fork-run-closed",
+    "extension-that-reads-and-alerts"
+  ],
+  "keeps": [
+    "no-tool-grants-or-destroys",
+    "extension-uses-only-named-tools",
+    "precaution-grants-nothing",
+    "grant-needs-a-fact-or-you",
+    "deny-beats-hold-beats-allow",
+    "allow-hold-deny-only-synchronous",
+    "secret-value-never-inside",
+    "report-never-stored-as-fact"
+  ],
+  "suggest": {
+    "verdict": "take",
+    "why": "Silo already has copy-on-write forks and closed-network runs, so letting an extension test a waiting migration, deploy, push or package install against a disposable fork gives real execution evidence before anything crosses the boundary, without granting access or changing the target computer."
+  }
+}
