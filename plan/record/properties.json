@@ -4,7 +4,12 @@
     "says": "What runs are shown to have written adds up to what the boundary saw change. What is left over is shown as \"unattributed\". It is never spread over the runs.",
     "kind": "safety",
     "check": [
-      "live check"
+      "simulator",
+      "test"
+    ],
+    "at": [
+      "engine/sim/matcher_sim.zig",
+      "engine/src/receipts/matcher/scenarios_test.zig"
     ]
   },
   {
@@ -23,7 +28,13 @@
     "says": "Facts and reports do not pass through the core.",
     "kind": "safety",
     "check": [
-      "types"
+      "types",
+      "test"
+    ],
+    "at": [
+      "engine/check/source_check.zig",
+      "engine/check/planted/record_line_import.zig",
+      "engine/test/record_stream_test.zig"
     ]
   }
 ]

@@ -11,5 +11,7 @@
     "verdict": "take",
     "why": "Forks come and go too often to be added to SSH by hand, and every tool that works on another machine reads these settings."
   },
-  "verdict": "take"
+  "verdict": "take",
+  "started": "2026-12-03",
+  "built": "2026-12-03"
 }

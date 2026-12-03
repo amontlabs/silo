@@ -18,5 +18,7 @@
     "verdict": "take",
     "why": "A fork is how an agent tries something risky without touching its source computer, which `the-shape` names as one of the reasons for Silo."
   },
-  "verdict": "take"
+  "verdict": "take",
+  "started": "2026-12-03",
+  "built": "2026-12-03"
 }

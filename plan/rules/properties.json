@@ -14,7 +14,14 @@
     "kind": "safety",
     "from": "less-sure-less-power",
     "check": [
-      "types"
+      "types",
+      "test"
+    ],
+    "at": [
+      "engine/src/recorder/recorder.zig",
+      "engine/test/record_stream_test.zig",
+      "engine/src/helper/decoders/decoders_test.zig",
+      "engine/src/helper/runner/runner_test.zig"
     ]
   },
   {
