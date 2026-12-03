@@ -102,3 +102,64 @@ Two things this sketch gets wrong on purpose, to stay short. It counts transfer 
 logs, where a real guard compares balances and allowances before and after. And it starts a
 program for each request: starting Node and fetching the chain's state will pass the 5 seconds
 given, so a real one keeps a process running, or holds at once and simulates during the hold.
+
+## Off-chain payment signatures (x402) and uncertain settlements (3 December 2026)
+
+An agent's part, 3 December 2026, from reviewing the x402 payment flow in Agent OS Protocol
+(`docs/http-proofs-and-payments.md` and `docs/agent-wallets-and-payments-plan.md`).
+
+Two cases go beyond a single `eth_sendTransaction` call to a node:
+
+- **HTTP 402 payment signatures (x402).** Earlier research
+  (`research/2026-11-24-record-and-spend/details/keys-and-routes.md`) left x402 out of reach because
+  it assumed the wallet key lived inside the computer. With `blockchain-keys`, the signing key lives
+  in the wallet computer, so an x402 payment still crosses the boundary as a signature request. On
+  EVM chains, an x402 client typically signs a typed-data authorization (such as an EIP-3009
+  `transferWithAuthorization` via `eth_signTypedData_v4`) and sends it in a `PAYMENT-SIGNATURE` HTTP
+  header instead of submitting an RPC transaction. Rather than showing one generic warning, the
+  guard should read the asset, recipient, amount, network and expiry from the typed data. When the
+  boundary also saw the `402 PAYMENT-REQUIRED` quote, the guard can match the signature request
+  against that quote and hold anything that does not match an approved declaration or cap.
+- **Reserving a cap before signing and reconciling uncertain settlements.** If an HTTP response or
+  chain receipt is lost after the wallet signs a transaction or payment authorization, the spend may
+  still settle on chain. A cap counted only from returned receipts misses that spend, and letting
+  the agent sign a fresh nonce on retry can spend twice. Any spend limit in this extension should
+  reserve the amount before letting a signing request pass, keep the reservation locked while
+  settlement is uncertain, and release it only after checking the recorded nonce and expiry against
+  finalized chain state. On retry, the caller replays the original signed payload instead of asking
+  for a new signature.
+
+## Simulating with Guillotine (3 December 2026)
+
+polarzero, 3 December 2026, noted that `evmts/guillotine` is ready for beta and would fit
+`transaction-guard` as a first-class extension to test and showcase.
+
+An agent's part, 3 December 2026, checked against `evmts/guillotine` (`v0.1.1` Beta, `main` on 3
+December 2026):
+
+- **Coverage and toolchain.** Guillotine is an Ethereum Virtual Machine in Zig `0.17.1`, the same
+  version Silo's engine uses. It passes the official Ethereum Execution Spec Tests through Osaka
+  (`66,652 / 66,652`), includes Base and OP Stack L2 execution in its `layer2` module (Bedrock
+  through Jovian, with L1 data and operator fees), and handles EIP-7702 authorization lists.
+- **Fit for `transaction-guard`.** The Node and Tevm sketch above noted that starting Node per
+  request would pass a 5-second hold limit. A compiled Zig binary running inside the extension's
+  computer avoids runtime startup overhead and executes mainnet DeFi calls in microseconds.
+  Guillotine also provides two mechanisms the sketch had to fake with log counting:
+  - `CallbackHostDb` (`src/callback_host_db.zig`, `GuillotineHostVTable`) lazily loads accounts,
+    bytecode and storage slots from an external store into an in-memory overlay with snapshot and
+    revert support. A host I/O error aborts execution instead of silently returning zero state.
+  - `CallTracer` (`src/tracer/inspectors.zig`) records nested internal calls (ETH transfers,
+    `DELEGATECALL`, contract creation and reverts), alongside `EvmResult`'s logs, selfdestructs,
+    accessed addresses and `dumpState` for before-and-after balance and storage diffs.
+- **Native Zig module over the C ABI or TypeScript SDK.** In `sdks/c/include/guillotine.h`,
+  `guillotine_evm_create_with_host` creates a fixed Osaka mainnet handle without `CallTracer` or
+  `layer2` fee rules, and `@tevm/guillotine` does not yet expose external host-state callbacks.
+  Using Guillotine as a Zig package (`dep.module("evm")` and `dep.module("layer2")`) inside the
+  extension computer gives `CallbackHostDb`, `CallTracer` and L2 execution in one binary.
+- **What the extension still builds itself.** Guillotine's `src/provider/` is an internal example
+  helper and is not exported as a public module in `src/modules.build.zig`. The extension supplies
+  its own JSON-RPC state reader behind `CallbackHostDb` (`eth_getBlockByNumber`, `eth_getBalance`,
+  `eth_getTransactionCount`, `eth_getCode`, `eth_getStorageAt`), pinned to one block number so chain
+  state does not drift mid-simulation. Building Guillotine from source currently requires Rust
+  stable for its BN254 and BLS12-381 static crypto wrappers, which the extension's recipe or
+  prebuilt binary has to account for.
