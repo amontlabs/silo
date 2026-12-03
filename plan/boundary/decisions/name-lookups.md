@@ -56,10 +56,10 @@ Agents' research of 24 November 2026, from the products' own documentation.
 
 ## Audit notes (December 2026)
 
-An agent's part, 2 December 2026, from `research/2026-12-01-boundary-wave3-hardening`,
-`research/2026-12-01-vm-kernel-patches-exploit-audit` and
-`research/2026-12-01-boundary-parsers-exploit-audit`.
-Three cases the answer does not settle:
+An agent's part, 2–3 December 2026, from `research/2026-12-01-boundary-wave3-hardening`,
+`research/2026-12-01-vm-kernel-patches-exploit-audit`,
+`research/2026-12-01-boundary-parsers-exploit-audit` and `engine/src/helper/boundary/dns.zig`.
+Four cases the answer does not settle:
 
 - **A proxy in fake-IP mode.** Surge, ClashX and similar tools answer every lookup on the Mac with
   an address in `198.18.0.0/15`. If Silo asks the Mac's resolver, the private-address rule refuses
@@ -72,3 +72,9 @@ Three cases the answer does not settle:
 - **The address Silo finds itself.** The boundary resolves names itself, and that address never
   passes the network stack's rule. Proposed: "Every connection Silo opens on a computer's behalf, by
   address or by name, is held to the same rule."
+- **How long a resolved address stays valid.** The boundary remembers an address it gave for a
+  listed host for `max(TTL, 60 s) + 60 s`, with the upstream TTL capped at 3600 s
+  (`engine/src/helper/boundary/dns.zig`). A program that caches an address longer than that, such as
+  a long-lived worker or a runtime with a fixed cache, has its next connection refused until it
+  looks the name up again. How long Silo keeps a resolved address, and whether to match or extend
+  the DNS TTL, is polarzero's to rule.

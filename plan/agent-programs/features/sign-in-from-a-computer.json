@@ -9,5 +9,7 @@
     "verdict": "take",
     "why": "Without it, an OAuth sign-in inside a headless Linux computer never finishes cleanly, and Silo never touches or stores the subscription credential."
   },
-  "verdict": "take"
+  "verdict": "take",
+  "started": "2026-12-03",
+  "built": "2026-12-03"
 }

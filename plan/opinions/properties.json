@@ -4,7 +4,14 @@
     "says": "An opinion is stored apart from the record, says whose it is (the classifier's name and version, or you), and can lag behind the record.",
     "kind": "safety",
     "check": [
-      "types"
+      "types",
+      "test"
+    ],
+    "at": [
+      "engine/src/helper/runner/runner_test.zig",
+      "engine/src/helper/runner/managed_record.zig",
+      "engine/src/receipts/matcher/opinions.zig",
+      "engine/src/receipts/matcher/scenarios_test.zig"
     ]
   },
   {

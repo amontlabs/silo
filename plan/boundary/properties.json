@@ -4,7 +4,13 @@
     "says": "The record shows what was sent to each host for the traffic Silo opens, and the sizes for the rest, not only which hosts were reached.",
     "kind": "safety",
     "check": [
-      "live check"
+      "live check",
+      "test"
+    ],
+    "at": [
+      "engine/test/record_stream_test.zig",
+      "engine/src/helper/decoders/decoders_test.zig",
+      "engine/src/helper/boundary/relay.zig"
     ]
   },
   {
@@ -20,7 +26,14 @@
     "says": "Denied attempts are recorded: the host and the time as facts, the process as a report.",
     "kind": "safety",
     "check": [
-      "simulator"
+      "simulator",
+      "test"
+    ],
+    "at": [
+      "engine/test/record_stream_test.zig",
+      "engine/src/helper/boundary/relay.zig",
+      "engine/src/helper/boundary/dns.zig",
+      "engine/src/receipts/matcher/scenarios_test.zig"
     ]
   },
   {
@@ -29,6 +42,13 @@
     "kind": "safety",
     "check": [
       "hostile test"
+    ],
+    "at": [
+      "engine/src/helper/boundary/test/track5_ported_test.zig",
+      "engine/src/helper/boundary/test/wave3d_test.zig",
+      "engine/src/helper/boundary/test/wave5f_test.zig",
+      "engine/src/helper/boundary/redact.zig",
+      "engine/src/helper/runner/runner_test.zig"
     ]
   },
   {
@@ -37,6 +57,13 @@
     "kind": "safety",
     "check": [
       "hostile test"
+    ],
+    "at": [
+      "engine/test/auth_hostile.zig",
+      "engine/src/helper/boundary/test/track5_ported_test.zig",
+      "engine/src/helper/boundary/record.zig",
+      "engine/test/record_stream_test.zig",
+      "app/Tests/SiloAppTests/AppTracerTests.swift"
     ]
   },
   {
@@ -44,7 +71,12 @@
     "says": "Swapping a secret into a request leaves every other byte of the request unchanged.",
     "kind": "safety",
     "check": [
-      "live check"
+      "live check",
+      "test"
+    ],
+    "at": [
+      "engine/src/helper/boundary/swap.zig",
+      "engine/src/helper/boundary/relay.zig"
     ]
   }
 ]

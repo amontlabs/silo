@@ -5,6 +5,13 @@
     "kind": "safety",
     "check": [
       "hostile test"
+    ],
+    "at": [
+      "engine/src/helper/boundary/relay.zig",
+      "engine/src/helper/boundary/swap.zig",
+      "engine/src/helper/boundary/redact.zig",
+      "engine/src/helper/boundary/test/wave3d_test.zig",
+      "engine/src/helper/boundary/test/wave5f_test.zig"
     ]
   }
 ]

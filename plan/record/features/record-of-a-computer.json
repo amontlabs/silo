@@ -17,5 +17,7 @@
     "verdict": "take",
     "why": "The outside record is the core of Silo, and receipts, diffs and model calls all write to and read from it."
   },
-  "verdict": "take"
+  "verdict": "take",
+  "started": "2026-12-03",
+  "built": "2026-12-03"
 }
