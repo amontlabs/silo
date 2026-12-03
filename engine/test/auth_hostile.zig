@@ -5,6 +5,8 @@
 //! - where a call comes from is the socket's, never what the call says: a frame that claims
 //!   another origin is refused, and calls on a socket of computers are refused as `not_allowed`;
 //! - a malformed frame closes the connection and never reaches the core;
+//! - on a Mac, a message is taken only with the nonce the engine welcomed its own process with,
+//!   the process the kernel's audit token names: another real process's nonce is refused;
 //! - a peer that ends its side between frames still gets every answer it is owed;
 //! - a secret's value is in no file of the data directory, no snapshot, no event, no record line
 //!   and no receipt export.
@@ -251,6 +253,89 @@ test "a message is taken only from the peer the welcome was sent to: one that be
     try r.stop(gpa);
 }
 
+/// The child's side of the test below: it connects, is welcomed, hands its nonce to its parent
+/// through `out`, waits for a byte on `in`, then registers echoing that nonce. It exits 0 when
+/// registered. It allocates nothing: the process it was forked from has other threads.
+fn registerAsChild(path: []const u8, buf: *socket.FrameBuf, in: c_int, out: c_int) u8 {
+    const fd = socket.connect(path) catch return 2;
+    socket.setTimeouts(fd, 5000);
+    var h: api.Hello = .{ .versions = .{}, .role = .command };
+    h.versions.append(api.version) catch return 2;
+    socket.sendMessage(fd, buf, .hello, 0, 0, &socket.no_nonce, &h) catch return 2;
+    var n: u64 = 0;
+    const got = socket.readFrame(fd, buf, &n);
+    const welcome = switch (got) {
+        .message => |m| m,
+        .closed, .bad, .refuse => return 3,
+    };
+    var w: api.Welcome = undefined;
+    socket.decodeBody(.welcome, &welcome, &w) catch return 3;
+    if (std.c.write(out, &w.nonce, w.nonce.len) != w.nonce.len) return 4;
+    var go: [1]u8 = undefined;
+    if (std.c.read(in, &go, 1) != 1) return 5;
+    socket.sendRaw(fd, buf, .register, 0, 0, &w.nonce, 0) catch return 6;
+    return switch (socket.readFrame(fd, buf, &n)) {
+        .message => |m| if (m.header.kind == .registered) 0 else 7,
+        .closed, .bad, .refuse => 8,
+    };
+}
+
+test "on a Mac, a nonce the engine welcomed another real process with is refused, and taken from that process" {
+    if (!sys.is_darwin) return error.SkipZigTest;
+    var tmp = try support.TmpDir.make("auth-real-peer");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    // No test token: the engine reads each peer's audit token from the kernel.
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+
+    var pbuf: sys.PathBuf = undefined;
+    const path = try loop.datadir.socketPathOf(&pbuf, tmp.path());
+    const child_buf = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(child_buf);
+    var to_child: [2]c_int = undefined;
+    var to_parent: [2]c_int = undefined;
+    if (std.c.pipe(&to_child) != 0 or std.c.pipe(&to_parent) != 0) return error.PipeFailed;
+    defer for ([_]c_int{ to_child[0], to_child[1], to_parent[0], to_parent[1] }) |fd| sys.close(fd);
+
+    const child = std.c.fork();
+    if (child < 0) return error.ForkFailed;
+    if (child == 0) std.c._exit(registerAsChild(path, child_buf, to_child[0], to_parent[1]));
+    var child_waited = false;
+    defer if (!child_waited) {
+        _ = std.c.kill(child, std.c.SIG.KILL);
+        var st: c_int = 0;
+        _ = std.c.waitpid(child, &st, 0);
+    };
+
+    var nonce: [api.nonce_size]u8 = undefined;
+    try testing.expectEqual(@as(isize, nonce.len), std.c.read(to_parent[0], &nonce, nonce.len));
+
+    // This process, welcomed with a nonce of its own, sends the child's: refused, and nothing of
+    // it reaches the core.
+    var raw = try Raw.open(tmp.path());
+    defer raw.close();
+    try raw.hello();
+    try testing.expect(!std.mem.eql(u8, &raw.nonce, &nonce));
+    const before = r.engine.state().last_input;
+    try socket.sendRaw(raw.fd, raw.buf, .register, 0, 0, &nonce, 0);
+    try testing.expectEqual(@as(?api.ErrorCode, .unauthenticated), try raw.errorThenClose());
+    try testing.expectEqual(before, r.engine.state().last_input);
+
+    // The child, the process the kernel's token names for its connection, is taken with it.
+    try testing.expectEqual(@as(isize, 1), std.c.write(to_child[1], "g", 1));
+    var st: c_int = 0;
+    try testing.expectEqual(child, std.c.waitpid(child, &st, 0));
+    child_waited = true;
+    try testing.expect(std.c.W.IFEXITED(@bitCast(st)));
+    try testing.expectEqual(@as(u32, 0), std.c.W.EXITSTATUS(@bitCast(st)));
+    try testing.expect(r.engine.state().last_input > before);
+
+    stopped = true;
+    try r.stop(gpa);
+}
+
 const Malformed = enum { bad_magic, old_version, later_version, bad_crc, oversized, nonce_not_echoed, unknown_kind, short_body };
 
 fn sendMalformed(raw: *Raw, which: Malformed) !void {
@@ -261,7 +346,7 @@ fn sendMalformed(raw: *Raw, which: Malformed) !void {
     switch (which) {
         .bad_magic => header[0] = 'X',
         .old_version => std.mem.writeInt(u16, header[4..6], 1, .little),
-        .later_version => std.mem.writeInt(u16, header[4..6], 3, .little),
+        .later_version => std.mem.writeInt(u16, header[4..6], 4, .little),
         .bad_crc => header[12] ^= 0xff,
         .oversized => std.mem.writeInt(u32, header[8..12], api.body_size_max + 1, .little),
         // A nonce that is not the one the welcome gave, or a frame before any welcome.
@@ -282,7 +367,8 @@ test "a hello that offers only another version of the protocol is refused by nam
     var stopped = false;
     errdefer if (!stopped) r.stop(gpa) catch {};
     // Version 1, of before computers were peers, and a later one.
-    for ([_]u16{ 1, 3 }) |other| {
+    // Version 2, before the welcome carried its nonce, refused cleanly as the others.
+    for ([_]u16{ 1, 2, 4 }) |other| {
         var raw = try Raw.open(tmp.path());
         defer raw.close();
         var h: api.Hello = .{ .versions = .{}, .role = .command };

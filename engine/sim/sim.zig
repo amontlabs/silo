@@ -319,7 +319,7 @@ test "planted in the loop around the core: every fault is caught by its law" {
         try catches(.none, fault);
         planted += 1;
     }
-    try testing.expectEqual(@as(usize, 11), planted);
+    try testing.expectEqual(@as(usize, 16), planted);
 }
 
 /// The faults planted in the core itself, and the fault of the list each one is.

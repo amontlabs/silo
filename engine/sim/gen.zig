@@ -100,6 +100,11 @@ const Pressure = struct {
         approve_expired,
         /// Ticks until no link is pending.
         clear,
+        /// A link with a callback, approved, then the faults stop while its port is being bound:
+        /// the sign-in completes.
+        sign_in_request,
+        sign_in_approve,
+        sign_in_settle,
         /// Link requests, then as many approvals, with no driver answering.
         request,
         approve,
@@ -151,13 +156,15 @@ const Pressure = struct {
             },
             // Links of every computer that runs, none with a callback: approved, each starts an
             // operation, until no operation has room.
+            .sign_in_request => out.* = linkRequestOf(0, url),
+            .sign_in_settle => out.* = .{ .settle = .{ .clients = false } },
             .request, .overflow_request => out.* = linkRequestOf(p.left, if (p.left % 2 == 0) url else plain_url),
             .late_jump => out.* = .{ .clock = .{ .advance_ns = limits.link_ttl_ns, .backwards = false, .around = actions.calm } },
             .late_failures => out.* = .{ .driver = .{ .pick = actions.asked_last, .outcome = if (p.left % 2 == 0) .{ .failed = .failed } else .gave_up, .around = actions.calm } },
             .jump => out.* = .{ .clock = .{ .advance_ns = limits.link_ttl_ns, .backwards = false, .around = actions.calm } },
             .clear => out.* = .{ .clock = .{ .advance_ns = 0, .backwards = false, .around = actions.calm } },
             // The first caller approves the oldest pending link.
-            .approve_expired, .approve, .overflow_approve => out.* = call(.{ .links = .{ .approve = .{ .link = (Pick{ .held = true, .index = 0 }).as(ids.LinkId) } } }),
+            .approve_expired, .sign_in_approve, .approve, .overflow_approve => out.* = call(.{ .links = .{ .approve = .{ .link = (Pick{ .held = true, .index = 0 }).as(ids.LinkId) } } }),
         }
         p.left -= 1;
         if (p.left == 0) p.advance();
@@ -179,7 +186,10 @@ const Pressure = struct {
             .fill_links => p.* = .{ .stage = .jump, .left = 1 },
             .jump => p.* = .{ .stage = .approve_expired, .left = slack },
             .approve_expired => p.* = .{ .stage = .clear, .left = (limits.links + per_tick - 1) / per_tick },
-            .clear => p.* = .{ .stage = .request, .left = limits.links, .round = 0 },
+            .clear => p.* = .{ .stage = .sign_in_request, .left = 1 },
+            .sign_in_request => p.* = .{ .stage = .sign_in_approve, .left = 1 },
+            .sign_in_approve => p.* = .{ .stage = .sign_in_settle, .left = 1 },
+            .sign_in_settle => p.* = .{ .stage = .request, .left = limits.links, .round = 0 },
             .request => p.* = .{ .stage = .approve, .left = limits.links, .round = p.round },
             .approve => p.* = if (p.round + 1 < rounds)
                 .{ .stage = .request, .left = limits.links, .round = p.round + 1 }
@@ -664,6 +674,7 @@ test "pressure fills the links, leaves some past their time and asks for one ope
     var requests: usize = 0;
     var approvals: usize = 0;
     var ticks: usize = 0;
+    var settles: usize = 0;
     var steps: usize = 0;
     while (p.next(action)) : (steps += 1) {
         try testing.expect(steps < 100_000);
@@ -672,9 +683,12 @@ test "pressure fills the links, leaves some past their time and asks for one ope
             .call => approvals += 1,
             .clock => ticks += 1,
             .driver => {},
-            .register, .registers, .stale_result, .malformed, .follow, .connect, .restart, .save, .rebuild, .read, .settle => return error.TestUnexpectedResult,
+            // Once: the faults stop while a sign-in's port is being bound.
+            .settle => settles += 1,
+            .register, .registers, .stale_result, .malformed, .follow, .connect, .restart, .save, .rebuild, .read => return error.TestUnexpectedResult,
         }
     }
+    try testing.expectEqual(@as(usize, 1), settles);
     try testing.expect(requests > limits.links + limits.operations);
     try testing.expect(approvals > limits.operations);
     try testing.expect(ticks >= 2);

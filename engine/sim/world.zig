@@ -131,6 +131,22 @@ const Asked = struct {
     restarted: bool,
 };
 
+/// Whether `effect` makes a checkpoint, restores one or forks one.
+fn checkpointWork(effect: *const core.Effect) bool {
+    return switch (effect.*) {
+        .create_checkpoint, .restore_checkpoint, .fork_computer => true,
+        else => false,
+    };
+}
+
+/// One helper of one computer.
+const Helper = struct {
+    computer: ids.ComputerId,
+    gen: u32,
+    /// The engine showed the computer without a helper since, no operation holding it.
+    shown_gone: bool = false,
+};
+
 const Fed = union(enum) {
     /// Validation refused the input; it never reached the core.
     refused: api.ErrorCode,
@@ -181,6 +197,9 @@ pub fn World(comptime core_fault: core.Planted) type {
         asked_again: std.ArrayList(Asked) = .empty,
         delivered: std.ArrayList(DriverResult) = .empty,
         catalog: Catalog = .{},
+        /// The helpers seen gone, each by its computer and generation: a helper that exited
+        /// tells nothing more.
+        dead: std.ArrayList(Helper) = .empty,
         next_history: u128 = first_history,
         awake: u64 = 0,
 
@@ -242,6 +261,7 @@ pub fn World(comptime core_fault: core.Planted) type {
             const gpa = w.gpa;
             w.digests.deinit(gpa);
             w.asked.deinit(gpa);
+            w.dead.deinit(gpa);
             w.asked_again.deinit(gpa);
             w.delivered.deinit(gpa);
             w.catalog.deinit(gpa);
@@ -348,6 +368,7 @@ pub fn World(comptime core_fault: core.Planted) type {
             w.asked.clearRetainingCapacity();
             w.delivered.clearRetainingCapacity();
             w.catalog.clear();
+            w.dead.clearRetainingCapacity();
             w.cov.newHistory();
             same.project(w.scratch_view, w.state);
             w.lockstep.resetTo(w.scratch_view);
@@ -450,6 +471,7 @@ pub fn World(comptime core_fault: core.Planted) type {
                 w.fail(broken.law, broken.detail);
                 return .lost;
             }
+            w.markShownGone();
             if (!out.changed) {
                 w.cov.record(&t);
                 return .{ .applied = .{ .out = out, .reply_lost = false } };
@@ -814,17 +836,29 @@ pub fn World(comptime core_fault: core.Planted) type {
         fn doObserve(w: *Self, a: *const actions.Observe) !void {
             var observation = a.observation;
             w.resolve(input.RawObservation, &observation);
+            var exit: ?Helper = null;
             switch (observation) {
                 .link_requested => |*l| {
                     // A program asks from a computer that runs: when the one picked does not and
                     // another does, the link is that one's.
                     l.computer = w.running(l.computer, l.helper_gen);
                     l.helper_gen = w.helperGen(l.computer, l.helper_gen);
+                    // A program runs only in a helper that has not exited.
+                    if (w.isDead(l.computer, l.helper_gen)) return;
                     if (laws.rowOf(&w.state.computers, l.computer) == null) w.cov.fault(.observation_of_nothing);
                 },
                 .computer_exited => |*e| {
                     e.helper_gen = w.helperGen(e.computer, e.helper_gen);
-                    if (laws.rowOf(&w.state.computers, e.computer) == null) w.cov.fault(.observation_of_nothing);
+                    // A helper exits once.
+                    if (w.isDead(e.computer, e.helper_gen)) return;
+                    if (laws.rowOf(&w.state.computers, e.computer)) |row| {
+                        // Only a helper that may run in the computer's state can be seen gone.
+                        const runs = switch (core.moves.exited(row.state)) {
+                            .ignored => false,
+                            .stopped, .held => true,
+                        };
+                        if (runs and row.helper_gen == e.helper_gen) exit = .{ .computer = e.computer, .gen = e.helper_gen };
+                    } else w.cov.fault(.observation_of_nothing);
                 },
                 .port_finished => |ref| if (laws.rowOf(&w.state.ports, ref.port)) |port| {
                     switch (port.state) {
@@ -835,8 +869,93 @@ pub fn World(comptime core_fault: core.Planted) type {
             }
             switch (try w.feed(&.{ .observation = observation }, a.around)) {
                 .refused => w.fail(.refused_input_never_reaches_the_core, "an observation was refused by validation"),
-                .lost, .applied => {},
+                // An exit the engine lost is told again: the helper is gone only once one is taken.
+                .lost => {},
+                .applied => if (exit) |h| try w.dead.append(w.gpa, h),
             }
+        }
+
+        /// Marks each helper seen gone whose computer the engine now shows without one, no
+        /// operation holding it: what the computer does after is another run's.
+        fn markShownGone(w: *Self) void {
+            for (w.dead.items) |*h| {
+                if (h.shown_gone) continue;
+                const row = laws.rowOf(&w.state.computers, h.computer) orelse {
+                    h.shown_gone = true;
+                    continue;
+                };
+                if (row.op != null) continue;
+                if (laws.deadHelperGone(w.state, h.computer, h.gen) == null) h.shown_gone = true;
+            }
+        }
+
+        /// The first effect from `from` on that a driver answers once the faults stop: under a
+        /// planted fault, a driver that never answers one kind of effect leaves it unanswered.
+        fn nextToAnswer(w: *const Self, from: usize) ?usize {
+            var i = from;
+            while (i < w.asked.items.len) : (i += 1) {
+                const effect = &w.asked.items[i].row.effect;
+                const skipped = switch (effect.*) {
+                    .create_checkpoint, .restore_checkpoint => w.plants(.checkpoint_never_answered) and w.makesOrRestoresACheckpoint(w.asked.items[i].row.op),
+                    .update_network_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret => w.plants(.policy_never_answered),
+                    .open_port => w.plants(.bind_never_answered) and w.bindsAWantedLink(w.asked.items[i].row.op),
+                    else => false,
+                };
+                if (!skipped) return i;
+            }
+            return null;
+        }
+
+        /// Whether operation `op` makes a checkpoint or restores one: not the save of a control
+        /// or a drop.
+        fn makesOrRestoresACheckpoint(w: *const Self, op: ids.OperationId) bool {
+            const row = laws.rowOf(&w.state.operations, op) orelse return false;
+            return switch (row.work) {
+                .create_checkpoint, .restore => true,
+                else => false,
+            };
+        }
+
+        /// Whether operation `op` binds the callback port of a link still wanted.
+        fn bindsAWantedLink(w: *const Self, op: ids.OperationId) bool {
+            const row = laws.rowOf(&w.state.operations, op) orelse return false;
+            return switch (row.work) {
+                .bind_callback => |*b| laws.signInWanted(w.state, b),
+                else => false,
+            };
+        }
+
+        /// Whether the helper of generation `gen` of `computer` was seen gone.
+        fn isDead(w: *const Self, computer: ids.ComputerId, helper_gen: u32) bool {
+            for (w.dead.items) |h| {
+                if (h.computer == computer and h.gen == helper_gen) return true;
+            }
+            return false;
+        }
+
+        /// `operations_succeed_without_faults`: the operation `op`, whose effect `effect` its
+        /// driver was told to answer done, did not end failed when the catalog held what it
+        /// asks for. `after` is the last event before the answer.
+        fn succeeded(w: *const Self, op: ids.OperationId, effect: *const core.Effect, after: u64) ?[]const u8 {
+            const held = switch (effect.*) {
+                .create_checkpoint => true,
+                .fork_computer => |e| w.catalog.made.contains(ids.raw(e.checkpoint)),
+                .restore_checkpoint => |e| w.catalog.made.contains(ids.raw(e.checkpoint)),
+                else => return null,
+            };
+            if (!held) return null;
+            var seq = after + 1;
+            while (seq <= w.state.ring.last) : (seq += 1) {
+                const record = w.state.ring.get(seq) orelse continue;
+                switch (record.event) {
+                    .operation_finished => |f| if (f.op == op) switch (f.outcome) {
+                        .done => {},
+                        else => return "a checkpoint, restore or fork its driver made ended failed",
+                    },
+                    else => {},
+                }
+            }
+            return null;
         }
 
         /// `computer` when it listens or is no computer the state holds; else the computer that
@@ -1117,11 +1236,24 @@ pub fn World(comptime core_fault: core.Planted) type {
             // counted when it had something to bring to an end: an operation under way, a link
             // pending, a client behind.
             const under_way = w.state.operations.len != 0;
+            const wanted = laws.wantedSignIns(w.state);
+            const ring_before = w.state.ring.last;
+            var checkpoint_work = false;
+            for (w.state.operations.constSlice()) |*op| switch (op.work) {
+                .create_checkpoint, .restore, .fork => checkpoint_work = true,
+                else => {},
+            };
             var answers: usize = 0;
             const stuck: usize = if (w.plants(.driver_never_answers)) 1 else 0;
             while (answers < laws.bounds.drain_answers) : (answers += 1) {
-                if (w.asked.items.len > stuck) {
-                    try w.answer(stuck, .ok, actions.calm);
+                if (w.nextToAnswer(stuck)) |index| {
+                    const asked = w.asked.items[index].row;
+                    const last = w.state.ring.last;
+                    // Planted: a driver says it failed to make a checkpoint, a restore or a fork.
+                    const told: DriverOutcome = if (w.plants(.checkpoint_driver_fails) and checkpointWork(&asked.effect)) .{ .failed = .disk_too_small } else .ok;
+                    try w.answer(index, told, actions.calm);
+                    if (w.violation != null) return;
+                    if (w.succeeded(asked.op, &asked.effect, last)) |detail| return w.fail(.operations_succeed_without_faults, detail);
                 } else {
                     // An effect waiting to be asked again goes out once the clock passes its wait.
                     var wait: ?u64 = null;
@@ -1135,19 +1267,42 @@ pub fn World(comptime core_fault: core.Planted) type {
                 }
                 if (w.violation != null) return;
             }
+            if (checkpoint_work) w.cov.checked(.operations_succeed_without_faults);
+            for (w.dead.items) |h| {
+                if (h.shown_gone) continue;
+                // Still held: the operation that holds it is the law of operations' to end.
+                if (laws.rowOf(&w.state.computers, h.computer)) |row| if (row.op != null) continue;
+                if (laws.deadHelperGone(w.state, h.computer, h.gen)) |detail| return w.fail(.dead_helper_never_shown_alive, detail);
+            }
+            if (w.dead.items.len != 0) w.cov.checked(.dead_helper_never_shown_alive);
+            if (laws.checkpointWorkSettled(w.state)) |detail| return w.fail(.checkpoint_work_settles, detail);
+            if (checkpoint_work) w.cov.checked(.checkpoint_work_settles);
+            if (laws.policyConverged(w.state)) |detail| return w.fail(.policy_converges, detail);
+            if (w.state.computers.len != 0) w.cov.checked(.policy_converges);
+            if (laws.signInsCompleted(w.state, &wanted, ring_before)) |detail| return w.fail(.a_fault_free_sign_in_completes, detail);
+            if (wanted.len != 0) w.cov.checked(.a_fault_free_sign_in_completes);
             if (laws.operationsEnded(w.state)) |detail| return w.fail(.operations_end_once_drivers_answer, detail);
             if (under_way) w.cov.checked(.operations_end_once_drivers_answer);
 
             // The clock passes every link's time, then ticks again while the core asks for it.
             const pending = w.state.links.len != 0;
+            var oneshot = false;
+            for (w.state.ports.constSlice()) |*port| switch (port.kind) {
+                .oneshot_callback => oneshot = true,
+                .forward => {},
+            };
             if (!w.plants(.clock_stands_still)) w.awake += limits.link_ttl_ns;
             var ticks: usize = 0;
             while (ticks < laws.bounds.expiry_ticks) : (ticks += 1) {
+                // Planted: the clock passes a one-shot port's time, and the engine is never told.
+                if (w.plants(.clock_never_read) and oneshot) break;
                 const deadline = try w.tick(w.awake, actions.calm);
                 if (w.violation != null) return;
                 const due = deadline orelse break;
                 if (due > w.awake) break;
             }
+            if (laws.portsEnded(w.state, w.awake)) |detail| return w.fail(.ports_end_once_their_time_passed, detail);
+            if (oneshot) w.cov.checked(.ports_end_once_their_time_passed);
             if (laws.linksResolved(w.state)) |detail| return w.fail(.links_resolve_once_their_time_passed, detail);
             if (pending) w.cov.checked(.links_resolve_once_their_time_passed);
 
