@@ -344,7 +344,7 @@ pub const Unescaper = struct {
                                 if (digits > 6) return .raw;
                                 cp = cp * 16 + d;
                             }
-                            return if (k + 1 >= buf_len) .raw else .more;
+                            return if (k + 1 > buf_len) .raw else .more;
                         }
                         if (b.len < 6) return .more;
                         const hi = hexByte(b[2], b[3]) orelse return .raw;
@@ -553,4 +553,22 @@ test "text in UTF-16 or UTF-32 reads as its ASCII in the view" {
             try testing.expectEqualStrings(case[1], c.out.items);
         }
     }
+}
+
+test "a \\u{...} escape exactly buf_len bytes long decodes, fed in pieces of any size" {
+    // `\u{`, 42 zeros, `41`, `}`: 48 bytes, as many as one escape may be read from.
+    const text = "\\u{" ++ "000000000000000000000000000000000000000000" ++ "41}";
+    comptime std.debug.assert(text.len == Unescaper.buf_len);
+    for ([_]usize{ 1, 2, 5, 47, 48 }) |piece| {
+        var c: Collect = .{};
+        defer c.deinit();
+        viewOf("x" ++ text ++ "y", piece, &c);
+        try testing.expectEqualStrings("xAy", c.out.items);
+    }
+    // One byte longer stays as it is.
+    const long = "\\u{" ++ "0000000000000000000000000000000000000000000" ++ "41}";
+    var c: Collect = .{};
+    defer c.deinit();
+    viewOf(long, 1, &c);
+    try testing.expectEqualStrings(long, c.out.items);
 }
