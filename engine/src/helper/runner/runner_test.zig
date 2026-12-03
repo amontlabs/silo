@@ -1650,3 +1650,26 @@ test "a commit the disk source gives gets its opinion written to opinions.jsonl"
     try testing.expect(std.mem.indexOf(u8, text[0..n], "\"fact_index\":0") != null);
     try run.stop();
 }
+
+test "a commit the disk source gives just before the stop still gets its opinion" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const obs = run.r.obs orelse return error.TestUnexpectedResult;
+    var f: matcher.types.FileFact = .{ .op = .change, .file = .{ .dev = managed.root_devs[0], .ino = 21, .gen = 1 } };
+    f.ranges[0] = .{ .start = 41, .len = 1 };
+    f.range_count = 1;
+    // A machine with no rings: nothing drains while it runs, so the fact waits in the bridge
+    // until the stop.
+    obs.sink.emit(obs.sink.ctx, .{ .fact = .{ .commit = 1, .fact = f, .checksum_unchecked = false } });
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
+    try run.stop();
+    var pb: sys.PathBuf = undefined;
+    const fd = try sys.open(try sys.pathZ(&pb, "{s}/opinions.jsonl", .{w.dir()}), .read);
+    defer sys.close(fd);
+    var text: [4096]u8 = undefined;
+    const n = try sys.readFull(fd, &text);
+    try testing.expect(std.mem.indexOf(u8, text[0..n], "\"fact_index\":0") != null);
+}

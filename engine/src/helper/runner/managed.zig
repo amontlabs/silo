@@ -520,6 +520,10 @@ pub const Runner = struct {
             if (t.*) |th| th.join();
             t.* = null;
         }
+        // The machine has stopped and the rings' loop with it: what is left in the rings and the
+        // bridge reaches the matcher, the matcher finishes, and what that decides is written,
+        // while the rings' memory, the link and the opinions are all still there.
+        r.lastOpinions();
         if (r.signals_caught) process.releaseStopSignals();
         if (r.net_started) r.net.stop();
         r.net_started = false;
@@ -537,19 +541,7 @@ pub const Runner = struct {
         // Every source has stopped: each count ends with its final number.
         if (r.link) |l| l.destroy();
         r.link = null;
-        if (r.opinions) |*o| {
-            // The computer stopped for good: every fact that can be is decided, and written.
-            if (r.matcher) |m| {
-                m.finish() catch {
-                    r.undecided += 1;
-                };
-                _ = m.decide() catch {
-                    r.undecided += 1;
-                };
-                o.catchUp(m);
-            }
-            o.close();
-        }
+        if (r.opinions) |*o| o.close();
         r.opinions = null;
         if (r.store) |*s| s.deinit();
         r.store = null;
@@ -640,6 +632,23 @@ pub const Runner = struct {
             if (r.stopping.load(.acquire)) return;
             r.drain();
         }
+    }
+
+    /// At the end, once nothing writes to the rings or the disk: the rings drained, the bridge's
+    /// facts given, then the matcher finished, so no report still in a ring or fact still held is
+    /// settled without them, and every opinion that leaves written.
+    fn lastOpinions(r: *Runner) void {
+        if (!r.bridge_ready) return;
+        r.drain();
+        r.bridge_mutex.lock();
+        defer r.bridge_mutex.unlock();
+        r.bridge.flushFacts();
+        r.noteOpinions();
+        const m = r.matcher orelse return;
+        m.finish() catch {
+            r.undecided += 1;
+        };
+        r.noteOpinions();
     }
 
     fn drain(r: *Runner) void {
