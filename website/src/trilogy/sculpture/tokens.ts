@@ -20,6 +20,7 @@ export interface SculpturePalette {
   ok: RGB;
   /** Indigo: an opinion, an extension. */
   opinion: RGB;
+  opinionInk: RGB;
   /** Opacity of the fixed outside field of points: lighter on dark paper so it stays quiet. */
   field: number;
   /** Opacity of the points of a swarm. */
@@ -44,6 +45,7 @@ const CSS_VARS: Record<ColorKey, string> = {
   bad: '--bad',
   ok: '--ok',
   opinion: '--opinion',
+  opinionInk: '--opinion-ink',
 };
 
 // Used only where no stylesheet is attached (a detached document, a test runner).
@@ -62,6 +64,7 @@ const FALLBACK: Record<ThemeMode, Record<ColorKey, RGB>> = {
     bad: [194, 53, 46],
     ok: [23, 128, 74],
     opinion: [90, 79, 196],
+    opinionInk: [74, 63, 174],
   },
   dark: {
     paper: [16, 20, 22],
@@ -77,6 +80,7 @@ const FALLBACK: Record<ThemeMode, Record<ColorKey, RGB>> = {
     bad: [240, 113, 106],
     ok: [61, 214, 140],
     opinion: [169, 156, 255],
+    opinionInk: [195, 185, 255],
   },
 };
 

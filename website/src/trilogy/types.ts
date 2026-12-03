@@ -159,13 +159,6 @@ export interface StageCanvasController {
   setReducedMotion(reduced: boolean): void;
   /** On-screen size of the 1920 x 1080 stage, as a fraction of it, so the canvas matches real pixels. */
   setViewScale(scale: number): void;
-  /**
-   * The home page's explorer over the idle poster: 0 is the poster, 1..7 the state beside each card. A new
-   * target morphs from what is on screen. scale is the stage's on-screen size, for line and type sizes.
-   */
-  setJourney?(target: number, scale: number): void;
-  /** Holds one example extension's act in the extensions state, or lets each act in turn (null). */
-  setJourneyExtension?(k: number | null): void;
   dispose(): void;
 }
 

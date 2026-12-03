@@ -305,100 +305,110 @@
           </div>
         </section>
 
-        <section class="explorer joint" id="explore" aria-labelledby="explore-title" data-explorer>
-          <h2 class="sr-only" id="explore-title">How Silo works</h2>
-          <div class="explorer-cards">
-            <p class="explorer-group">01 · the shift</p>
-            <ol class="cards" role="list">
-              <li class="card" data-step="1">
-                <p class="card-tag">today · inside</p>
-                <h3 class="card-title"><button type="button" data-step-go="1">Guessing live, or rules the agent can reach</button></h3>
-                <p class="card-body">Classifiers block normal work and can be tricked. Hooks, logs and keys sit inside the system the agent controls.</p>
-              </li>
-              <li class="card" data-step="2">
-                <p class="card-tag">silo · outside</p>
-                <h3 class="card-title"><button type="button" data-step-go="2">Full access inside, deterministic primitives outside</button></h3>
-                <p class="card-body">Agents work with sudo in isolated computers. Rules, the record, secrets and checkpoints stay outside, out of their reach.</p>
-              </li>
-            </ol>
-            <p class="explorer-group">02 · primitives</p>
-            <ol class="cards" role="list">
-              <li class="card" data-step="3">
-                <p class="card-tag">computers</p>
-                <h3 class="card-title"><button type="button" data-step-go="3">Isolated macOS and Linux computers</button></h3>
-                <p class="card-body">Peer virtual machines from base images, plain-text recipes or checkpoints. Agents get sudo and a screen of their own.</p>
-              </li>
-              <li class="card" data-step="4">
-                <p class="card-tag">outside record</p>
-                <h3 class="card-title"><button type="button" data-step-go="4">Untamperable record from outside</button></h3>
-                <p class="card-body">Disk writes and network calls, including every model call, land in a hash-chained record. Reports stay unverified and opinions apart.</p>
-              </li>
-              <li class="card" data-step="5">
-                <p class="card-tag">boundary</p>
-                <h3 class="card-title"><button type="button" data-step-go="5">Exact rules and off-computer secrets</button></h3>
-                <p class="card-body">Real keys never enter a computer: placeholders are swapped outside for allowed hosts. Reports and opinions can only trigger precautions.</p>
-              </li>
-              <li class="card" data-step="6">
-                <p class="card-tag">rewind &amp; forks</p>
-                <h3 class="card-title"><button type="button" data-step-go="6">Whole-computer rewind and instant forks</button></h3>
-                <p class="card-body">Checkpoints cover files, packages and local databases beyond Git. Rewind in one click, or fork with zero copied secrets.</p>
-              </li>
-            </ol>
-            <p class="explorer-group">03 · extensions</p>
-            <ol class="cards" role="list">
-              <li class="card" data-step="7">
-                <p class="card-tag">extensions</p>
-                <h3 class="card-title"><button type="button" data-step-go="7">Isolated extensions</button></h3>
-                <p class="card-body">Build spend budgets, package-age rules or your own checks. Each runs in its own computer and can only read, alert, hold, pause or deny.</p>
-                <ul class="card-examples" role="list" aria-label="Example extensions built upon the primitives">
-                  <li><button type="button" data-ext-go="0"><span class="ex-num">01</span><span class="ex-name">Auto-mode, inverted</span></button></li>
-                  <li><button type="button" data-ext-go="1"><span class="ex-num">02</span><span class="ex-name">Claims vs. facts</span></button></li>
-                  <li><button type="button" data-ext-go="2"><span class="ex-num">03</span><span class="ex-name">Deploy guard</span></button></li>
-                </ul>
-              </li>
-            </ol>
+        <section class="compare joint" id="model" aria-labelledby="compare-title">
+          <div class="band-head">
+            <h2 class="band-title" id="compare-title">Deterministic control, outside their reach</h2>
+            <div class="seg" role="group" aria-label="Compare today and Silo" data-compare-modes>
+              <button type="button" data-split="0.92" aria-pressed="false">Today</button>
+              <button type="button" data-split="0.5" aria-pressed="true">Compare</button>
+              <button type="button" data-split="0.08" aria-pressed="false">With Silo</button>
+            </div>
           </div>
-          <div class="explorer-stage" data-explorer-cell>
-            <div class="explorer-bar">
-              <p class="explorer-state" data-explorer-label aria-live="polite">01 / 07 · today · inside</p>
-              <div class="explorer-nav">
-                <button type="button" class="explorer-btn" data-explorer-prev aria-label="Previous state" title="Previous state"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M7.5 2.5 4 6l3.5 3.5" /></svg></button>
-                <button type="button" class="explorer-btn" data-explorer-next aria-label="Next state" title="Next state"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M4.5 2.5 8 6 4.5 9.5" /></svg></button>
-                <button type="button" class="explorer-btn explorer-top" data-explorer-top aria-label="Back to the walkthrough" title="Back to the walkthrough"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 7.5 6 4l3.5 3.5" /></svg><span>Walkthrough</span></button>
-              </div>
+          <div class="compare-stage" data-compare>
+            <div
+              class="compare-handle"
+              role="slider"
+              tabindex="0"
+              aria-label="Today and with Silo"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow="50"
+              aria-valuetext="Half today, half with Silo"
+              data-compare-handle
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4.5 2.5 8 6 11.5M10 4.5 13.5 8 10 11.5" /></svg>
             </div>
-            <div class="explorer-slot">
-              <div class="explorer-canvas" data-explorer-slot></div>
-              <p class="explorer-empty">The walkthrough is playing above.</p>
+          </div>
+          <div class="compare-captions">
+            <div class="caption">
+              <p class="caption-tag">today · inside the environment</p>
+              <p class="caption-body">Classifiers guess live and get tricked. Hooks, logs and keys sit inside the system the agent controls.</p>
             </div>
-            <div class="explorer-key" aria-label="What the marks mean">
-              <span><i class="key-control"></i>Silo's control</span>
-              <span><i class="key-hold"></i>Waits for you</span>
-              <span><i class="key-opinion"></i>Opinion</span>
-              <span><i class="key-deny"></i>Denied</span>
+            <div class="caption">
+              <p class="caption-tag is-silo">with silo · outside the computer</p>
+              <p class="caption-body">Agents get full access inside isolated computers. Rules, the record, secrets and checkpoints sit outside their reach.</p>
             </div>
           </div>
         </section>
 
-        <p class="spec-strip joint"><span class="spec-label">zero lock-in</span><span>Standard disk images, JSON-lines records, signed PR receipts, and 1Password, Vault, Doppler or Infisical secrets.</span></p>
+        <section class="primitives joint" id="features" aria-labelledby="prim-title">
+          <div class="band-head">
+            <h2 class="band-title" id="prim-title">Deterministic primitives</h2>
+          </div>
+          <div class="prim-deck" role="tablist" aria-label="Primitives">
+            <button class="prim-tab is-active" type="button" role="tab" id="prim-tab-0" aria-selected="true" aria-controls="prim-panel" aria-describedby="prim-body-0" tabindex="0" data-prim="0">
+              <span class="prim-num">01</span><span class="prim-name">Computers</span>
+              <span class="prim-body" id="prim-body-0">Isolated macOS and Linux peer VMs from plain-text recipes, with sudo and a screen of their own.</span>
+            </button>
+            <button class="prim-tab" type="button" role="tab" id="prim-tab-1" aria-selected="false" aria-controls="prim-panel" aria-describedby="prim-body-1" tabindex="-1" data-prim="1">
+              <span class="prim-num">02</span><span class="prim-name">Outside record</span>
+              <span class="prim-body" id="prim-body-1">Append-only, hash-chained disk and wire facts, kept apart from reports and opinions from inside.</span>
+            </button>
+            <button class="prim-tab" type="button" role="tab" id="prim-tab-2" aria-selected="false" aria-controls="prim-panel" aria-describedby="prim-body-2" tabindex="-1" data-prim="2">
+              <span class="prim-num">03</span><span class="prim-name">Boundary &amp; secrets</span>
+              <span class="prim-body" id="prim-body-2">Exact rules allow hosts and swap real keys outside. Reports and opinions can only hold, pause or alert.</span>
+            </button>
+            <button class="prim-tab" type="button" role="tab" id="prim-tab-3" aria-selected="false" aria-controls="prim-panel" aria-describedby="prim-body-3" tabindex="-1" data-prim="3">
+              <span class="prim-num">04</span><span class="prim-name">Rewind &amp; forks</span>
+              <span class="prim-body" id="prim-body-3">Checkpoints cover files, packages and local databases. Rewind in one click, or fork with zero copied secrets.</span>
+            </button>
+          </div>
+          <div class="prim-stage" id="prim-panel" role="tabpanel" aria-labelledby="prim-tab-0">
+            <div class="prim-canvas" data-prim-canvas></div>
+            <div class="prim-bar">
+              <p class="prim-state" data-prim-label aria-live="polite">01 / 04 · computers</p>
+              <div class="key" aria-label="What the marks mean">
+                <span><i class="key-control"></i>Silo's control</span>
+                <span><i class="key-hold"></i>Waits for you</span>
+                <span><i class="key-opinion"></i>Opinion</span>
+                <span><i class="key-deny"></i>Denied</span>
+              </div>
+              <div class="prim-nav">
+                <button type="button" class="icon-btn" data-prim-prev aria-label="Previous primitive" title="Previous primitive"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M7.5 2.5 4 6l3.5 3.5" /></svg></button>
+                <button type="button" class="icon-btn" data-prim-next aria-label="Next primitive" title="Next primitive"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M4.5 2.5 8 6 4.5 9.5" /></svg></button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="core joint" id="extensions" aria-labelledby="core-title">
+          <div class="core-copy">
+            <p class="core-tag">composable core</p>
+            <h2 class="band-title" id="core-title">Small, unopinionated core</h2>
+            <p class="core-body">The core holds only mechanisms, never domain policy. Every primitive is open to extensions that run in isolated computers of their own.</p>
+            <ul class="core-contract" role="list">
+              <li><i class="key-opinion"></i><span>tools · read record · alert · hold · pause · deny</span></li>
+              <li><i class="key-deny"></i><span>never grants access · never destroys state</span></li>
+            </ul>
+            <p class="core-eg">e.g. spend budgets · claim checks · deploy guards · package-age rules</p>
+          </div>
+          <div class="core-canvas" data-core-canvas></div>
+        </section>
 
         <section class="closing joint" id="deeper" aria-labelledby="deeper-title">
           <div class="closing-copy">
-            <h2 class="closing-title" id="deeper-title">Built in the open</h2>
+            <h2 class="band-title" id="deeper-title">Built in the open</h2>
             <p class="closing-body">The architecture map, guarantees checked in code and open decisions are public in the Workshop.</p>
           </div>
-          <div class="closing-actions">
-            <a class="button primary" href="/workshop">
-              <span>Open Workshop</span>
-              <svg class="go" aria-hidden="true"><use href="#go" /></svg>
-            </a>
-            <svg class="closing-mark" viewBox="8 8 48 48" aria-hidden="true"><use href="#silo" /></svg>
-          </div>
+          <a class="button primary" href="/workshop">
+            <span>Open Workshop</span>
+            <svg class="go" aria-hidden="true"><use href="#go" /></svg>
+          </a>
         </section>
 
         <div class="notice joint" role="note">
-          <p class="notice-label">in heavy development</p>
-          <p>Expect rough edges, breaking changes, no security guarantees and no data migration between versions. Don't keep anything in Silo that isn't backed up.</p>
+          <p class="notice-label"><i class="notice-dot" aria-hidden="true"></i>in heavy development</p>
+          <p class="notice-body">Expect rough edges, breaking changes, no security guarantees and no data migration between versions. Don't keep anything in Silo that isn't backed up.</p>
         </div>
       </main>
       <footer class="site-footer joint">

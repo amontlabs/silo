@@ -5,7 +5,7 @@ import './trilogy/trilogy.css';
 import { PlaybackClock } from './trilogy/clock';
 import { TrilogyEngine, activeSubtitleAt, activeTheme } from './trilogy/engine';
 import { FILM_MODULES, FILM_ORDER, FILMS, type FilmCatalogEntry } from './trilogy/registry';
-import { extensionActAt } from './trilogy/sculpture/journey';
+import { mountBands } from './bands';
 import type { FilmId, FilmModule } from './trilogy/types';
 
 export type VideoId = FilmId;
@@ -123,10 +123,6 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   let pendingAudioSeek: number | null = null;
   let destroyed = false;
   let inView = true;
-  // Which watched parts are on screen: the hero's stage and the explorer's cell, where the canvas may be docked.
-  const visibleParts = new Set<Element>();
-  const explorerCell = root.querySelector<HTMLElement>('[data-explorer-cell]');
-  let docked = false;
 
   // Audio playback resilience state
   let buffering = false;
@@ -246,13 +242,10 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     updateSubtitle(visualTime);
   };
 
-  // The canvas lives in the hero's viewport, or docked in the explorer's cell: it takes the size of where it is.
   const updateScale = () => {
-    const width = canvasHost.clientWidth || viewport.clientWidth;
+    const width = viewport.clientWidth;
     if (width > 0) engine.setScale(width / 1920);
   };
-  /** Set once the explorer is wired: keeps where the canvas is and what it shows in step with playback. */
-  let afterStateChange: () => void = () => {};
 
   const hideSubtitle = () => {
     if (!subtitleEl) return;
@@ -313,7 +306,6 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   const setState = (next: 'idle' | 'playing' | 'paused' | 'ended') => {
     const focusInsideStage = stage.contains(document.activeElement);
     state = next;
-    queueMicrotask(() => afterStateChange());
     stage.classList.toggle('is-idle', next === 'idle');
     stage.classList.toggle('is-playing', next === 'playing');
     stage.classList.toggle('is-paused', next === 'paused');
@@ -831,11 +823,8 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     });
   };
 
-  const select = (
-    id: FilmId,
-    { autoplay = false, syncUrl = true, force = false }: { autoplay?: boolean; syncUrl?: boolean; force?: boolean } = {},
-  ) => {
-    if (initialized && id === current && !autoplay && !force) return;
+  const select = (id: FilmId, { autoplay = false, syncUrl = true }: { autoplay?: boolean; syncUrl?: boolean } = {}) => {
+    if (initialized && id === current && !autoplay) return;
 
     const entry = FILMS[id];
     const mod = FILM_MODULES[id];
@@ -949,10 +938,6 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   viewport.addEventListener('pointermove', (event) => {
     if (state !== 'idle' || reducedMotion || event.pointerType === 'touch') return;
-    if (docked) {
-      engine.setIdlePointer(null);
-      return;
-    }
     const rect = engine.root.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
     engine.setIdlePointer({
@@ -1102,7 +1087,6 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     if (isFs) scheduleFsQuiet();
     else clearFsQuiet();
     requestAnimationFrame(updateScale);
-    afterStateChange();
   };
 
   const toggleFullscreen = () => {
@@ -1389,223 +1373,15 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     });
   }
 
-  // ---------- The explorer: the same sculpture, docked in the cell beside the cards ----------
-  // The canvas element itself moves between the hero's viewport and the explorer's cell, gliding there in
-  // 0.4 s. Each card asks for one exact state; the stage morphs pose to pose and then holds it. Scrolling
-  // picks the card at the reading line, with hysteresis; a click picks it at once and holds the choice
-  // until the reader scrolls on.
-  const explorer = root.querySelector<HTMLElement>('[data-explorer]');
-  const slot = root.querySelector<HTMLElement>('[data-explorer-slot]');
-  const cards = [...root.querySelectorAll<HTMLElement>('[data-explorer] .card[data-step]')];
-  const exampleBtns = [...root.querySelectorAll<HTMLButtonElement>('[data-ext-go]')];
-  const stateLabel = root.querySelector<HTMLElement>('[data-explorer-label]');
-  const prevBtn = root.querySelector<HTMLButtonElement>('[data-explorer-prev]');
-  const nextStateBtn = root.querySelector<HTMLButtonElement>('[data-explorer-next]');
-  const topBtn = root.querySelector<HTMLButtonElement>('[data-explorer-top]');
-  const stepNames = cards.map((card) => card.querySelector('.card-tag')?.textContent?.trim() ?? '');
-  let step = 1;
-  let extFocus: number | null = null;
-  let spyLockUntil = 0;
-  let spyRaf = 0;
-  let actingTimer = 0;
-  let actingShown = -1;
-  const pad2 = (n: number) => String(n).padStart(2, '0');
-  const headerH = () => parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--header-height')) || 57;
-  const wide = () => window.innerWidth >= 900;
-
-  const pushJourney = () => {
-    engine.setJourneyExtension(extFocus);
-    engine.setJourney(docked && state === 'idle' ? step : 0, (canvasHost.clientWidth || viewport.clientWidth) / 1920);
-    // the ambient loop paints every frame; when it is off (reduced motion, a hidden tab), paint once
-    if (state === 'idle' && !rafId) engine.renderIdle(idleClock(performance.now()));
-    ensureLoop();
-  };
-
-  const syncActing = () => {
-    const acting = docked && step === 7 && state === 'idle' ? (extFocus ?? extensionActAt(idleClock(performance.now()))) : -1;
-    if (acting === actingShown) return;
-    actingShown = acting;
-    exampleBtns.forEach((btn, i) => {
-      btn.classList.toggle('is-acting', i === acting);
-      btn.setAttribute('aria-pressed', String(i === extFocus));
-    });
-  };
-
-  const syncExplorerUi = () => {
-    cards.forEach((card, i) => {
-      const on = i + 1 === step;
-      card.classList.toggle('is-active', on);
-      card.querySelector('[data-step-go]')?.setAttribute('aria-current', on ? 'step' : 'false');
-    });
-    if (stateLabel) stateLabel.textContent = `${pad2(step)} / ${pad2(cards.length)} · ${stepNames[step - 1] ?? ''}`;
-    if (prevBtn) prevBtn.disabled = step <= 1;
-    if (nextStateBtn) nextStateBtn.disabled = step >= cards.length;
-    explorer?.classList.toggle('is-film', state !== 'idle');
-    syncActing();
-    const cycling = docked && step === 7 && extFocus === null && state === 'idle';
-    if (cycling && !actingTimer) actingTimer = window.setInterval(syncActing, 200);
-    else if (!cycling && actingTimer) {
-      window.clearInterval(actingTimer);
-      actingTimer = 0;
-    }
-  };
-
-  /** Moves the canvas between the hero and the cell, gliding from where it was (FLIP). */
-  const fly = (toSlot: boolean) => {
-    if (!slot || docked === toSlot) return;
-    const from = canvasHost.getBoundingClientRect();
-    if (toSlot) slot.appendChild(canvasHost);
-    else viewport.insertBefore(canvasHost, viewport.firstChild);
-    docked = toSlot;
-    viewport.classList.toggle('is-docked-away', toSlot);
-    explorer?.classList.toggle('is-undocked', !toSlot);
-    engine.setIdlePointer(null);
-    updateScale();
-    const to = canvasHost.getBoundingClientRect();
-    if (reducedMotion || from.width <= 0 || to.width <= 0) return;
-    canvasHost.style.transition = 'none';
-    canvasHost.style.transformOrigin = '0 0';
-    canvasHost.style.transform = `translate(${(from.left - to.left).toFixed(1)}px, ${(from.top - to.top).toFixed(1)}px) scale(${(from.width / to.width).toFixed(4)})`;
-    canvasHost.classList.add('is-flying');
-    viewport.classList.add('is-flight');
-    void canvasHost.offsetWidth;
-    canvasHost.style.transition = 'transform 0.4s cubic-bezier(0.65, 0, 0.35, 1)';
-    canvasHost.style.transform = '';
-    let landed = false;
-    const land = () => {
-      if (landed) return;
-      landed = true;
-      canvasHost.classList.remove('is-flying');
-      viewport.classList.remove('is-flight');
-      canvasHost.style.transition = '';
-      canvasHost.style.transformOrigin = '';
-      canvasHost.removeEventListener('transitionend', land);
-    };
-    canvasHost.addEventListener('transitionend', land);
-    window.setTimeout(land, 520);
-  };
-
-  /** Whether the canvas belongs in the cell: idle, not fullscreen, and the explorer well into view. */
-  const wantDock = () => {
-    if (!explorer || !slot || state !== 'idle' || stage.classList.contains('is-fullscreen')) return false;
-    const top = explorer.getBoundingClientRect().top;
-    return docked ? top < window.innerHeight * 0.6 : top < window.innerHeight * 0.5;
-  };
-
-  /** Where the reading line sits: under the header on desktop, under the pinned cell on narrow windows. */
-  const readingLine = () => {
-    const h = headerH();
-    if (wide() || !explorerCell) return h + (window.innerHeight - h) * 0.4;
-    const below = Math.max(explorerCell.getBoundingClientRect().bottom, h);
-    return below + (window.innerHeight - below) * 0.3;
-  };
-
-  /** The card at the reading line; the current one holds until the line is well past its edges. */
-  const spyStep = () => {
-    const line = readingLine();
-    const rects = cards.map((card) => card.getBoundingClientRect());
-    const cur = rects[step - 1];
-    if (cur && line >= cur.top - 24 && line <= cur.bottom + 24) return step;
-    let k = 1;
-    rects.forEach((r, i) => {
-      if (r.top <= line) k = i + 1;
-    });
-    return k;
-  };
-
-  const spy = () => {
-    spyRaf = 0;
-    if (destroyed) return;
-    // a film that has ended gives the canvas back once the reader is in the explorer
-    if (state === 'ended' && explorer && explorer.getBoundingClientRect().top < window.innerHeight * 0.5) {
-      select(current, { autoplay: false, force: true });
-    }
-    const dock = wantDock();
-    if (dock && performance.now() >= spyLockUntil) {
-      const k = spyStep();
-      if (k !== step) {
-        step = k;
-        extFocus = null;
-      }
-    }
-    if (dock !== docked) fly(dock);
-    syncExplorerUi();
-    pushJourney();
-  };
-  const wakeSpy = () => {
-    if (!spyRaf && !destroyed) spyRaf = requestAnimationFrame(spy);
-  };
-  afterStateChange = () => {
-    if (!destroyed) spy();
-  };
-  // The reader scrolling on releases a choice made by a click.
-  const releaseSpy = () => {
-    spyLockUntil = 0;
-  };
-
-  /** Shows state k at once (and one example extension), scrolling only when the card or the cell is out of sight. */
-  const choose = (k: number, ext: number | null = null) => {
-    if (!cards.length) return;
-    step = Math.max(1, Math.min(cards.length, k));
-    extFocus = ext;
-    spyLockUntil = performance.now() + 700;
-    if (state !== 'idle') select(current, { autoplay: false, force: true });
-    let by = 0;
-    const er = explorer?.getBoundingClientRect();
-    const cr = cards[step - 1].getBoundingClientRect();
-    const topEdge = wide() || !explorerCell ? headerH() : Math.max(explorerCell.getBoundingClientRect().bottom, headerH());
-    if (er && er.top > window.innerHeight * 0.5) by = er.top - headerH();
-    else if (cr.top < topEdge || cr.bottom > window.innerHeight) by = cr.top + cr.height / 2 - readingLine();
-    if (by) {
-      spyLockUntil = performance.now() + 1100;
-      window.scrollBy({ top: by, behavior: reducedMotion ? 'auto' : 'smooth' });
-    }
-    spy();
-  };
-
-  cards.forEach((card, i) => {
-    card.addEventListener('click', (event) => {
-      if ((event.target as HTMLElement | null)?.closest('[data-ext-go]')) return;
-      choose(i + 1);
-    });
-  });
-  exampleBtns.forEach((btn, i) => {
-    btn.addEventListener('click', (event) => {
-      event.stopPropagation();
-      choose(7, i);
-    });
-  });
-  prevBtn?.addEventListener('click', () => choose(step - 1));
-  nextStateBtn?.addEventListener('click', () => choose(step + 1));
-  topBtn?.addEventListener('click', () => {
-    spyLockUntil = 0;
-    window.scrollTo({ top: 0, behavior: reducedMotion ? 'auto' : 'smooth' });
-  });
-  window.addEventListener('scroll', wakeSpy, { passive: true });
-  window.addEventListener('resize', wakeSpy);
-  window.addEventListener('wheel', releaseSpy, { passive: true });
-  window.addEventListener('touchstart', releaseSpy, { passive: true });
-
-  const resizeObserver =
-    typeof ResizeObserver !== 'undefined'
-      ? new ResizeObserver(() => {
-          updateScale();
-          wakeSpy();
-        })
-      : null;
+  const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => updateScale()) : null;
   resizeObserver?.observe(viewport);
-  if (slot) resizeObserver?.observe(slot);
   window.addEventListener('resize', updateScale);
 
   const intersectionObserver =
     typeof IntersectionObserver !== 'undefined'
       ? new IntersectionObserver(
           (entries) => {
-            for (const entry of entries) {
-              if (entry.isIntersecting) visibleParts.add(entry.target);
-              else visibleParts.delete(entry.target);
-            }
-            inView = visibleParts.size > 0;
+            inView = entries.some((entry) => entry.isIntersecting);
             if (!inView && (state === 'idle' || state === 'paused')) stopLoop();
             else if (inView) {
               if (state === 'paused') lastAmbientPerf = performance.now();
@@ -1616,7 +1392,6 @@ export function mountStage(root: HTMLElement = document.body): StageController |
         )
       : null;
   intersectionObserver?.observe(stage);
-  if (explorerCell) intersectionObserver?.observe(explorerCell);
 
   const themeObserver =
     typeof MutationObserver !== 'undefined' ? new MutationObserver(() => engine.setTheme(activeTheme())) : null;
@@ -1646,7 +1421,6 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   syncSpeedUi();
   syncMuteUi();
   select(current, { autoplay: false, syncUrl: false });
-  spy();
 
   return {
     select,
@@ -1673,16 +1447,11 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       document.removeEventListener('pointerdown', onDocPointerDown);
       document.removeEventListener('keydown', onDocKeyDown);
       document.removeEventListener('visibilitychange', onVisibility);
-      if (spyRaf) cancelAnimationFrame(spyRaf);
-      if (actingTimer) window.clearInterval(actingTimer);
-      window.removeEventListener('scroll', wakeSpy);
-      window.removeEventListener('resize', wakeSpy);
-      window.removeEventListener('wheel', releaseSpy);
-      window.removeEventListener('touchstart', releaseSpy);
     },
   };
 }
 
 if (typeof document !== 'undefined' && document.querySelector('[data-video-stage]')) {
   mountStage(document.body);
+  mountBands(document);
 }

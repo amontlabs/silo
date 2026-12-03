@@ -1,6 +1,6 @@
-/* Home page, inside the site's hairline frame: the hero and its walkthrough stage, then a grid
-   explorer whose cards set the state of that same sculpture, docked in the sticky cell beside them,
-   then the spec strip, the closing row and the notice.
+/* Home page, inside the site's hairline frame: the hero and its walkthrough stage; today and with
+   Silo on one split canvas; the four primitives on one canvas under their tabs; the core and its
+   extensions; then the closing row and the notice.
    Uses only the shared theme tokens from site.css so light and dark stay consistent. */
 
 /* Hero & live trilogy stage: borderless on --paper so scenes sit directly inside the page. */
@@ -95,7 +95,7 @@
   font: 500 clamp(13px, 1.35vw, 16px) / 1.35 var(--sans);
   text-align: center;
   text-wrap: balance;
-  box-shadow: 0 6px 20px color-mix(in srgb, var(--ink) 12%, transparent);
+  box-shadow: var(--shadow-md);
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.14s, transform 0.16s, bottom 0.14s;
@@ -115,7 +115,7 @@
 .has-js .stage .stage-play {
   position: absolute;
   left: 50%;
-  bottom: 12px;
+  bottom: 22px;
   z-index: 3;
   display: inline-flex;
   align-items: center;
@@ -125,7 +125,7 @@
   border-radius: 4px;
   background: var(--surface);
   color: var(--ink);
-  box-shadow: 0 8px 24px color-mix(in srgb, var(--ink) 12%, transparent);
+  box-shadow: var(--shadow-sm);
   text-align: left;
   opacity: 0;
   visibility: hidden;
@@ -143,7 +143,7 @@
   background: var(--surface-hover);
   border-color: var(--wire);
   transform: translate(-50%, -1px);
-  box-shadow: 0 10px 28px color-mix(in srgb, var(--ink) 16%, transparent);
+  box-shadow: var(--shadow-md);
 }
 .stage-play-disc {
   display: grid;
@@ -313,7 +313,7 @@
   color: var(--ink);
   font: 11.5px/1.3 var(--mono);
   white-space: nowrap;
-  box-shadow: 0 4px 12px color-mix(in srgb, var(--ink) 12%, transparent);
+  box-shadow: var(--shadow-sm);
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.12s;
@@ -471,7 +471,7 @@
   border: 1px solid var(--line);
   border-radius: 5px;
   background: var(--paper);
-  box-shadow: 0 8px 24px color-mix(in srgb, var(--ink) 14%, transparent);
+  box-shadow: var(--shadow-md);
   z-index: 25;
 }
 .stage-chapter-item {
@@ -755,166 +755,233 @@
 
 
 
-/* ---------- The explorer: cards on the left, the sculpture's cell on the right ---------- */
-.explorer {
-  --cards-w: 400px;
-  display: grid;
-  grid-template-columns: var(--cards-w) minmax(0, 1fr);
-  align-items: start;
-}
-.explorer-cards {
-  border-right: 1px solid var(--line);
-  min-width: 0;
-}
-.explorer-group {
-  padding: 9px var(--gutter);
-  border-bottom: 1px solid var(--line);
-  background: var(--surface);
-  font: 12px/1.4 var(--mono);
-  color: var(--muted);
-}
-.cards {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.card {
-  position: relative;
-  padding: 14px var(--gutter) 15px;
-  border-bottom: 1px solid var(--line);
-  cursor: pointer;
-  transition: background 0.15s;
-}
-.cards:last-child .card:last-child {
-  border-bottom: 0;
-}
-.card:hover {
-  background: var(--surface-hover);
-}
-.card.is-active {
-  background: var(--surface);
-}
-.card.is-active::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 0;
-  bottom: 0;
-  width: 2px;
-  background: var(--accent);
-}
-.card-tag {
-  font: 12px/1.4 var(--mono);
-  color: var(--muted);
-}
-.card.is-active .card-tag {
-  color: var(--accent-ink);
-}
-.card-title {
-  margin-top: 4px;
-  font: 500 16px/1.3 var(--sans);
-  letter-spacing: -0.008em;
-  color: var(--ink);
-}
-.card-title button {
-  display: inline;
-  padding: 0;
-  background: none;
-  text-align: left;
-  font: inherit;
-  letter-spacing: inherit;
-  color: inherit;
-}
-.card-body {
-  margin-top: 5px;
-  font-size: 14px;
-  line-height: 1.52;
-  color: var(--muted);
-  text-wrap: pretty;
-}
-.card-examples {
-  margin: 10px 0 0;
-  padding: 0;
-  list-style: none;
-  border-top: 1px solid var(--line);
-}
-.card-examples button {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  width: 100%;
-  padding: 6px 8px;
-  border-bottom: 1px solid var(--line);
-  background: none;
-  text-align: left;
-  font-size: 14px;
-  color: var(--ink);
-  box-shadow: inset 2px 0 0 transparent;
-  transition: background 0.15s, box-shadow 0.15s;
-}
-.card-examples button:hover {
-  background: var(--surface-hover);
-}
-.card-examples button.is-acting {
-  box-shadow: inset 2px 0 0 var(--opinion);
-}
-.ex-num {
-  font: 12px/1.4 var(--mono);
-  color: var(--muted);
-}
-.explorer-stage {
-  position: sticky;
-  top: var(--header-height);
-  display: flex;
-  flex-direction: column;
-  height: min(calc(100dvh - var(--header-height)), 620px);
-  min-width: 0;
-}
-.explorer-bar {
+/* ---------- Bands below the hero ---------- */
+.band-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  min-height: 40px;
-  padding: 0 10px 0 var(--gutter);
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  padding: 16px var(--gutter);
   border-bottom: 1px solid var(--line);
 }
-.explorer-state {
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  font: 12px/1.4 var(--mono);
+.band-title {
+  font: 500 20px/1.25 var(--sans);
+  letter-spacing: -0.012em;
   color: var(--ink);
 }
-.explorer-nav {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex-shrink: 0;
-}
-.explorer-btn {
+/* One segmented control: three quiet buttons on one hairline. */
+.seg {
   display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  min-width: 30px;
-  height: 30px;
-  padding: 0 8px;
+  border: 1px solid var(--line);
   border-radius: 3px;
+  overflow: hidden;
+}
+.seg button {
+  padding: 5px 11px;
   background: transparent;
+  font: 12px/1.4 var(--mono);
   color: var(--muted);
-  font: 12px/1 var(--mono);
   transition: background 0.14s, color 0.14s;
 }
-.explorer-btn:hover:not(:disabled) {
+.seg button + button {
+  border-left: 1px solid var(--line);
+}
+.seg button:hover {
   background: var(--surface-hover);
   color: var(--ink);
 }
-.explorer-btn:disabled {
-  opacity: 0.4;
+.seg button[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: inset 0 -2px 0 var(--accent);
 }
-.explorer-btn svg {
+.seg button:focus-visible {
+  outline-offset: -2px;
+}
+
+/* Today and with Silo: the canvas, split by a petrol curtain and its grip. */
+.compare-stage {
+  --split: 50%;
+  position: relative;
+  height: 440px;
+  touch-action: pan-y;
+  cursor: ew-resize;
+  user-select: none;
+}
+.compare-stage canvas,
+.prim-canvas canvas,
+.core-canvas canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.compare-stage::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--split);
+  width: 2px;
+  margin-left: -1px;
+  background: var(--accent);
+  pointer-events: none;
+}
+.compare-handle {
+  position: absolute;
+  z-index: 2;
+  top: 50%;
+  left: var(--split);
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  margin: -17px 0 0 -17px;
+  border: 2px solid var(--accent);
+  border-radius: 50%;
+  background: var(--paper);
+  color: var(--accent-ink);
+  box-shadow: var(--shadow-sm);
+  cursor: ew-resize;
+}
+.compare-handle svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.compare-handle:focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 3px;
+}
+.compare-captions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border-top: 1px solid var(--line);
+}
+.caption {
+  padding: 13px var(--gutter) 15px;
+}
+.caption + .caption {
+  border-left: 1px solid var(--line);
+}
+.caption-tag,
+.core-tag {
+  font: 12px/1.4 var(--mono);
+  color: var(--muted);
+}
+.caption-tag.is-silo {
+  color: var(--accent-ink);
+}
+.caption-body {
+  margin-top: 4px;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--ink);
+  text-wrap: pretty;
+}
+
+/* The four primitives: a deck of four tabs over one wide canvas. */
+.prim-deck {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border-bottom: 1px solid var(--line);
+}
+.prim-tab {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 2px 8px;
+  padding: 14px var(--gutter) 15px;
+  background: transparent;
+  text-align: left;
+  transition: background 0.15s;
+}
+.prim-tab + .prim-tab {
+  border-left: 1px solid var(--line);
+}
+.prim-tab:hover {
+  background: var(--surface-hover);
+}
+.prim-tab.is-active {
+  background: var(--surface);
+}
+.prim-tab.is-active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 2px;
+  background: var(--accent);
+}
+.prim-tab:focus-visible {
+  outline-offset: -3px;
+}
+.prim-num {
+  font: 12px/1.5 var(--mono);
+  color: var(--muted);
+}
+.prim-tab.is-active .prim-num {
+  color: var(--accent-ink);
+}
+.prim-name {
+  font: 500 15px/1.35 var(--sans);
+  color: var(--ink);
+}
+.prim-body {
+  flex-basis: 100%;
+  margin-top: 4px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+.prim-canvas {
+  position: relative;
+  height: 430px;
+}
+.prim-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px 20px;
+  min-height: 40px;
+  padding: 0 10px 0 var(--gutter);
+  border-top: 1px solid var(--line);
+}
+.prim-state {
+  font: 12px/1.4 var(--mono);
+  color: var(--ink);
+  white-space: nowrap;
+}
+.prim-nav {
+  display: flex;
+  gap: 2px;
+  margin-left: auto;
+}
+.icon-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted);
+  transition: background 0.14s, color 0.14s;
+}
+.icon-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+.icon-btn:disabled {
+  opacity: 0.35;
+}
+.icon-btn svg {
   width: 12px;
   height: 12px;
   fill: none;
@@ -923,52 +990,22 @@
   stroke-linecap: round;
   stroke-linejoin: round;
 }
-.explorer-top {
-  margin-left: 6px;
-  border-left: 1px solid var(--line);
-  border-radius: 0 3px 3px 0;
-}
-/* The slot the hero's own canvas docks into: a 16:9 box centred in the cell. */
-.explorer-slot {
-  position: relative;
-  flex: 1;
-  min-height: 0;
-  container-type: size;
-  display: grid;
-  place-items: center;
-}
-.explorer-canvas {
-  position: relative;
-  width: min(100cqw, calc(100cqh * 16 / 9));
-  aspect-ratio: 16 / 9;
-}
-.explorer-empty {
-  position: absolute;
-  inset: 0;
-  display: none;
-  align-items: center;
-  justify-content: center;
-  font: 12px/1.4 var(--mono);
-  color: var(--muted);
-}
-.explorer.is-undocked.is-film .explorer-empty {
-  display: flex;
-}
-.explorer-key {
+/* The key of the marks, in one row. */
+.key {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 18px;
-  padding: 9px var(--gutter);
-  border-top: 1px solid var(--line);
+  gap: 4px 16px;
   font: 12px/1.4 var(--mono);
   color: var(--muted);
 }
-.explorer-key span {
+.key span,
+.core-contract li {
   display: inline-flex;
   align-items: center;
   gap: 7px;
 }
-.explorer-key i {
+.key i,
+.core-contract i {
   display: inline-block;
   flex: none;
 }
@@ -997,82 +1034,90 @@
   background: linear-gradient(45deg, transparent 43%, var(--bad) 43%, var(--bad) 57%, transparent 57%),
     linear-gradient(-45deg, transparent 43%, var(--bad) 43%, var(--bad) 57%, transparent 57%);
 }
-/* The docked canvas glides between the hero and the cell; while it flies it may pass over the frame. */
-.stage-canvas.is-flying {
-  z-index: 30;
-}
-.stage-viewport.is-flight {
-  overflow: visible;
-}
-.has-js .stage.is-idle .stage-viewport.is-docked-away .stage-play {
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-}
 
-/* ---------- The rows after the explorer ---------- */
-.spec-strip {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 4px 16px;
-  padding: 12px var(--gutter);
-  font-size: 13.5px;
-  line-height: 1.5;
-  color: var(--muted);
+/* The core: what it holds and promises on the left, the primitives converging on it on the right. */
+.core {
+  display: grid;
+  grid-template-columns: 420px minmax(0, 1fr);
 }
-.spec-label {
-  flex-shrink: 0;
+.core-copy {
+  padding: 22px var(--gutter);
+  border-right: 1px solid var(--line);
+}
+.core-copy .band-title {
+  margin-top: 4px;
+}
+.core-body {
+  margin-top: 8px;
+  font-size: 14.5px;
+  line-height: 1.55;
+  color: var(--ink);
+  text-wrap: pretty;
+}
+.core-contract {
+  margin: 16px 0 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--line);
+}
+.core-contract li {
+  display: flex;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
   font: 12px/1.4 var(--mono);
   color: var(--ink);
 }
-.closing {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 16px 32px;
-  padding: 22px var(--gutter);
+.core-eg {
+  margin-top: 12px;
+  font: 12px/1.5 var(--mono);
+  color: var(--muted);
 }
-.closing-title {
-  font: 500 20px/1.25 var(--sans);
-  letter-spacing: -0.012em;
-  color: var(--ink);
+.core-canvas {
+  position: relative;
+  min-height: 400px;
+}
+
+/* Closing: one line and one action. */
+.closing {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 14px 32px;
+  padding: 20px var(--gutter);
 }
 .closing-body {
-  margin-top: 5px;
+  margin-top: 4px;
   font-size: 14px;
   line-height: 1.5;
   color: var(--muted);
 }
-.closing-actions {
-  display: flex;
-  align-items: center;
-  gap: 22px;
-}
-.closing-mark {
-  width: 34px;
-  height: 34px;
-  color: var(--ink);
-}
-/* The heavy-development notice: an amber gap rail, because it is a gap that waits for you. */
+/* The heavy-development notice: a quiet row; an amber dot says it waits for you. */
 .notice {
   display: grid;
-  grid-template-columns: 400px minmax(0, 1fr);
+  grid-template-columns: 240px minmax(0, 1fr);
   gap: 4px 0;
-  padding: 13px 0 14px;
-  background: var(--warn-wash);
-  box-shadow: inset 3px 0 0 var(--warn);
-  font-size: 14px;
+  padding: 12px var(--gutter);
+  font-size: 13.5px;
   line-height: 1.55;
-  color: var(--ink);
 }
-.notice p {
-  padding: 0 var(--gutter);
-  text-wrap: pretty;
-}
-.notice .notice-label {
-  font: 12px/1.9 var(--mono);
+.notice-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font: 12px/1.5 var(--mono);
   color: var(--warn-ink);
+}
+.notice-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warn);
+  flex: none;
+}
+.notice-body {
+  color: var(--muted);
+  text-wrap: pretty;
 }
 
 /* ---------- Narrower windows ---------- */
@@ -1102,47 +1147,54 @@
 
 
 @media (max-width: 1023px) {
-  .explorer {
-    --cards-w: 340px;
+  .prim-deck {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .notice {
+  .prim-tab:nth-child(3) {
+    border-left: 0;
+  }
+  .prim-tab:nth-child(n + 3) {
+    border-top: 1px solid var(--line);
+  }
+  .core {
     grid-template-columns: 340px minmax(0, 1fr);
   }
 }
-
-/* One column: the cell pins under the header as a band and the cards pass under it. */
 @media (max-width: 899px) {
-  .explorer {
+  .core {
     grid-template-columns: minmax(0, 1fr);
   }
-  .explorer-cards {
+  .core-copy {
     border-right: 0;
-  }
-  .explorer-stage {
-    order: -1;
-    z-index: 3;
-    height: auto;
-    background: var(--paper);
     border-bottom: 1px solid var(--line);
   }
-  .explorer-slot {
-    flex: none;
-    container-type: normal;
-    display: block;
+  .core-canvas {
+    min-height: 360px;
   }
-  .explorer-canvas {
-    width: 100%;
+  .prim-canvas {
+    height: 360px;
   }
-  .explorer-key {
+  .prim-bar .key {
     display: none;
   }
 }
 @media (max-width: 640px) {
-  .explorer-top span {
-    display: none;
-  }
-  .closing {
+  .compare-captions {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .caption + .caption {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+  .prim-deck {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .prim-tab + .prim-tab {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+  .prim-canvas {
+    height: 320px;
   }
   .notice {
     grid-template-columns: minmax(0, 1fr);
@@ -1308,8 +1360,9 @@
   .stage-tip,
   .stage-transcript-line,
   .reel-tab,
-  .card,
-  .card-examples button {
+  .seg button,
+  .prim-tab,
+  .icon-btn {
     transition: none !important;
   }
   .stage.is-buffering .stage-scrub-buffer::before {
@@ -1321,16 +1374,16 @@
 }
 
 
-/* Without a script there is no sculpture to dock: the explorer reads as its cards alone. */
-html:not(.has-js) .explorer {
-  grid-template-columns: minmax(0, 1fr);
-}
-html:not(.has-js) .explorer-stage {
+/* Without a script there is nothing to draw: the bands read as their text alone. */
+html:not(.has-js) .compare-stage,
+html:not(.has-js) .prim-stage,
+html:not(.has-js) .core-canvas,
+html:not(.has-js) [data-compare-modes] {
   display: none;
 }
-html:not(.has-js) .explorer-cards {
-  border-right: 0;
+html:not(.has-js) .core {
+  grid-template-columns: minmax(0, 1fr);
 }
-html:not(.has-js) .card {
-  cursor: auto;
+html:not(.has-js) .core-copy {
+  border-right: 0;
 }

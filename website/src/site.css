@@ -37,6 +37,9 @@
   /* One left and right inset for every row: header, sections, footer. */
   --gutter: 24px;
   --header-height: 57px;
+  /* Shadows are always dark, in both themes: a light ink would glow on dark paper. */
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.06), 0 2px 6px rgba(0, 0, 0, 0.05);
+  --shadow-md: 0 2px 4px rgba(0, 0, 0, 0.05), 0 8px 20px rgba(0, 0, 0, 0.08);
   /* The reading column, and the full width the instruments may take. */
   --measure: 1136px;
   --wide: 1440px;
@@ -81,6 +84,8 @@
   --opinion: #a99cff;
   --opinion-ink: #c3b9ff;
   --opinion-wash: #1f1c33;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4), 0 2px 8px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 2px 6px rgba(0, 0, 0, 0.4), 0 10px 24px rgba(0, 0, 0, 0.45);
 }
 * {
   box-sizing: border-box;
@@ -438,7 +443,7 @@ svg.go {
   border: 1px solid var(--line);
   border-radius: 5px;
   background: var(--paper);
-  box-shadow: 0 8px 24px color-mix(in srgb, var(--ink) 13%, transparent), 0 2px 6px color-mix(in srgb, var(--ink) 6%, transparent);
+  box-shadow: var(--shadow-md);
   z-index: 20;
 }
 .theme-menu button {

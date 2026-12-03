@@ -6,8 +6,9 @@ import { VIDEO_ORDER, VIDEOS, formatClock, mountStage, videoFromQuery } from './
 const read = (file: string) => readFileSync(join(process.cwd(), file), 'utf8');
 const html = read('index.html');
 const css = read('src/style.css');
-const script = read('src/home.ts');
-const journey = read('src/trilogy/sculpture/journey.ts');
+const script = ['src/home.ts', 'src/bands/index.ts', 'src/bands/runtime.ts', 'src/bands/marks.ts', 'src/bands/compare.ts', 'src/bands/primitives.ts', 'src/bands/core.ts']
+  .map(read)
+  .join('\n');
 const theme = read('public/theme.js');
 const workshop = read('workshop/index.html');
 const filmSources = [
@@ -44,16 +45,16 @@ describe('the home page', () => {
     expect(doc.querySelector('meta[property="og:title"]')?.getAttribute('content')).toBe('Silo');
   });
 
-  it('sits in the hairline frame: hero, explorer, spec strip, closing and notice, each a joint row', () => {
+  it('sits in the hairline frame: hero, compare, primitives, core, closing and notice, each a joint row', () => {
     expect(doc.querySelector('body > .page-shell > header.site-header.joint')).not.toBeNull();
     expect(doc.querySelector('body > .page-shell > footer.site-footer.joint')).not.toBeNull();
     const blocks = [...doc.querySelectorAll('main > *')].map((node) => `${node.tagName}.${node.className}`);
-    expect(blocks).toEqual(['SECTION.hero joint', 'SECTION.explorer joint', 'P.spec-strip joint', 'SECTION.closing joint', 'DIV.notice joint']);
-    expect(doc.querySelector('.strip, .band, [data-instrument], .axis, .steps')).toBeNull();
-    // the hero's stage holds the canvas; the explorer's cell is where that same canvas docks
-    expect(doc.querySelector('[data-video-stage] [data-stage-viewport] [data-stage-canvas]')).not.toBeNull();
+    expect(blocks).toEqual(['SECTION.hero joint', 'SECTION.compare joint', 'SECTION.primitives joint', 'SECTION.core joint', 'SECTION.closing joint', 'DIV.notice joint']);
+    expect(doc.querySelector('.strip, .band, .spec-strip, .explorer, [data-instrument], .axis, .steps')).toBeNull();
+    expect(html).not.toMatch(/zero lock-in/);
+    // the hero's stage keeps its own canvas; nothing below docks it
     expect(doc.querySelectorAll('[data-stage-canvas]')).toHaveLength(1);
-    expect(doc.querySelector('[data-explorer-cell] [data-explorer-slot]')).not.toBeNull();
+    expect(doc.querySelector('[data-video-stage] [data-stage-viewport] [data-stage-canvas]')).not.toBeNull();
     expect([...doc.querySelectorAll('script[type="module"]')].map((node) => node.getAttribute('src'))).toEqual(['/src/home.ts']);
   });
 
@@ -71,39 +72,45 @@ describe('the home page', () => {
   });
 
   it('keeps domain policy like spend budgets and package age in the extensions band, not the core rules card', () => {
-    const rulesCardText = doc.querySelector('[data-step="5"]')?.textContent ?? '';
+    const rulesCardText = doc.querySelector('[data-prim="2"]')?.textContent ?? '';
     expect(rulesCardText).not.toMatch(/spend|package age|\$25/i);
-    const extLead = doc.querySelector('[data-step="7"] .card-body')?.textContent ?? '';
+    const extLead = doc.querySelector('#extensions .core-copy')?.textContent ?? '';
     expect(extLead).toMatch(/spend budgets/i);
     expect(extLead).toMatch(/package-age/i);
     expect(doc.querySelector('main')?.textContent ?? '').not.toMatch(/\bjbd2\b|boundary TLS/i);
   });
 
-  it('explores seven compact cards in three groups, each one state of the sculpture, with prev, next and a way back up', () => {
-    expect(text('.explorer-group')).toEqual(['01 · the shift', '02 · primitives', '03 · extensions']);
-    expect([...doc.querySelectorAll('[data-explorer] .card')].map((el) => el.getAttribute('data-step'))).toEqual(['1', '2', '3', '4', '5', '6', '7']);
-    expect(text('.card-tag')).toEqual(['today · inside', 'silo · outside', 'computers', 'outside record', 'boundary', 'rewind & forks', 'extensions']);
-    expect(text('.card-title')).toEqual([
-      'Guessing live, or rules the agent can reach',
-      'Full access inside, deterministic primitives outside',
-      'Isolated macOS and Linux computers',
-      'Untamperable record from outside',
-      'Exact rules and off-computer secrets',
-      'Whole-computer rewind and instant forks',
-      'Isolated extensions',
-    ]);
-    // Each card is at most two sentences, so the explorer stays compact.
-    for (const body of text('.card-body')) expect((body ?? '').split(/(?<=\.)\s/).length).toBeLessThanOrEqual(2);
-    expect([...doc.querySelectorAll('[data-step-go]')].map((el) => el.getAttribute('data-step-go'))).toEqual(['1', '2', '3', '4', '5', '6', '7']);
-    expect(text('[data-ext-go] .ex-name')).toEqual(['Auto-mode, inverted', 'Claims vs. facts', 'Deploy guard']);
-    expect(doc.querySelector('.card-examples')?.getAttribute('aria-label')).toBe('Example extensions built upon the primitives');
-    expect(doc.querySelector('[data-explorer-prev]')?.getAttribute('aria-label')).toBe('Previous state');
-    expect(doc.querySelector('[data-explorer-next]')?.getAttribute('aria-label')).toBe('Next state');
-    expect(text('[data-explorer-top]')).toEqual(['Walkthrough']);
-    expect(text('.spec-label')).toEqual(['zero lock-in']);
+  it('compares today and with Silo on one slider that starts halfway and can be moved by pointer, keys or the three modes', () => {
+    const grip = doc.querySelector('[data-compare] [role="slider"]')!;
+    expect(grip.getAttribute('tabindex')).toBe('0');
+    expect([grip.getAttribute('aria-valuemin'), grip.getAttribute('aria-valuemax'), grip.getAttribute('aria-valuenow')]).toEqual(['0', '100', '50']);
+    expect(grip.getAttribute('aria-label')).toBe('Today and with Silo');
+    expect(text('[data-compare-modes] button')).toEqual(['Today', 'Compare', 'With Silo']);
+    expect([...doc.querySelectorAll('[data-compare-modes] button')].map((b) => b.getAttribute('data-split'))).toEqual(['0.92', '0.5', '0.08']);
+    expect(text('.caption-tag')).toEqual(['today · inside the environment', 'with silo · outside the computer']);
+  });
+
+  it('shows four primitives as tabs over one canvas, each one sentence or two, with previous and next', () => {
+    const tabs = [...doc.querySelectorAll('.prim-deck [role="tab"]')];
+    expect(tabs.map((t) => t.querySelector('.prim-name')?.textContent)).toEqual(['Computers', 'Outside record', 'Boundary & secrets', 'Rewind & forks']);
+    expect(tabs.map((t) => t.getAttribute('aria-selected'))).toEqual(['true', 'false', 'false', 'false']);
+    for (const t of tabs) expect(t.getAttribute('aria-controls')).toBe('prim-panel');
+    for (const body of text('.prim-body')) expect((body ?? '').split(/(?<=\.)\s/).length).toBeLessThanOrEqual(2);
+    expect(doc.querySelector('#prim-panel[role="tabpanel"] [data-prim-canvas]')).not.toBeNull();
+    expect(doc.querySelector('[data-prim-prev]')?.getAttribute('aria-label')).toBe('Previous primitive');
+    expect(doc.querySelector('[data-prim-next]')?.getAttribute('aria-label')).toBe('Next primitive');
+  });
+
+  it('ends on the core, its protective-only contract, and one plain closing action with no mark beside it', () => {
+    expect(text('.core-tag')).toEqual(['composable core']);
+    expect(text('.core-contract li')).toEqual(['tools · read record · alert · hold · pause · deny', 'never grants access · never destroys state']);
+    expect(doc.querySelector('[data-core-canvas]')).not.toBeNull();
     expect(text('#deeper .button span')).toEqual(['Open Workshop']);
-    expect(doc.querySelector('[data-jump-video]')).toBeNull();
-    expect(journey).toMatch(/export const JOURNEY_LAST = 7;/);
+    expect(doc.querySelector('#deeper svg:not(.go)')).toBeNull();
+    expect(doc.querySelector('.notice .notice-dot')).not.toBeNull();
+    expect(css).not.toMatch(/warn-wash/);
+    // shadows come from tokens that stay dark in both themes, never from the ink colour
+    expect(css).not.toMatch(/box-shadow:[^;]*var\(--ink\)/);
   });
 
   it('has the shared header and footer navigation', () => {
@@ -122,8 +129,7 @@ describe('the home page', () => {
   it('takes every colour in main, style.css, home.ts and trilogy films from theme CSS variables', () => {
     const mainMarkup = html.slice(html.indexOf('<main'));
     expect(mainMarkup).not.toMatch(/(?:fill|stroke|style)="[^"]*#[0-9a-f]{3,8}/i);
-    expect(script).not.toMatch(/#[0-9a-f]{3,8}\b/i);
-    expect(journey).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(/i);
+    expect(script).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(/i);
     expect(css.replace(/\/\*[\s\S]*?\*\//g, '')).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i);
     for (const src of filmSources) {
       expect(src).not.toMatch(/(?:fill|stroke|color|background|stop-color|border[^:]*)\s*[:=]\s*["']?[^"']*#[0-9a-f]{3,8}\b|rgba?\(/i);

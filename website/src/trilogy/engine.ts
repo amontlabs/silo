@@ -725,16 +725,6 @@ export class TrilogyEngine {
   }
 
   /** Streams pointer position over the idle hero stage so idle particles can respond to the mouse. */
-  /** Sets the home page's explorer state over the idle poster (see StageCanvasController.setJourney). */
-  setJourney(target: number, scale: number) {
-    if (this.exportMode) return;
-    this.stage?.setJourney?.(target, scale);
-  }
-
-  setJourneyExtension(k: number | null) {
-    this.stage?.setJourneyExtension?.(k);
-  }
-
   setIdlePointer(pt: { x: number; y: number } | null) {
     if (!this.showingPoster || this.exportMode) {
       this.stage?.setPointer?.(null);

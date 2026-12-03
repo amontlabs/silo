@@ -1,7 +1,6 @@
 import type { StageCanvasController, StageCanvasOptions, StagePointer, ThemeMode } from '../types';
 import { SwarmPointerState, paintPointerField, reactSwarmToPointer } from './interactive';
 import { angDiff, clamp, eIO, eO, lerp, seg, TAU, type Pt } from './math';
-import { JOURNEY_A1, JOURNEY_A2, JOURNEY_LAST, Journey, hiddenMem, lerpMem, type Ctrl, type JourneyFrame, type Mem } from './journey';
 import { Flex } from './membrane';
 import { Painter, STAGE_H, STAGE_W, buildField } from './paint';
 import { NP, assignByX, type SwarmSeeds } from './swarm';
@@ -438,42 +437,6 @@ export function createSculptureStage(
   let transition: ActiveTransition | null = null;
   let lastMorphedPose: SculpturePose | null = null;
 
-  // The home page's explorer over the idle poster: 0 is the poster, 1..7 the state beside each card.
-  // A new target morphs pose to pose from whatever is on screen, then the state holds exactly.
-  interface JourneySnap {
-    x: Float32Array;
-    y: Float32Array;
-    size: Float32Array;
-    hot: Float32Array;
-    mems: Mem[];
-    ctrl: Ctrl;
-    field: number;
-  }
-  interface JourneyMorph {
-    from: JourneySnap;
-    fromState: number;
-    /** Alpha the outgoing state's plaques had when this morph began. */
-    fromA: number;
-    toState: number;
-    startSec: number;
-    dur: number;
-  }
-  const journey = new Journey();
-  let journeyTarget = 0;
-  let journeyScale = 0.5;
-  let journeyMorph: JourneyMorph | null = null;
-  let journeyDrawn = false;
-  const newSnap = (): JourneySnap => ({
-    x: new Float32Array(NP),
-    y: new Float32Array(NP),
-    size: new Float32Array(NP),
-    hot: new Float32Array(NP),
-    mems: [],
-    ctrl: { x: 0, y: 0, r: 0, a: 0 },
-    field: 1,
-  });
-  const shown = newSnap();
-  const live = newSnap();
   const resetPointer = () => {
     rawPtr = null;
     wasRawInside = false;
@@ -1241,166 +1204,6 @@ export function createSculptureStage(
     return true;
   };
 
-  const memFromSnap = (m: MemSnap | { x: number; y: number; R: number }, alpha = 1): Mem => ({
-    x: m.x,
-    y: m.y,
-    R: m.R,
-    a: 'alpha' in m ? m.alpha : alpha,
-    dash: 0,
-    dbl: 0,
-    ind: 0,
-  });
-
-  /** The poster as a journey pose: its agents, its boundary and its control. */
-  const posterSnap = (motionT: number, out: JourneySnap) => {
-    if (!film.evalPosterPose) return null;
-    const meta = film.evalPosterPose(motionT, out.x, out.y);
-    out.size.fill(1);
-    out.hot.fill(0);
-    const m = memFromSnap(meta.mem);
-    out.mems = [m, hiddenMem(m), hiddenMem(m), hiddenMem(m), hiddenMem(m)];
-    out.ctrl = { x: meta.amber.x, y: meta.amber.y, r: meta.amber.r, a: 1 };
-    out.field = 1;
-    return meta;
-  };
-
-  /** What is on screen now, as a journey pose: the last journey frame, a morph in flight, a film, or the poster. */
-  const snapshotNow = (): JourneySnap => {
-    const snap = newSnap();
-    if (journeyDrawn) {
-      snap.x.set(shown.x);
-      snap.y.set(shown.y);
-      snap.size.set(shown.size);
-      snap.hot.set(shown.hot);
-      snap.mems = shown.mems.map((m) => ({ ...m }));
-      snap.ctrl = { ...shown.ctrl };
-      snap.field = shown.field;
-      return snap;
-    }
-    const pose = transition ? (lastMorphedPose ?? transition.fromPose) : last && !last.poster && film.capturePose ? film.capturePose() : null;
-    if (pose?.swarm) {
-      snap.x.set(pose.swarm.x);
-      snap.y.set(pose.swarm.y);
-      snap.size.set(pose.swarm.size);
-      const m = pose.mem ? memFromSnap(pose.mem) : memFromSnap({ x: 720, y: 452, R: 278 }, 0);
-      snap.mems = [m, hiddenMem(m), hiddenMem(m), hiddenMem(m), hiddenMem(m)];
-      snap.ctrl = pose.amber ? { x: pose.amber.x, y: pose.amber.y, r: pose.amber.r, a: pose.amber.alpha } : { x: m.x, y: m.y, r: 0, a: 0 };
-      snap.field = pose.fieldAlpha;
-      return snap;
-    }
-    posterSnap(last?.motionT ?? 0, snap);
-    return snap;
-  };
-
-  const journeyIn = (m: JourneyMorph | null, u: number) => (m ? seg(u, 0.42, 1) : 1);
-
-  /** The poster's own primitives and name, drawn for the poster state at alpha a around the current geometry. */
-  const paintPosterLayer = (motionT: number, f: JourneyFrame, a: number, dir: 'in' | 'out', labelText: string, labelYOff: number) => {
-    if (a <= 0.004 || !film.drawPosterChrome) return;
-    const g = f.mems[0];
-    film.drawPosterChrome(painter, motionT, { progress: a, dir, geo: { x: g.x, y: g.y, R: g.R }, amber: f.ctrl, controlFocus: 0 });
-    painter.text(labelText, g.x, g.y - g.R + labelYOff, { align: 'center', color: pal.muted, alpha: a });
-  };
-
-  /** One frame of the explorer: the target state, or the morph from what was on screen towards it. */
-  const drawJourney = (motionT: number): boolean => {
-    if (!film.evalPosterPose || !film.drawPosterChrome) return false;
-    // Lines and points keep their on-screen weight however small the stage is drawn.
-    painter.begin(pal, k, journeyScale);
-    journey.setView(motionT, journeyScale, reduced);
-    const m = journeyMorph;
-    const u = m ? (m.dur <= 0 ? 1 : clamp((nowSec() - m.startSec) / m.dur)) : 1;
-    const e = eIO(u);
-    const meta = posterSnap(motionT, live)!;
-
-    // the target, live
-    const crossing = Boolean(m && ((m.fromState === 1 && m.toState === 2) || (m.fromState === 2 && m.toState === 1)));
-    const target = journeyTarget;
-    let tf: JourneyFrame;
-    if (target === 0) {
-      tf = live;
-    } else {
-      // the shift's items sit inside in state 1 and outside in state 2; crossing between the two, they move with the morph
-      const v = crossing && m ? (m.toState === 2 ? e : 1 - e) : target === 2 ? 1 : 0;
-      const prim = m && crossing ? lerpMem(m.from.mems[0], m.toState === 2 ? JOURNEY_A2 : JOURNEY_A1, e) : target === 2 ? JOURNEY_A2 : JOURNEY_A1;
-      journey.setShift(v, prim);
-      tf = journey.compose(target, meta.seeds);
-    }
-
-    // the frame on screen: from the snapshot towards the live target
-    const cur = shown;
-    for (let i = 0; i < NP; i++) {
-      cur.x[i] = m ? lerp(m.from.x[i], tf.x[i], e) : tf.x[i];
-      cur.y[i] = m ? lerp(m.from.y[i], tf.y[i], e) : tf.y[i];
-      cur.size[i] = m ? lerp(m.from.size[i], tf.size[i], e) : tf.size[i];
-      cur.hot[i] = tf.hot[i] * (m ? e : 1);
-    }
-    cur.mems = tf.mems.map((tm, j) => (m && m.from.mems[j] ? lerpMem(m.from.mems[j], tm, e) : { ...tm }));
-    cur.ctrl = m
-      ? {
-          x: lerp(m.from.ctrl.x, tf.ctrl.x, e),
-          y: lerp(m.from.ctrl.y, tf.ctrl.y, e),
-          r: lerp(m.from.ctrl.r, tf.ctrl.r, e),
-          a: lerp(m.from.ctrl.a, tf.ctrl.a, e),
-        }
-      : { ...tf.ctrl };
-    cur.field = m ? lerp(m.from.field, tf.field, e) : tf.field;
-    const f: JourneyFrame = cur;
-
-    const moats = f.mems
-      .filter((mm) => mm.a > 0.05)
-      .map((mm, j) => ({ x: mm.x, y: mm.y, r: j === 0 && target === 0 ? lerp(mm.R + 26, meta.primaryMoatR, e) : mm.R + 26, a: clamp(mm.a) }));
-    paintFieldWithMoats(painter, field, cur.field, moats);
-
-    // plaques: the outgoing state's leave first, the target's arrive once the shapes have nearly settled
-    const inA = journeyIn(m, u);
-    const outA = m ? m.fromA * (1 - seg(u, 0, 0.32)) : 0;
-    const labelText = meta.label.text;
-    const labelYOff = meta.label.yOff;
-    if (crossing) journey.paintUnder(painter, f, 2, 1);
-    else {
-      if (m && m.fromState > 0) journey.paintUnder(painter, f, m.fromState, outA);
-      if (target > 0) journey.paintUnder(painter, f, target, inA);
-    }
-    if (m && m.fromState === 0) paintPosterLayer(motionT, f, outA, 'out', labelText, labelYOff);
-    if (target === 0) paintPosterLayer(motionT, f, inA, 'in', labelText, labelYOff);
-
-    paintSwarmDots(painter, cur.x, cur.y, meta.seeds.sn, cur.size, 1, 0);
-    // agents caught in a fault, before the rewind
-    const c = painter.ctx;
-    c.beginPath();
-    let hot = 0;
-    for (let i = 0; i < NP; i++) {
-      if (cur.hot[i] < 0.05 || cur.size[i] < 0.05) continue;
-      const r = painter.PR * meta.seeds.sn[i] * cur.size[i] * 1.15;
-      c.moveTo(cur.x[i] + r, cur.y[i]);
-      c.arc(cur.x[i], cur.y[i], r, 0, TAU);
-      hot = Math.max(hot, cur.hot[i]);
-    }
-    if (hot > 0) {
-      c.globalAlpha = clamp(hot);
-      c.fillStyle = css(pal.bad);
-      c.fill();
-      c.globalAlpha = 1;
-    }
-
-    journey.paintMems(painter, f.mems);
-    if (crossing) journey.paintOver(painter, f, 2, 1);
-    else {
-      if (m && m.fromState > 0) journey.paintOver(painter, f, m.fromState, outA);
-      if (target > 0) journey.paintOver(painter, f, target, inA);
-    }
-
-    if (f.ctrl.a > 0.004 && f.ctrl.r > 0.05) {
-      painter.fill(pal.accent, f.ctrl.a);
-      painter.disc(f.ctrl.x, f.ctrl.y, f.ctrl.r);
-      painter.ctx.globalAlpha = 1;
-    }
-    journeyDrawn = true;
-    if (m && u >= 1) journeyMorph = null;
-    return true;
-  };
-
   const trProgress = (tr: ActiveTransition) => (tr.dur <= 0 ? 1 : clamp((nowSec() - tr.startSec) / tr.dur));
 
   const paint = () => {
@@ -1440,11 +1243,8 @@ export function createSculptureStage(
     }
 
     if (last.poster) {
-      if (!options.exportMode && (journeyTarget > 0 || journeyMorph) && drawJourney(last.motionT)) return;
-      journeyDrawn = false;
       film.drawPoster(painter, last.motionT, field, stepPointer(last.motionT), pointerState);
     } else {
-      journeyDrawn = false;
       film.draw(painter, last.t, field, last.motionT);
     }
   };
@@ -1716,32 +1516,6 @@ export function createSculptureStage(
         resetPointer();
       }
       paint();
-    },
-    setJourney(target: number, scale: number) {
-      if (Number.isFinite(scale) && scale > 0) journeyScale = scale;
-      const next = Number.isFinite(target) ? clamp(Math.round(target), 0, JOURNEY_LAST) : 0;
-      if (next === journeyTarget) return;
-      const m = journeyMorph;
-      const u = m ? (m.dur <= 0 ? 1 : clamp((nowSec() - m.startSec) / m.dur)) : 1;
-      const from = snapshotNow();
-      // a film morph in flight hands over to this one, from where it is
-      if (transition) {
-        transition = null;
-        lastMorphedPose = null;
-      }
-      journeyMorph = {
-        from,
-        fromState: journeyTarget,
-        fromA: journeyIn(m, u),
-        toState: next,
-        startSec: nowSec(),
-        dur: options.exportMode || reduced ? 0 : 0.48,
-      };
-      journeyTarget = next;
-      resetPointer();
-    },
-    setJourneyExtension(k: number | null) {
-      journey.setExtFocus(k);
     },
     setViewScale(scale: number) {
       const next = Number.isFinite(scale) && scale > 0 ? scale : 1;
