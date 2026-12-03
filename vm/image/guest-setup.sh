@@ -63,7 +63,132 @@ LINK_MAX = 8192
 TIMEOUT = 5
 
 
+HEX = b"0123456789abcdefABCDEF"
+PRIVATE_TAILS = ("localhost", "local", "localdomain", "internal", "lan", "home", "corp", "intranet", "arpa")
+
+
+def ascii_alnum(c):
+    return 0x30 <= c <= 0x39 or 0x41 <= c <= 0x5A or 0x61 <= c <= 0x7A
+
+
+def decoded_ok(text):
+    i = 0
+    while i < len(text):
+        if text[i] == 0x25:
+            digits = text[i + 1 : i + 3]
+            if len(digits) != 2 or any(c not in HEX for c in digits):
+                return False
+            byte = int(digits, 16)
+            if byte < 0x20 or byte == 0x7F:
+                return False
+            i += 3
+        else:
+            i += 1
+    return True
+
+
+def ipv4(text):
+    parts = text.split(b".")
+    if len(parts) != 4:
+        return None
+    out = []
+    for part in parts:
+        if not 0 < len(part) <= 3 or not part.isdigit() or (len(part) > 1 and part[:1] == b"0"):
+            return None
+        if int(part) > 255:
+            return None
+        out.append(int(part))
+    return out
+
+
+def ipv4_public(a):
+    if a[0] in (0, 10, 127) or a[0] >= 224:
+        return False
+    if a[0] == 100 and 64 <= a[1] <= 127:
+        return False
+    if a[0] == 169 and a[1] == 254:
+        return False
+    if a[0] == 172 and 16 <= a[1] <= 31:
+        return False
+    if a[0] == 192 and (a[1:3] == [0, 0] or a[1:3] == [0, 2] or a[1] == 168):
+        return False
+    if a[0] == 198 and (a[1] in (18, 19) or a[1:3] == [51, 100]):
+        return False
+    if a[0] == 203 and a[1:3] == [0, 113]:
+        return False
+    return True
+
+
+def groups(text):
+    if not text:
+        return []
+    out = []
+    for part in text.split(b":"):
+        if not 0 < len(part) <= 4 or any(c not in HEX for c in part):
+            return None
+        out.append(int(part, 16))
+    return out
+
+
+def ipv6(text):
+    if not 2 <= len(text) <= 39:
+        return None
+    gap = text.find(b"::")
+    if gap >= 0:
+        if b"::" in text[gap + 1 :]:
+            return None
+        head, tail = groups(text[:gap]), groups(text[gap + 2 :])
+        if head is None or tail is None or len(head) + len(tail) > 7:
+            return None
+        return head + [0] * (8 - len(head) - len(tail)) + tail
+    g = groups(text)
+    return g if g is not None and len(g) == 8 else None
+
+
+def ipv6_public(g):
+    if g[0] & 0xE000 != 0x2000:
+        return False
+    if g[0] == 0x2001 and g[1] in (0, 0x0DB8):
+        return False
+    if g[0] == 0x2002:
+        return False
+    if g[0] == 0x3FFF and g[1] & 0xF000 == 0:
+        return False
+    return True
+
+
+def host_ok(host):
+    if not host:
+        return False
+    if host[:1] == b"[":
+        if len(host) < 3 or host[-1:] != b"]":
+            return False
+        g = ipv6(host[1:-1])
+        return g is not None and ipv6_public(g)
+    last = host.rsplit(b".", 1)[-1]
+    if not last:
+        return False
+    if 0x30 <= last[0] <= 0x39:
+        a = ipv4(host)
+        return a is not None and ipv4_public(a)
+    if b"." not in host:
+        return False
+    for label in host.split(b"."):
+        if not 0 < len(label) <= 63 or label[:1] == b"-" or label[-1:] == b"-":
+            return False
+        if any(not ascii_alnum(c) and c != 0x2D for c in label):
+            return False
+    return last.lower().decode() not in PRIVATE_TAILS
+
+
+def port_ok(digits):
+    if not 0 < len(digits) <= 5 or not digits.isdigit() or (len(digits) > 1 and digits[:1] == b"0"):
+        return False
+    return 0 < int(digits) <= 65535
+
+
 def check(link):
+    # The rules of checkOuter in engine/src/helper/signin/url.zig.
     try:
         raw = link.encode("utf-8")
     except UnicodeError:
@@ -73,7 +198,39 @@ def check(link):
     for byte in raw:
         if byte <= 0x20 or byte >= 0x7F or byte == 0x5C:
             return None
-    if not raw[:8].lower() == b"https://":
+    if raw[:8].lower() != b"https://":
+        return None
+    rest = raw[8:]
+    end = len(rest)
+    for i, c in enumerate(rest):
+        if c in b"/?#":
+            end = i
+            break
+    authority, after = rest[:end], rest[end:]
+    if b"@" in authority or not authority:
+        return None
+    if authority[:1] == b"[":
+        close = authority.find(b"]")
+        if close < 0:
+            return None
+        host, tail = authority[: close + 1], authority[close + 1 :]
+        if tail and tail[:1] != b":":
+            return None
+        digits = tail[1:] if tail else None
+    elif b":" in authority:
+        host, digits = authority.split(b":", 1)
+    else:
+        host, digits = authority, None
+    if not host_ok(host) or len(host) > 253:
+        return None
+    if digits is not None and not port_ok(digits):
+        return None
+    if b"#" in after:
+        return None
+    q = after.find(b"?")
+    if q >= 0 and not decoded_ok(after[q + 1 :]):
+        return None
+    if not decoded_ok(after if q < 0 else after[:q]):
         return None
     return raw
 
@@ -116,9 +273,9 @@ S
 chmod 755 /usr/local/bin/silo-browser
 
 # Passes a sign-in callback to the program waiting on the computer's loopback. The Mac's frame is
-# SILC, the port in two bytes, then the browser's request, then its end; the reply goes back as it
-# comes. At most four at once, each with 15 s in all, a request of at most 64 KiB and a reply of
-# at most 1 MiB. Only loopback is ever connected to.
+# SILC, the port in two bytes (1024 or more), then the browser's request, then its end; the reply
+# goes back as it comes. At most four at once, each with 15 s in all, a request of at most 64 KiB
+# and a reply of at most 1 MiB. Only loopback is ever connected to.
 cat > /usr/local/sbin/silo-callback <<'S'
 #!/usr/bin/python3 -I
 import socket
@@ -164,6 +321,26 @@ def read_until_eof(conn, cap, deadline):
             raise ValueError("too long")
 
 
+def close_after_reply(request):
+    # The program's server is not told the request has ended by a half-close, which some read as
+    # the client gone. It is told by `Connection: close` in the head, which it answers and ends.
+    # Everything else of the request stays as it was.
+    end = request.find(b"\r\n\r\n")
+    if end < 0:
+        return request
+    kept = []
+    dropping = False
+    for i, line in enumerate(request[:end].split(b"\r\n")):
+        if i > 0 and line[:1] in (b" ", b"\t"):
+            if not dropping:
+                kept.append(line)
+            continue
+        dropping = i > 0 and line.split(b":", 1)[0].strip().lower() == b"connection"
+        if not dropping:
+            kept.append(line)
+    return b"\r\n".join(kept) + b"\r\nConnection: close" + request[end:]
+
+
 def connect_loopback(port, deadline):
     last = None
     for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
@@ -184,13 +361,12 @@ def handle(conn):
         deadline = time.monotonic() + TIMEOUT
         head = read_exact(conn, 6, deadline)
         magic, port = struct.unpack(">4sH", head)
-        if magic != b"SILC" or port == 0:
+        if magic != b"SILC" or port < 1024:
             return
-        request = read_until_eof(conn, REQUEST_MAX, deadline)
+        request = close_after_reply(read_until_eof(conn, REQUEST_MAX, deadline))
         up = connect_loopback(port, deadline)
         up.settimeout(left(deadline))
         up.sendall(request)
-        up.shutdown(socket.SHUT_WR)
         sent = 0
         while sent < REPLY_MAX:
             up.settimeout(left(deadline))
@@ -226,7 +402,11 @@ def serve(listener):
         if not slots.acquire(blocking=False):
             conn.close()
             continue
-        threading.Thread(target=work, args=(conn,), daemon=True).start()
+        try:
+            threading.Thread(target=work, args=(conn,), daemon=True).start()
+        except (RuntimeError, OSError):
+            slots.release()
+            conn.close()
 
 
 def main():
@@ -269,10 +449,12 @@ import re
 import socket
 import subprocess
 import sys
+import time
 
 HOST_CID = 2
 PORT = 2203
 TIMEOUT = 5
+TOTAL = 10
 MAX = 8192
 CERT = "/usr/local/share/ca-certificates/silo-ca.crt"
 LINK = "/etc/ssl/certs/silo-ca.pem"
@@ -293,10 +475,15 @@ def vsock_connect(cid, port, timeout):
 
 
 def fetch():
+    deadline = time.monotonic() + TOTAL
     s = vsock_connect(HOST_CID, PORT, TIMEOUT)
     try:
         buf = bytearray()
         while len(buf) <= MAX:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("no end of the offer in %d s" % TOTAL)
+            s.settimeout(left)
             chunk = s.recv(MAX + 1 - len(buf))
             if not chunk:
                 break
@@ -367,16 +554,18 @@ chmod 755 /usr/local/sbin/silo-ca-install
 cat > /etc/systemd/system/silo-ca-install.service <<'U'
 [Unit]
 Description=Trust this computer's certificate authority
+DefaultDependencies=no
 After=local-fs.target
-Before=network-online.target ssh.service sshd-vsock.socket
+Before=sysinit.target ssh.service sshd-vsock.socket shutdown.target
+Conflicts=shutdown.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+TimeoutStartSec=15
 ExecStart=/usr/local/sbin/silo-ca-install
 NoNewPrivileges=yes
-PrivateTmp=yes
 [Install]
-WantedBy=multi-user.target
+WantedBy=sysinit.target
 U
 
 # The environment of every login and every program started over SSH: the BROWSER command, and the
