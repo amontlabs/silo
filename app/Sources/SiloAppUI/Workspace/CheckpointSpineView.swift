@@ -811,9 +811,28 @@ struct SpineOffBranchConnector: Equatable {
 
     let target: Int
     let source: Source
-    /// True when another shown off-branch checkpoint sits horizontally between `source` and
-    /// `target`, so the line hops over the off-branch row instead of passing through it.
-    let hopsOverOffBranch: Bool
+    /// Range of intervening shown off-branch checkpoint indices sitting horizontally between
+    /// `source` and `target`, or `nil` when the path is clear.
+    let blockedRange: ClosedRange<Int>?
+
+    var hopsOverOffBranch: Bool { blockedRange != nil }
+}
+
+/// Exact drawing primitives for an off-branch connector, shared between `SpinePicture` and tests.
+enum SpineConnectorSegment: Equatable {
+    case line(from: CGPoint, to: CGPoint)
+    case cubic(from: CGPoint, control1: CGPoint, control2: CGPoint, to: CGPoint)
+
+    func add(to path: inout Path) {
+        switch self {
+        case .line(let from, let to):
+            path.move(to: from)
+            path.addLine(to: to)
+        case .cubic(let from, let c1, let c2, let to):
+            path.move(to: from)
+            path.addCurve(to: to, control1: c1, control2: c2)
+        }
+    }
 }
 
 /// The line's nodes in time order, as positions: the base checkpoint of a fork at `-1`, then the
@@ -838,6 +857,13 @@ struct SpineLine {
     /// Extra headroom above the standard receipt band when the region includes a shown off-branch
     /// checkpoint raised above the active track.
     static let offBranchBandTop: CGFloat = 4
+    /// How far above the track off-branch checkpoints sit after a restore.
+    static let abandonedRise: CGFloat = 7
+    /// How far above the off-branch row a hopping connector clears intervening off-branch nodes.
+    static let hopClearance: CGFloat = 6
+    /// Horizontal margin kept clear of an intervening off-branch checkpoint's center before a hop
+    /// finishes rising or starts descending (equals the largest checkpoint dot radius).
+    static let hopNodeMargin: CGFloat = 4
 
     /// What positions on the line stand for: the checkpoints in order, the base, and the nodes
     /// shown. Two lines with the same signature give each position the same checkpoint and
@@ -934,6 +960,17 @@ struct SpineLine {
     /// nodes require hopping over the off-branch row instead of running straight through them.
     func offBranchConnectors() -> [SpineOffBranchConnector] {
         guard ancestry.hasOffBranch else { return [] }
+        func blocked(in range: Range<Int>) -> ClosedRange<Int>? {
+            var first: Int?
+            var last: Int?
+            for i in range where ancestry.isOffBranch(checkpoints[i].id) {
+                if first == nil { first = i }
+                last = i
+            }
+            guard let first, let last else { return nil }
+            return first...last
+        }
+
         var result: [SpineOffBranchConnector] = []
         for index in shown where index >= 0 {
             let row = checkpoints[index]
@@ -941,27 +978,143 @@ struct SpineLine {
 
             if let parent = row.parent, let parentPos = position(of: parent), parentPos >= 0, parentPos < index {
                 if isShown(parentPos) {
-                    let blocked = ((parentPos + 1)..<index).contains { ancestry.isOffBranch(checkpoints[$0].id) }
                     result.append(SpineOffBranchConnector(
                         target: index,
                         source: .checkpoint(parentPos, onActiveLine: ancestry.isOnActiveLine(checkpoints[parentPos].id)),
-                        hopsOverOffBranch: blocked))
+                        blockedRange: blocked(in: (parentPos + 1)..<index)))
                 } else {
-                    let blocked = (layout.firstShown..<index).contains { ancestry.isOffBranch(checkpoints[$0].id) }
                     result.append(SpineOffBranchConnector(
                         target: index,
                         source: .leftEdge,
-                        hopsOverOffBranch: blocked))
+                        blockedRange: blocked(in: layout.firstShown..<index)))
                 }
             } else if let parent = row.parent, parent == base {
-                let blocked = (layout.firstShown..<index).contains { ancestry.isOffBranch(checkpoints[$0].id) }
                 result.append(SpineOffBranchConnector(
                     target: index,
                     source: layout.originX != nil ? .origin : .leftEdge,
-                    hopsOverOffBranch: blocked))
+                    blockedRange: blocked(in: layout.firstShown..<index)))
             }
         }
         return result
+    }
+
+    /// Exact curve and line segments for `connector`, ensuring any hop finishes rising before the
+    /// first intervening off-branch checkpoint's left edge and starts descending after the last
+    /// intervening off-branch checkpoint's right edge.
+    func connectorSegments(for connector: SpineOffBranchConnector, centerY: CGFloat) -> [SpineConnectorSegment] {
+        let offBranchY = centerY - Self.abandonedRise
+        let archY = offBranchY - Self.hopClearance
+        let firstX = layout.originX.map { $0 + 10 } ?? (checkpoints.isEmpty ? layout.startX : layout.x(layout.firstShown))
+        let to = CGPoint(x: layout.x(connector.target), y: offBranchY)
+
+        switch connector.source {
+        case .checkpoint(let parentPos, let onActiveLine):
+            let fromX = layout.x(parentPos)
+            let fromY = onActiveLine ? centerY : offBranchY
+            if let blocked = connector.blockedRange {
+                let riseRun = min(max(0, layout.x(blocked.lowerBound) - fromX - Self.hopNodeMargin), min(layout.spacing, 14))
+                let dropRun = min(max(0, to.x - layout.x(blocked.upperBound) - Self.hopNodeMargin), min(layout.spacing, 14))
+                return Self.hopSegments(
+                    from: CGPoint(x: fromX, y: fromY), to: to, archY: archY,
+                    riseRun: riseRun, dropRun: dropRun)
+            } else if onActiveLine {
+                let run = min(to.x - fromX, min(layout.spacing, 18))
+                return Self.riseSegments(from: CGPoint(x: fromX, y: centerY), to: to, run: run)
+            } else {
+                return [.line(from: CGPoint(x: fromX, y: offBranchY), to: to)]
+            }
+        case .origin:
+            let startX = min(firstX, to.x)
+            if let blocked = connector.blockedRange {
+                let riseRun = min(max(0, layout.x(blocked.lowerBound) - startX - Self.hopNodeMargin), min(layout.spacing, 14))
+                let dropRun = min(max(0, to.x - layout.x(blocked.upperBound) - Self.hopNodeMargin), min(layout.spacing, 14))
+                return Self.hopSegments(
+                    from: CGPoint(x: startX, y: centerY), to: to, archY: archY,
+                    riseRun: riseRun, dropRun: dropRun)
+            } else {
+                let run = min(to.x - startX, min(layout.spacing, 18))
+                return Self.riseSegments(from: CGPoint(x: startX, y: centerY), to: to, run: run)
+            }
+        case .leftEdge:
+            if let blocked = connector.blockedRange {
+                let dropRun = min(max(0, to.x - layout.x(blocked.upperBound) - Self.hopNodeMargin), min(layout.spacing, 14))
+                return Self.descendSegments(fromX: leftEdgeX, archY: archY, to: to, dropRun: dropRun)
+            } else {
+                return [.line(from: CGPoint(x: leftEdgeX, y: offBranchY), to: to)]
+            }
+        }
+    }
+
+    private static func riseSegments(from: CGPoint, to: CGPoint, run: CGFloat) -> [SpineConnectorSegment] {
+        guard run > 0 else { return [.line(from: from, to: to)] }
+        let bendEnd = CGPoint(x: from.x + run, y: to.y)
+        var segments: [SpineConnectorSegment] = [
+            .cubic(
+                from: from,
+                control1: CGPoint(x: from.x + run / 2, y: from.y),
+                control2: CGPoint(x: from.x + run / 2, y: to.y),
+                to: bendEnd),
+        ]
+        if bendEnd.x < to.x { segments.append(.line(from: bendEnd, to: to)) }
+        return segments
+    }
+
+    private static func hopSegments(
+        from: CGPoint, to: CGPoint, archY: CGFloat, riseRun: CGFloat, dropRun: CGFloat
+    ) -> [SpineConnectorSegment] {
+        let span = max(0, to.x - from.x)
+        var rRun = min(max(0, riseRun), span)
+        var dRun = min(max(0, dropRun), span)
+        if rRun + dRun > span {
+            let scale = span / (rRun + dRun)
+            rRun *= scale
+            dRun *= scale
+        }
+        var segments: [SpineConnectorSegment] = []
+        let riseEnd = CGPoint(x: from.x + rRun, y: archY)
+        if rRun > 0 {
+            segments.append(.cubic(
+                from: from,
+                control1: CGPoint(x: from.x + rRun / 2, y: from.y),
+                control2: CGPoint(x: from.x + rRun / 2, y: archY),
+                to: riseEnd))
+        } else {
+            segments.append(.line(from: from, to: riseEnd))
+        }
+        let dropStart = CGPoint(x: to.x - dRun, y: archY)
+        if riseEnd.x < dropStart.x {
+            segments.append(.line(from: riseEnd, to: dropStart))
+        }
+        if dRun > 0 {
+            segments.append(.cubic(
+                from: dropStart,
+                control1: CGPoint(x: dropStart.x + dRun / 2, y: archY),
+                control2: CGPoint(x: dropStart.x + dRun / 2, y: to.y),
+                to: to))
+        } else {
+            segments.append(.line(from: dropStart, to: to))
+        }
+        return segments
+    }
+
+    private static func descendSegments(fromX: CGFloat, archY: CGFloat, to: CGPoint, dropRun: CGFloat) -> [SpineConnectorSegment] {
+        let dRun = min(max(0, dropRun), max(0, to.x - fromX))
+        let start = CGPoint(x: fromX, y: archY)
+        let dropStart = CGPoint(x: to.x - dRun, y: archY)
+        var segments: [SpineConnectorSegment] = []
+        if start.x < dropStart.x {
+            segments.append(.line(from: start, to: dropStart))
+        }
+        if dRun > 0 {
+            segments.append(.cubic(
+                from: dropStart,
+                control1: CGPoint(x: dropStart.x + dRun / 2, y: archY),
+                control2: CGPoint(x: dropStart.x + dRun / 2, y: to.y),
+                to: to))
+        } else {
+            segments.append(.line(from: dropStart, to: to))
+        }
+        return segments
     }
 
     func band(_ region: SpineRegion, centerY: CGFloat) -> CGRect {
@@ -1029,10 +1182,6 @@ private struct SpinePicture {
 
     /// How far below the track the base computer's line runs.
     private static let originDrop: CGFloat = 7
-    /// How far above the track off-branch checkpoints sit after a restore.
-    private static let abandonedRise: CGFloat = 7
-    /// How far above the off-branch row a hopping connector clears intervening off-branch nodes.
-    private static let hopClearance: CGFloat = 6
 
     private var layout: SpineLayout { line.layout }
     private var ancestry: SpineAncestry { line.ancestry }
@@ -1040,14 +1189,14 @@ private struct SpinePicture {
     func draw(in context: inout GraphicsContext, size: CGSize) {
         let midY = (size.height / 2).rounded(.down)
         let centerY = midY + pixel / 2
-        let offBranchY = centerY - Self.abandonedRise
+        let offBranchY = centerY - SpineLine.abandonedRise
         let checkpoints = line.checkpoints
         let firstX = layout.originX.map { $0 + 10 } ?? (checkpoints.isEmpty ? layout.startX : layout.x(layout.firstShown))
         let endX = size.width - SpineLayout.padding
 
         drawTrack(firstX: firstX, endX: endX, midY: midY, centerY: centerY, in: &context)
         if ancestry.hasOffBranch {
-            drawOffBranchConnectors(firstX: firstX, centerY: centerY, offBranchY: offBranchY, in: &context)
+            drawOffBranchConnectors(centerY: centerY, in: &context)
         }
 
         let region = line.region(of: shown).flatMap { line.isShown($0.end) ? $0 : nil }
@@ -1112,103 +1261,17 @@ private struct SpinePicture {
     }
 
     /// Quiet branch lines linking off-branch checkpoints back to their parent.
-    private func drawOffBranchConnectors(firstX: CGFloat, centerY: CGFloat, offBranchY: CGFloat, in context: inout GraphicsContext) {
-        let archY = offBranchY - Self.hopClearance
+    private func drawOffBranchConnectors(centerY: CGFloat, in context: inout GraphicsContext) {
         var paths = Path()
         for connector in line.offBranchConnectors() {
-            let to = CGPoint(x: layout.x(connector.target), y: offBranchY)
-            switch connector.source {
-            case .checkpoint(let parentPos, let onActiveLine):
-                let fromX = layout.x(parentPos)
-                let fromY = onActiveLine ? centerY : offBranchY
-                if connector.hopsOverOffBranch {
-                    let run = min((to.x - fromX) / 2, min(layout.spacing, 14))
-                    addHop(from: CGPoint(x: fromX, y: fromY), to: to, archY: archY, run: run, into: &paths)
-                } else if onActiveLine {
-                    let run = min(to.x - fromX, min(layout.spacing, 18))
-                    addRise(from: CGPoint(x: fromX, y: centerY), to: to, run: run, into: &paths)
-                } else {
-                    paths.move(to: CGPoint(x: fromX, y: offBranchY))
-                    paths.addLine(to: to)
-                }
-            case .origin:
-                let startX = min(firstX, to.x)
-                if connector.hopsOverOffBranch {
-                    let run = min((to.x - startX) / 2, min(layout.spacing, 14))
-                    addHop(from: CGPoint(x: startX, y: centerY), to: to, archY: archY, run: run, into: &paths)
-                } else {
-                    let run = min(to.x - startX, min(layout.spacing, 18))
-                    addRise(from: CGPoint(x: startX, y: centerY), to: to, run: run, into: &paths)
-                }
-            case .leftEdge:
-                if connector.hopsOverOffBranch {
-                    let run = min(max(0, to.x - line.leftEdgeX), min(layout.spacing, 14))
-                    addDescend(fromX: line.leftEdgeX, archY: archY, to: to, run: run, into: &paths)
-                } else {
-                    paths.move(to: CGPoint(x: line.leftEdgeX, y: offBranchY))
-                    paths.addLine(to: to)
-                }
+            for segment in line.connectorSegments(for: connector, centerY: centerY) {
+                segment.add(to: &paths)
             }
         }
         context.stroke(
             paths,
             with: .color(palette.lineStrong),
             style: StrokeStyle(lineWidth: 1, lineCap: .round, lineJoin: .round))
-    }
-
-    private func addRise(from: CGPoint, to: CGPoint, run: CGFloat, into path: inout Path) {
-        path.move(to: from)
-        guard run > 0 else {
-            path.addLine(to: to)
-            return
-        }
-        path.addCurve(
-            to: CGPoint(x: from.x + run, y: to.y),
-            control1: CGPoint(x: from.x + run / 2, y: from.y),
-            control2: CGPoint(x: from.x + run / 2, y: to.y))
-        if from.x + run < to.x {
-            path.addLine(to: to)
-        }
-    }
-
-    /// Rises from `from` to `archY`, passes horizontally above intervening off-branch checkpoints,
-    /// and curves back down into `to`.
-    private func addHop(from: CGPoint, to: CGPoint, archY: CGFloat, run: CGFloat, into path: inout Path) {
-        path.move(to: from)
-        guard run > 0 else {
-            path.addLine(to: to)
-            return
-        }
-        path.addCurve(
-            to: CGPoint(x: from.x + run, y: archY),
-            control1: CGPoint(x: from.x + run / 2, y: from.y),
-            control2: CGPoint(x: from.x + run / 2, y: archY))
-        let dropStartX = to.x - run
-        if from.x + run < dropStartX {
-            path.addLine(to: CGPoint(x: dropStartX, y: archY))
-        }
-        path.addCurve(
-            to: to,
-            control1: CGPoint(x: dropStartX + run / 2, y: archY),
-            control2: CGPoint(x: dropStartX + run / 2, y: to.y))
-    }
-
-    /// Enters from behind `+N` at `archY` above intervening off-branch checkpoints and curves into
-    /// `to`.
-    private func addDescend(fromX: CGFloat, archY: CGFloat, to: CGPoint, run: CGFloat, into path: inout Path) {
-        path.move(to: CGPoint(x: fromX, y: archY))
-        guard run > 0 else {
-            path.addLine(to: to)
-            return
-        }
-        let dropStartX = to.x - run
-        if fromX < dropStartX {
-            path.addLine(to: CGPoint(x: dropStartX, y: archY))
-        }
-        path.addCurve(
-            to: to,
-            control1: CGPoint(x: dropStartX + run / 2, y: archY),
-            control2: CGPoint(x: dropStartX + run / 2, y: to.y))
     }
 
     /// The region: a wash with a hairline edge, brighter while held, and a grip bar on each side.

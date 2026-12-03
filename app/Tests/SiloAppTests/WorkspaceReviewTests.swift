@@ -195,8 +195,31 @@ import Testing
 
     /// Repeated restores can interleave checkpoints from distinct abandoned branches (#1->#2->#3->#6
     /// and #1->#4->#5). Connectors whose horizontal run crosses another off-branch checkpoint hop
-    /// above the off-branch row rather than passing through unrelated checkpoints.
+    /// above the off-branch row rather than passing through unrelated checkpoints, and clear every
+    /// intervening checkpoint's dot even at minimum 14 pt spacing (including from a fork origin).
     @Test func offBranchConnectorsHopOverInterveningOffBranchCheckpoints() {
+        func sample(_ segments: [SpineConnectorSegment], steps: Int = 64) -> [CGPoint] {
+            var points: [CGPoint] = []
+            for segment in segments {
+                switch segment {
+                case .line(let a, let b):
+                    for i in 0...steps {
+                        let t = CGFloat(i) / CGFloat(steps)
+                        points.append(CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t))
+                    }
+                case .cubic(let p0, let p1, let p2, let p3):
+                    for i in 0...steps {
+                        let t = CGFloat(i) / CGFloat(steps)
+                        let u = 1 - t
+                        let x = u * u * u * p0.x + 3 * u * u * t * p1.x + 3 * u * t * t * p2.x + t * t * t * p3.x
+                        let y = u * u * u * p0.y + 3 * u * u * t * p1.y + 3 * u * t * t * p2.y + t * t * t * p3.y
+                        points.append(CGPoint(x: x, y: y))
+                    }
+                }
+            }
+            return points
+        }
+
         let checkpoints = [
             Self.checkpoint(1, parent: nil),
             Self.checkpoint(2, parent: 1),
@@ -210,11 +233,11 @@ import Testing
         let line = SpineLine(layout: layout, checkpoints: checkpoints, base: nil, ancestry: ancestry)
 
         #expect(line.offBranchConnectors() == [
-            SpineOffBranchConnector(target: 1, source: .checkpoint(0, onActiveLine: true), hopsOverOffBranch: false),
-            SpineOffBranchConnector(target: 2, source: .checkpoint(1, onActiveLine: false), hopsOverOffBranch: false),
-            SpineOffBranchConnector(target: 3, source: .checkpoint(0, onActiveLine: true), hopsOverOffBranch: true),
-            SpineOffBranchConnector(target: 4, source: .checkpoint(3, onActiveLine: false), hopsOverOffBranch: false),
-            SpineOffBranchConnector(target: 5, source: .checkpoint(2, onActiveLine: false), hopsOverOffBranch: true),
+            SpineOffBranchConnector(target: 1, source: .checkpoint(0, onActiveLine: true), blockedRange: nil),
+            SpineOffBranchConnector(target: 2, source: .checkpoint(1, onActiveLine: false), blockedRange: nil),
+            SpineOffBranchConnector(target: 3, source: .checkpoint(0, onActiveLine: true), blockedRange: 1...2),
+            SpineOffBranchConnector(target: 4, source: .checkpoint(3, onActiveLine: false), blockedRange: nil),
+            SpineOffBranchConnector(target: 5, source: .checkpoint(2, onActiveLine: false), blockedRange: 3...4),
         ])
 
         // An active checkpoint sitting between an off-branch parent and its child is on the main
@@ -230,25 +253,51 @@ import Testing
             layout: SpineLayout(width: 600, count: activeBetween.count, origin: nil),
             checkpoints: activeBetween, base: nil, ancestry: activeBetweenAncestry)
         #expect(activeBetweenLine.offBranchConnectors() == [
-            SpineOffBranchConnector(target: 1, source: .checkpoint(0, onActiveLine: true), hopsOverOffBranch: false),
-            SpineOffBranchConnector(target: 3, source: .checkpoint(1, onActiveLine: false), hopsOverOffBranch: false),
+            SpineOffBranchConnector(target: 1, source: .checkpoint(0, onActiveLine: true), blockedRange: nil),
+            SpineOffBranchConnector(target: 3, source: .checkpoint(1, onActiveLine: false), blockedRange: nil),
         ])
 
-        // Fork restored twice to its base #5: second off-branch from base hops over the first branch.
-        let forkTwice = [
+        // Fork restored to base #5 with #6 and #7 both descending directly from #5 at minimum
+        // 14 pt spacing: the hop to #7 must clear #6's 4 pt asked dot (plus strokes: 5.125 pt)
+        // and stay within the 36 pt bar.
+        let forkMinSpacing = [
             Self.checkpoint(6, parent: 5),
-            Self.checkpoint(7, parent: 6),
-            Self.checkpoint(8, parent: 5),
+            Self.checkpoint(7, parent: 5),
         ]
-        let forkTwiceAncestry = SpineAncestry(checkpoints: forkTwice, head: 5, base: 5)
-        let forkTwiceLine = SpineLine(
-            layout: SpineLayout(width: 600, count: forkTwice.count, origin: 5),
-            checkpoints: forkTwice, base: 5, ancestry: forkTwiceAncestry)
-        #expect(forkTwiceLine.offBranchConnectors() == [
-            SpineOffBranchConnector(target: 0, source: .origin, hopsOverOffBranch: false),
-            SpineOffBranchConnector(target: 1, source: .checkpoint(0, onActiveLine: false), hopsOverOffBranch: false),
-            SpineOffBranchConnector(target: 2, source: .origin, hopsOverOffBranch: true),
+        let forkMinAncestry = SpineAncestry(checkpoints: forkMinSpacing, head: 5, base: 5)
+        let forkMinLayout = SpineLayout(width: 72, count: forkMinSpacing.count, origin: 5)
+        #expect(forkMinLayout.spacing == SpineLayout.minSpacing)
+        #expect(forkMinLayout.originX != nil)
+        let forkMinLine = SpineLine(layout: forkMinLayout, checkpoints: forkMinSpacing, base: 5, ancestry: forkMinAncestry)
+        let forkMinConnectors = forkMinLine.offBranchConnectors()
+        #expect(forkMinConnectors == [
+            SpineOffBranchConnector(target: 0, source: .origin, blockedRange: nil),
+            SpineOffBranchConnector(target: 1, source: .origin, blockedRange: 0...0),
         ])
+        let centerY: CGFloat = 18.25
+        let offBranchY = centerY - SpineLine.abandonedRise
+        let minDotClearance: CGFloat = 5.5 // 4 pt dot radius + 0.625 pt dot half-stroke + 0.5 pt connector half-stroke = 5.125 pt
+        let forkHopPoints = sample(forkMinLine.connectorSegments(for: forkMinConnectors[1], centerY: centerY))
+        let firstDotCenter = CGPoint(x: forkMinLayout.x(0), y: offBranchY)
+        let forkMinDist = forkHopPoints.map { hypot($0.x - firstDotCenter.x, $0.y - firstDotCenter.y) }.min() ?? 0
+        #expect(forkMinDist >= minDotClearance, "fork-origin hop passed within \(forkMinDist) pt of #6")
+        #expect(forkHopPoints.allSatisfy { $0.y >= 0 && $0.y <= WorkspaceMetrics.barHeight })
+
+        // Same minimum-spacing clearance check for interleaved checkpoint hops (#1->#4 over #2/#3,
+        // and #3->#6 over #4/#5) at 14 pt spacing.
+        let minSpacingLayout = SpineLayout(width: 2 * SpineLayout.padding + SpineLayout.tail + 5 * SpineLayout.minSpacing, count: checkpoints.count, origin: nil)
+        #expect(minSpacingLayout.spacing == SpineLayout.minSpacing)
+        let minSpacingLine = SpineLine(layout: minSpacingLayout, checkpoints: checkpoints, base: nil, ancestry: ancestry)
+        for connector in minSpacingLine.offBranchConnectors() {
+            guard let blocked = connector.blockedRange else { continue }
+            let pts = sample(minSpacingLine.connectorSegments(for: connector, centerY: centerY))
+            #expect(pts.allSatisfy { $0.y >= 0 && $0.y <= WorkspaceMetrics.barHeight })
+            for blocker in blocked {
+                let blockerCenter = CGPoint(x: minSpacingLayout.x(blocker), y: offBranchY)
+                let dist = pts.map { hypot($0.x - blockerCenter.x, $0.y - blockerCenter.y) }.min() ?? 0
+                #expect(dist >= minDotClearance, "connector to \(connector.target) passed within \(dist) pt of blocker \(blocker)")
+            }
+        }
     }
 
     @Test func spineBandExpandsUpwardOnlyWhenRegionIncludesShownOffBranchCheckpoint() {
