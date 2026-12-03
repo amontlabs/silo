@@ -729,7 +729,8 @@ const World = struct {
         w.sim.struck = false;
     }
 
-    /// `HMomentNoSpace`: after a start, every delta left is a kept checkpoint's or holds copies.
+    /// `HMomentNoSpace`: after a start, every delta left is a kept checkpoint's. A moment never
+    /// taken, and a checkpoint being dropped, are folded into the older delta by the start.
     fn checkOrphans(w: *World, kept: []const u64) void {
         w.sim.quiet = true;
         defer w.sim.quiet = false;
@@ -737,11 +738,10 @@ const World = struct {
             w.fail(.helper_starts_after_a_crash, "the folder does not read: {s}", .{@errorName(err)});
             return;
         };
-        var done = std.DynamicBitSetUnmanaged.initEmpty(w.a, disk_blocks) catch return;
         for (c.deltaIds()) |id| {
             if (std.mem.indexOfScalar(u64, kept, id) != null) continue;
-            const n = chain.apply(w.sim.storage(), &.{id}, disk_blocks, &done, .none, false) catch 0;
-            if (n == 0) w.fail(.helper_starts_after_a_crash, "delta {d} of a moment never taken, empty, is left after the start", .{id});
+            w.fail(.helper_starts_after_a_crash, "delta {d}, of a checkpoint not kept, is left after the start", .{id});
+            return;
         }
     }
 };

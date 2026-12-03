@@ -162,6 +162,9 @@ fn fuzzWrap(_: void, smith: *Smith) anyerror!void {
     // between them the input lands on a journal block the knob picks.
     for (0..8) |i| {
         const ino: u32 = @intCast(11 + i);
+        // No silence, transaction by transaction: each file made is said, or a gap is while its
+        // transaction is written. A gap of an earlier one never stands for a later one.
+        const gaps_before = rec.gaps();
         try makeFile(logical, ino, 30 + i);
         try j.commit(logical, disk, &.{ image.inodeBlock(ino), image.root_block }, &touched, gpa);
         feed(&obs, disk, &touched);
@@ -172,22 +175,21 @@ fn fuzzWrap(_: void, smith: *Smith) anyerror!void {
         k = k *% 0x9E37_79B9_7F4A_7C15 +% 1;
         try j.checkpoint(logical, disk, &.{ image.inodeBlock(ino), image.root_block }, &touched, gpa);
         feed(&obs, disk, &touched);
+        try testing.expect(rec.created(ino) or rec.gaps() > gaps_before);
     }
     try rec.check();
-    // No silence: every file made is said, or a gap is.
-    if (rec.gaps() == 0) {
-        for (0..8) |i| try testing.expect(rec.created(11 + i));
-    }
-    // The next transactions, written whole, are followed whatever came before.
+    // The next transactions, written whole, are followed whatever came before: each said, or a
+    // gap while it is written.
     for (0..2) |i| {
         const ino: u32 = @intCast(19 + i);
+        const gaps_before = rec.gaps();
         try makeFile(logical, ino, 38 + i);
         try j.commit(logical, disk, &.{ image.inodeBlock(ino), image.root_block }, &touched, gpa);
         feed(&obs, disk, &touched);
         try j.checkpoint(logical, disk, &.{ image.inodeBlock(ino), image.root_block }, &touched, gpa);
         feed(&obs, disk, &touched);
+        try testing.expect(rec.created(ino) or rec.gaps() > gaps_before);
     }
-    try testing.expect(rec.created(20) or rec.gaps() > 0);
 }
 
 test "fuzz a log that wraps round" {
