@@ -516,9 +516,11 @@ pub fn writeFileNew(dir: [:0]const u8, name: []const u8, bytes: []const u8) (Wri
         error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
         error.NameTooLong => return error.NameTooLong,
     };
-    // The new name goes whatever happens: `name` is the file's only name once linked.
-    defer unlink(tmp) catch |err| switch (err) {
-        // A new file left beside the target is never read: readers open only `name`.
+    // A failure before the new name is removed below removes it here. `unlink` takes a name
+    // already gone, so a failure after it changes nothing.
+    errdefer unlink(tmp) catch |err| switch (err) {
+        // The call already failed and says so. A new file left beside the target is never read:
+        // readers open only `name`.
         error.WriteFailed => {},
     };
     {
@@ -526,12 +528,15 @@ pub fn writeFileNew(dir: [:0]const u8, name: []const u8, bytes: []const u8) (Wri
         try writeAll(fd, bytes);
         try flush(fd);
     }
-    if (c.link(tmp.ptr, dst.ptr) != 0) switch (errnoOf(@as(c_int, -1))) {
-        .EXIST => return .kept,
+    const made: Created = if (c.link(tmp.ptr, dst.ptr) == 0) .written else switch (errnoOf(@as(c_int, -1))) {
+        .EXIST => .kept,
         else => return error.WriteFailed,
     };
+    // The new name goes before the directory is flushed, so no crash leaves it on the disk:
+    // `name` is the file's only name, or the file is gone.
+    try unlink(tmp);
     try flushDir(dir);
-    return .written;
+    return made;
 }
 
 /// How `renameOrSwap` put a file in place.
