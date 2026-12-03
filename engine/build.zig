@@ -56,6 +56,10 @@ const modules = [_]Mod{
     .{ .name = "matcher", .root = "src/receipts/matcher/matcher.zig", .imports = &.{}, .libc = false, .step = "test-matcher", .about = "The report-to-fact matcher: the audit's synthetic runs and the trial MatcherRing's cases" },
     .{ .name = "matcher_sim", .root = "sim/matcher_sim.zig", .imports = &.{"matcher"}, .libc = false, .step = "test-matcher-sim", .about = "The matcher's simulator's fixed seeds, scripted traces and planted faults" },
     .{ .name = "storage", .root = "src/helper/storage/storage.zig", .imports = &.{"matcher"}, .step = "test-storage", .about = "The helper's storage: deltas, restores, forks, thinning, the journal's observer and their fuzz targets" },
+    // The helper's adapters: the decoders as the boundary reaches them, the report rings and
+    // the journal's observer fed to the matcher, and the write hook over the delta store. It
+    // links no C of its own: the boundary's comes with its module.
+    .{ .name = "helper_adapters", .root = "src/helper/adapters/adapters.zig", .imports = &.{ "decoders", "boundary", "helper_daemon", "matcher", "storage", "io" }, .step = "test-helper-adapters", .about = "The helper's adapters: decoders for the boundary, report rings and the observer into the matcher, and the write hook over the delta store" },
     .{ .name = "storage_sim", .root = "sim/storage_sim.zig", .imports = &.{"storage"}, .step = "test-storage-sim", .about = "The storage's simulator's fixed seeds and planted faults" },
     .{ .name = "loop_sim", .root = "sim/loop_sim.zig", .imports = &.{ "engine", "io", "recorder", "receipts", "loop" }, .step = "test-loop-sim", .about = "The loop's simulator's fixed seeds and planted faults" },
     .{ .name = "helper_sim", .root = "sim/helper_sim.zig", .imports = &.{"helper_daemon"}, .step = "test-helper-sim", .about = "The helper world's simulator: fixed seeds, every action fired, every planted fault caught" },

@@ -75,6 +75,9 @@ pub const GapReason = enum {
     evicted,
     /// A write that is not a whole number of blocks: the part past the last whole block.
     partial_block,
+    /// A write of zeroes or a discard larger than the write hook reads block by block: the
+    /// blocks it changed are not read.
+    zeroes_unread,
 };
 
 pub const Gap = struct { reason: GapReason, block: u64 = 0, commit: types.Tid = 0, ino: u32 = 0 };
