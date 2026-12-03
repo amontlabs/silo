@@ -435,14 +435,6 @@ const Stream = struct {
     }
 };
 
-/// Whether `c` can be part of a PEM block: base64, its padding, line ends and the marker lines.
-fn pemChar(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or switch (c) {
-        '+', '/', '=', '\n', '\r', '\t', ' ', '-', ':', ',' => true,
-        else => false,
-    };
-}
-
 /// Zeros `window[i..end]` and marks the 4 KiB blocks it touches in `dirty`.
 fn wipe(window: []u8, i: usize, end: usize, dirty: []bool) void {
     @memset(window[i..end], 0);
@@ -467,35 +459,39 @@ pub const Carry = struct {
     wiped: usize = 0,
 };
 
-/// Wipes the private key from `from` through its `-----END ... PRIVATE KEY-----` line, or to the
-/// first byte that is no part of one. Returns where the wipe ended; when it ran to the window's
-/// usable end, `carry` says where to go on.
+/// Wipes the private key from `from` through its `-----END ... PRIVATE KEY-----` line, whatever
+/// lies between: base64, header lines, comments, punctuation. With no end line in the window's
+/// usable part, it wipes that part and `carry` says where to go on; in the last window, it wipes
+/// to the end. Returns where the wipe ended. A key wiped past `pem_cap` with no end fails.
 fn wipePem(window: []u8, from: usize, final: bool, dirty: []bool, carry: *Carry) error{Pem}!usize {
     const end_marker = "-----END ";
     const tail = "PRIVATE KEY-----";
     const limit = if (final or window.len < pem_line) window.len else window.len - pem_line;
-    var pos = from;
     carry.active = false;
-    while (pos < limit) {
-        if (std.mem.startsWith(u8, window[pos..], end_marker)) {
-            const line = window[pos..@min(window.len, pos + pem_line)];
-            if (std.mem.indexOf(u8, line, tail)) |t| {
-                pos += t + tail.len;
-                break;
-            }
+    var found: ?usize = null;
+    var search = from;
+    // Each turn looks at one "-----END " past the last: at most one per byte of the window.
+    while (search < limit) {
+        const e = std.mem.indexOfPos(u8, window[0..limit], search, end_marker) orelse break;
+        const line = window[e..@min(window.len, e + pem_line)];
+        const line_end = std.mem.indexOfScalar(u8, line, '\n') orelse line.len;
+        if (std.mem.indexOf(u8, line[0..line_end], tail)) |t| {
+            found = e + t + tail.len;
+            break;
         }
-        if (!pemChar(window[pos])) break;
-        pos += 1;
-    } else if (!final) {
-        carry.active = true;
-        carry.at = pos;
+        search = e + end_marker.len;
     }
-    if (pos > from) {
-        carry.wiped += pos - from;
-        wipe(window, from, pos, dirty);
+    const end = found orelse limit;
+    if (found == null and !final) {
+        carry.active = true;
+        carry.at = limit;
+    }
+    if (end > from) {
+        carry.wiped += end - from;
+        wipe(window, from, end, dirty);
     }
     if (carry.wiped > pem_cap) return error.Pem;
-    return pos;
+    return end;
 }
 
 /// Overwrites every token and private key that starts in `window[0..starts]`, reading what

@@ -302,7 +302,7 @@ test "a drop that succeeds between a failed drop and its retry leaves the retry'
     try store.moment(4);
     _ = try store.flushDisk();
     // Drop 2's flush drops its pages; drop 3 succeeds; drop 2 runs again; the power goes.
-    sim.fault = .{ .at = sim.op_calls[@intFromEnum(io_mod.Op.fullsync)] + 1, .op = .fullsync, .effect = .fail_dropping };
+    sim.fault = .{ .at = sim.op_calls[@backingInt(io_mod.Op.fullsync)] + 1, .op = .fullsync, .effect = .fail_dropping };
     try testing.expectError(error.NoSpace, drop(&store, 2));
     try drop(&store, 3);
     try drop(&store, 2);

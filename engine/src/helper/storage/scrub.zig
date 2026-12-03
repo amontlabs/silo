@@ -730,3 +730,25 @@ test "an orphan list that names a free inode fails the scrub" {
     image.setInodeUsed(d, 27, true);
     try testing.expectError(error.Orphans, scrubbed(&sim2, d, &.{"SILOTOKEN-"}));
 }
+
+test "a private key with punctuation in its body goes whole, in one block or across two" {
+    for ([_]usize{ 100, block_size - 30 }) |at| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(testing.allocator);
+        try text.appendNTimes(testing.allocator, 'n', at);
+        try text.appendSlice(testing.allocator, "\n-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAone!bang\n# comment; (x)\nAAAAtwo?\n-----END OPENSSH PRIVATE KEY-----\nKEEP THIS TEXT\n");
+        try bigFile(d, text.items);
+        const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+        for ([_][]const u8{ "AAAAone", "bang", "comment", "AAAAtwo", "PRIVATE KEY" }) |left| {
+            if (std.mem.indexOf(u8, out, left) != null) {
+                std.debug.print("still there at {d}: {s}\n", .{ at, left });
+                return error.TestUnexpectedResult;
+            }
+        }
+        try testing.expect(std.mem.indexOf(u8, out, "KEEP THIS TEXT") != null);
+    }
+}
