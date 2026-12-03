@@ -73,6 +73,13 @@ pub const Upstream = struct {
     timeout_ms: i32 = 2000,
     /// How many times a query is sent over UDP before giving up.
     tries: u8 = 2,
+    /// Ends every wait on the resolver when readable (`net.waitOr`): the server stops. -1 for none.
+    cancel: net.Fd = -1,
+
+    /// How long one exchange may take in all: every try over UDP, then one over TCP.
+    pub fn budgetMs(up: Upstream) i64 {
+        return @as(i64, up.timeout_ms) * (@as(i64, up.tries) + 1);
+    }
 };
 
 /// What Silo said to one lookup, for the record.
@@ -589,6 +596,9 @@ pub const ResolvedCache = struct {
     mutex: c.pthread_mutex_t = .{},
     entries: [capacity]Entry = undefined,
     len: usize = 0,
+    /// Counts every address given, so that the one given longest ago is always one entry, even
+    /// among several given in the same millisecond.
+    given: u64 = 0,
 
     pub const capacity = 4096;
     /// However short a TTL, an address stays this long: a program connects just after it looks up.
@@ -600,7 +610,7 @@ pub const ResolvedCache = struct {
         ip: [16]u8,
         host: [253]u8,
         host_len: u8,
-        given_ms: i64,
+        given_seq: u64,
         expires_ms: i64,
 
         fn hostText(e: *const Entry) []const u8 {
@@ -630,11 +640,12 @@ pub const ResolvedCache = struct {
         for (self.entries[0..self.len], 0..) |*e, i| {
             if (std.mem.eql(u8, &e.ip, &ip) and std.ascii.eqlIgnoreCase(e.hostText(), host)) {
                 e.expires_ms = @max(e.expires_ms, expires);
-                e.given_ms = now;
+                self.given += 1;
+                e.given_seq = self.given;
                 return;
             }
             if (ended == null and e.expires_ms <= now) ended = i;
-            if (e.given_ms < self.entries[oldest].given_ms) oldest = i;
+            if (e.given_seq < self.entries[oldest].given_seq) oldest = i;
         }
         const i = ended orelse if (self.len < capacity) blk: {
             self.len += 1;
@@ -644,7 +655,8 @@ pub const ResolvedCache = struct {
         e.ip = ip;
         _ = std.ascii.lowerString(e.host[0..host.len], host);
         e.host_len = @intCast(host.len);
-        e.given_ms = now;
+        self.given += 1;
+        e.given_seq = self.given;
         e.expires_ms = expires;
     }
 
@@ -669,6 +681,12 @@ pub const ExchangeError = error{ Unreachable, Malformed };
 /// Asks `up` the question of `q`, and rewrites its answer into `out`. Over UDP first, `tries`
 /// times; over TCP when the answer was cut, or when `tcp` says the computer asked over TCP.
 pub fn exchange(up: Upstream, q: *const Query, tcp: bool, out: []u8) ExchangeError!Rewritten {
+    return exchangeBy(up, q, tcp, out, net.monotonicMs() + up.budgetMs());
+}
+
+/// `exchange`, every step of it by one `deadline` on the monotonic clock: the route, the
+/// connection, each write and each read share it, and bytes that trickle in never extend it.
+pub fn exchangeBy(up: Upstream, q: *const Query, tcp: bool, out: []u8, deadline: i64) ExchangeError!Rewritten {
     var id_bytes: [2]u8 = undefined;
     net.entropy(&id_bytes);
     const id = std.mem.readInt(u16, &id_bytes, .big);
@@ -676,24 +694,25 @@ pub fn exchange(up: Upstream, q: *const Query, tcp: bool, out: []u8) ExchangeErr
     const query = upstreamQuery(id, askedOf(q), &query_buf);
     var answer_buf: [message_max]u8 = undefined;
     if (!tcp) {
-        const answer = try askUdp(up, id, q, query, &answer_buf);
+        const answer = try askUdp(up, id, q, query, &answer_buf, deadline);
         if (readU16(answer, 2) & flag_tc == 0) return rewrite(q, id, answer, out) catch error.Malformed;
     }
-    const answer = try askTcp(up, query, &answer_buf);
+    const answer = try askTcp(up, query, &answer_buf, deadline);
+    // Cut over TCP as well: what it holds is not the whole answer, and none of it is given.
+    if (readU16(answer, 2) & flag_tc != 0) return error.Malformed;
     return rewrite(q, id, answer, out) catch error.Malformed;
 }
 
-fn askUdp(up: Upstream, id: u16, q: *const Query, query: []const u8, buf: []u8) ExchangeError![]const u8 {
+fn askUdp(up: Upstream, id: u16, q: *const Query, query: []const u8, buf: []u8, deadline: i64) ExchangeError![]const u8 {
     const fd = net.udpSocket(up.address, up.dial) catch return error.Unreachable;
     defer net.close(fd);
     var tries: u8 = 0;
     while (tries < up.tries) : (tries += 1) {
         net.sendTo(fd, query, up.address) catch return error.Unreachable;
-        const deadline = net.monotonicMs() + up.timeout_ms;
+        const try_deadline = @min(net.monotonicMs() + up.timeout_ms, deadline);
         while (true) {
-            const left = deadline - net.monotonicMs();
-            if (left <= 0) break;
-            const got = net.recvFrom(fd, buf, @intCast(left)) catch |err| switch (err) {
+            const left = leftOf(try_deadline) catch break;
+            const got = net.recvFromOr(fd, buf, left, up.cancel) catch |err| switch (err) {
                 error.TimedOut => break,
                 error.Closed => return error.Unreachable,
             };
@@ -706,15 +725,16 @@ fn askUdp(up: Upstream, id: u16, q: *const Query, query: []const u8, buf: []u8) 
             if (!sameQuestion(answer[12..][0..asked.len], asked)) continue;
             return answer;
         }
+        if (net.monotonicMs() >= deadline) break;
     }
     return error.Unreachable;
 }
 
-fn askTcp(up: Upstream, query: []const u8, buf: []u8) ExchangeError![]const u8 {
-    // One deadline for the whole exchange: an answer that trickles in does not extend it.
-    const deadline = net.monotonicMs() + up.timeout_ms;
-    const fd = net.connectTcpWith(up.address, up.timeout_ms, up.dial) catch return error.Unreachable;
-    var s: net.Stream = .{ .fd = fd };
+fn askTcp(up: Upstream, query: []const u8, buf: []u8, deadline: i64) ExchangeError![]const u8 {
+    var dial = up.dial;
+    dial.cancel = up.cancel;
+    const fd = net.connectTcpWith(up.address, leftOf(deadline) catch return error.Unreachable, dial) catch return error.Unreachable;
+    var s: net.Stream = .{ .fd = fd, .cancel = up.cancel };
     defer s.end(false);
     var len_buf: [2]u8 = undefined;
     std.mem.writeInt(u16, &len_buf, @intCast(query.len), .big);
@@ -794,6 +814,12 @@ pub const Resolver = struct {
     /// The answer to the query `msg`, in `out`, which holds `message_max` bytes; null when it is
     /// not one to answer.
     pub fn answer(r: *Resolver, msg: []const u8, tcp: bool, out: []u8) ?[]const u8 {
+        return r.answerBy(msg, tcp, out, net.monotonicMs() + r.upstream.budgetMs(), r.upstream.cancel);
+    }
+
+    /// `answer`, by `deadline` on the monotonic clock, its waits on the upstream ended as soon
+    /// as `cancel` is readable.
+    pub fn answerBy(r: *Resolver, msg: []const u8, tcp: bool, out: []u8, deadline: i64, cancel: net.Fd) ?[]const u8 {
         const q = parseQuery(msg) orelse return null;
         if (q.malformed) {
             r.fact("", 0, .malformed);
@@ -852,7 +878,9 @@ pub const Resolver = struct {
             .forward, .refuse, .not_found => {},
         }
         r.firstSeen(name);
-        const got = exchange(r.upstream, &q_mut, tcp, out) catch {
+        var up = r.upstream;
+        up.cancel = cancel;
+        const got = exchangeBy(up, &q_mut, tcp, out, deadline) catch {
             r.fact(name, q.qtype, .failed);
             return local(&q, rcode_servfail, out);
         };
@@ -922,16 +950,24 @@ pub const Server = struct {
     tcp_workers: net.Workers(tcp_max) = .{},
     udp_thread: ?std.Thread = null,
     tcp_thread: ?std.Thread = null,
+    /// Its write end is closed when the server stops: every wait of every query, on the computer
+    /// or on the upstream, ends at once.
+    cancel_pipe: [2]net.Fd = .{ -1, -1 },
 
     /// Queries over UDP answered at once; past it a query is dropped, and the computer asks
     /// again. TCP connections have a limit of their own, so slow ones never hold UDP's places.
     const udp_max = 64;
     const tcp_max = 16;
-    /// How long one message over TCP may take to arrive whole, however it trickles in.
+    /// How long one query over TCP may take, from its first byte to the last of its answer.
     const tcp_message_ms = 10_000;
     const poll_ms = 200;
 
     pub fn start(s: *Server) !void {
+        if (c.pipe(&s.cancel_pipe) != 0) return error.NoPipe;
+        errdefer for (&s.cancel_pipe) |*fd| {
+            net.close(fd.*);
+            fd.* = -1;
+        };
         var tries: usize = 0;
         while (true) : (tries += 1) {
             const udp = try net.listenUdp(net.Address.loopback(0));
@@ -963,6 +999,7 @@ pub const Server = struct {
     /// Stops both loops, cuts every TCP connection, and waits for every query under way to end.
     pub fn stop(s: *Server) void {
         s.stopping.store(true, .release);
+        net.close(s.cancel_pipe[1]);
         if (s.udp_thread) |t| t.join();
         if (s.tcp_thread) |t| t.join();
         s.udp_thread = null;
@@ -973,6 +1010,8 @@ pub const Server = struct {
             var ts: c.timespec = .{ .sec = 0, .nsec = 5_000_000 };
             _ = c.nanosleep(&ts, null);
         }
+        net.close(s.cancel_pipe[0]);
+        s.cancel_pipe = .{ -1, -1 };
         s.closeSockets();
     }
 
@@ -996,7 +1035,7 @@ pub const Server = struct {
     fn udpLoop(s: *Server) void {
         var buf: [message_max]u8 = undefined;
         while (!s.stopping.load(.acquire)) {
-            const got = net.recvFrom(s.udp, &buf, poll_ms) catch |err| switch (err) {
+            const got = net.recvFromOr(s.udp, &buf, poll_ms, s.cancel_pipe[0]) catch |err| switch (err) {
                 error.TimedOut => continue,
                 error.Closed => return,
             };
@@ -1023,7 +1062,8 @@ pub const Server = struct {
             _ = s.udp_inflight.fetchSub(1, .acq_rel);
         }
         var out: [message_max]u8 = undefined;
-        const reply = s.resolver.answer(d.buf[0..d.len], false, &out) orelse return;
+        const deadline = net.monotonicMs() + s.resolver.upstream.budgetMs();
+        const reply = s.resolver.answerBy(d.buf[0..d.len], false, &out, deadline, s.cancel_pipe[0]) orelse return;
         // A computer that is gone asks again, or not: nothing to do.
         net.sendTo(s.udp, reply, d.from) catch |err| switch (err) {
             error.Closed, error.TimedOut => {},
@@ -1032,7 +1072,7 @@ pub const Server = struct {
 
     fn tcpLoop(s: *Server) void {
         while (!s.stopping.load(.acquire)) {
-            net.wait(s.tcp, true, poll_ms) catch |err| switch (err) {
+            net.waitOr(s.tcp, true, poll_ms, s.cancel_pipe[0]) catch |err| switch (err) {
                 error.TimedOut => continue,
                 error.Closed => return,
             };
@@ -1051,7 +1091,7 @@ pub const Server = struct {
     }
 
     fn answerStream(s: *Server, fd: net.Fd, slot: usize) void {
-        var stream: net.Stream = .{ .fd = fd };
+        var stream: net.Stream = .{ .fd = fd, .cancel = s.cancel_pipe[0] };
         defer {
             stream.end(false);
             s.tcp_workers.release(slot);
@@ -1066,10 +1106,11 @@ pub const Server = struct {
             readFull(&stream, &len_buf, deadline) catch return;
             const len = std.mem.readInt(u16, &len_buf, .big);
             readFull(&stream, in[0..len], deadline) catch return;
-            const reply = s.resolver.answer(in[0..len], true, out) orelse return;
+            // One deadline from the first byte of the query to the last of the answer.
+            const reply = s.resolver.answerBy(in[0..len], true, out, deadline, s.cancel_pipe[0]) orelse return;
             std.mem.writeInt(u16, &len_buf, @intCast(reply.len), .big);
-            stream.writeAll(&len_buf, tcp_message_ms) catch return;
-            stream.writeAll(reply, tcp_message_ms) catch return;
+            stream.writeAll(&len_buf, leftOf(deadline) catch return) catch return;
+            stream.writeAll(reply, leftOf(deadline) catch return) catch return;
         }
     }
 };
@@ -1109,6 +1150,8 @@ const MockUpstream = struct {
     port: u16 = 0,
     /// Over UDP it answers with the answer cut (TC), so the asker comes back over TCP.
     cut_udp: bool = false,
+    /// Over TCP too, it says its answer is cut, and gives it all the same.
+    cut_tcp: bool = false,
     stopping: std.atomic.Value(bool) = .init(false),
     mutex: c.pthread_mutex_t = .{},
     names: [512][254]u8 = undefined,
@@ -1293,6 +1336,7 @@ const MockUpstream = struct {
             const len = std.mem.readInt(u16, &len_buf, .big);
             readFull(&s, in[0..len], net.monotonicMs() + 1000) catch continue;
             const answer = m.reply(in[0..len], &out) orelse continue;
+            if (m.cut_tcp) writeU16(&out, 2, readU16(&out, 2) | flag_tc);
             std.mem.writeInt(u16, &len_buf, @intCast(answer.len), .big);
             s.writeAll(&len_buf, 1000) catch continue;
             s.writeAll(answer, 1000) catch continue;
@@ -1842,4 +1886,64 @@ test "the boundary's own lookup with no resolver to answer is told apart from a 
         .no_answer => {},
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "an answer over TCP that says it is cut is refused, and none of its addresses remembered" {
+    var mock: MockUpstream = .{ .cut_tcp = true };
+    try mock.start();
+    defer mock.stop();
+    var p = try TestPolicy.init(
+        \\{"computer":"c1","mode":"open","roots":"r"}
+    );
+    defer p.deinit();
+    const cache = try testing.allocator.create(ResolvedCache);
+    defer testing.allocator.destroy(cache);
+    cache.* = .{};
+    var r: Resolver = .{ .policy = p.of(), .upstream = mock.upstream(), .cache = cache };
+    var qbuf: [512]u8 = undefined;
+    var out: [message_max]u8 = undefined;
+    const a = try Read.of(r.answer(testQuery(51, "example.com", type_a, false, &qbuf), true, &out) orelse return error.TestUnexpectedResult);
+    try testing.expectEqual(rcode_servfail, a.rcode);
+    try testing.expectEqual(@as(u16, 0), a.an);
+    try testing.expect(!cache.allows(.{ .ip = net.ipv4(93, 184, 216, 34), .port = 0 }, "example.com"));
+}
+
+test "the resolver stops at once, even while its upstream says nothing" {
+    // An upstream that takes every query and never answers, over UDP and TCP.
+    const silent_udp = try net.listenUdp(net.Address.loopback(0));
+    defer net.close(silent_udp);
+    const port = net.boundPort(silent_udp);
+    const silent_tcp = try net.listenTcp(net.Address.loopback(port));
+    defer net.close(silent_tcp);
+    var p = try TestPolicy.init(
+        \\{"computer":"c1","mode":"open","roots":"r"}
+    );
+    defer p.deinit();
+    const cache = try testing.allocator.create(ResolvedCache);
+    defer testing.allocator.destroy(cache);
+    cache.* = .{};
+    var r: Resolver = .{ .policy = p.of(), .upstream = .{ .address = net.Address.loopback(port), .dial = .{ .test_unchecked = true } }, .cache = cache };
+    var server: Server = .{ .resolver = &r };
+    try server.start();
+    var stopped = false;
+    defer if (!stopped) server.stop();
+    var qbuf: [512]u8 = undefined;
+    // One query over UDP, one over TCP: both wait on the upstream.
+    const ufd = try net.udpSocket(server.address(), .{ .test_unchecked = true });
+    defer net.close(ufd);
+    try net.sendTo(ufd, testQuery(61, "example.com", type_a, false, &qbuf), server.address());
+    const tfd = try net.connectTcpWith(server.address(), 1000, .{ .test_unchecked = true });
+    var ts: net.Stream = .{ .fd = tfd };
+    defer ts.end(false);
+    const q = testQuery(62, "example.org", type_a, false, &qbuf);
+    var len_buf: [2]u8 = undefined;
+    std.mem.writeInt(u16, &len_buf, @intCast(q.len), .big);
+    try ts.writeAll(&len_buf, 1000);
+    try ts.writeAll(q, 1000);
+    var nap: c.timespec = .{ .sec = 0, .nsec = 300_000_000 };
+    _ = c.nanosleep(&nap, null);
+    const t0 = net.monotonicMs();
+    server.stop();
+    stopped = true;
+    try testing.expect(net.monotonicMs() - t0 < 1000);
 }

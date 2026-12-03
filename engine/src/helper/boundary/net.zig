@@ -290,6 +290,9 @@ pub const Dial = struct {
     /// Tests only: reach a fixture on this Mac's loopback, with neither the deny list nor the
     /// binding to the default route. Outside tests it is ignored, and both always hold.
     test_unchecked: bool = false,
+    /// Readable once whoever opens the connection stops: the wait for it to open ends then
+    /// (`waitOr`). -1 for none.
+    cancel: Fd = -1,
 
     pub fn checked(d: Dial) bool {
         return !(builtin.is_test and d.test_unchecked);
@@ -319,7 +322,7 @@ pub fn connectTcpWith(address: Address, timeout_ms: i32, dial: Dial) DialError!F
             .INPROGRESS, .INTR => {},
             else => return error.Closed,
         }
-        try wait(fd, false, timeout_ms);
+        try waitOr(fd, false, timeout_ms, dial.cancel);
         var err: c_int = 0;
         var len: c.socklen_t = @sizeOf(c_int);
         if (c.getsockopt(fd, c.SOL.SOCKET, c.SO.ERROR, &err, &len) != 0 or err != 0) return error.Closed;
@@ -366,9 +369,16 @@ pub fn sendTo(fd: Fd, bytes: []const u8, address: Address) Error!void {
 }
 
 /// Receives one datagram, waiting at most `timeout_ms`, and who sent it.
-pub fn recvFrom(fd: Fd, buf: []u8, timeout_ms: i32) Error!struct { n: usize, from: Address } {
+pub fn recvFrom(fd: Fd, buf: []u8, timeout_ms: i32) Error!Datagram {
+    return recvFromOr(fd, buf, timeout_ms, -1);
+}
+
+pub const Datagram = struct { n: usize, from: Address };
+
+/// `recvFrom`, ended by `cancel` as `waitOr` is.
+pub fn recvFromOr(fd: Fd, buf: []u8, timeout_ms: i32, cancel: Fd) Error!Datagram {
     while (true) {
-        try wait(fd, true, timeout_ms);
+        try waitOr(fd, true, timeout_ms, cancel);
         var storage = std.mem.zeroes(c.sockaddr.storage);
         var len: c.socklen_t = @sizeOf(c.sockaddr.storage);
         const rc = c.recvfrom(fd, buf.ptr, buf.len, 0, @ptrCast(&storage), &len);
@@ -404,12 +414,15 @@ pub const UnixListener = struct {
     dev: c.dev_t,
     ino: c.ino_t,
 
-    /// Closes the socket, and removes its path if the file there is still this socket: one a
-    /// newer server put in its place stays.
+    /// Removes its path if the file there is still this socket, then closes it: one a newer
+    /// server put in its place stays. Removed while it still listens, so no other server takes
+    /// the path for one left by a server that is gone and puts its own there first.
     pub fn close(l: UnixListener, path: []const u8) void {
-        net_close(l.fd);
+        defer net_close(l.fd);
         var z: [unix_path_max + 1]u8 = undefined;
         if (path.len > unix_path_max) return;
+        const lock = lockDirOf(path);
+        defer if (lock >= 0) net_close(lock);
         @memcpy(z[0..path.len], path);
         z[path.len] = 0;
         const pz: [*:0]const u8 = @ptrCast(&z);
@@ -421,6 +434,33 @@ pub const UnixListener = struct {
 };
 
 const net_close = close;
+
+extern "c" fn flock(fd: Fd, operation: c_int) c_int;
+const lock_ex = 2;
+
+/// An exclusive lock on the directory of `path`, held while a socket there is looked at and put
+/// in place or removed: two servers started together never both take one left by a server that
+/// is gone for theirs to replace, and never remove the other's. -1 when it cannot be taken; the
+/// caller then refuses to start. Released by closing it.
+fn lockDirOf(path: []const u8) Fd {
+    var z: [unix_path_max + 1]u8 = undefined;
+    const end = if (std.mem.findScalarLast(u8, path, '/')) |i| @max(i, 1) else 0;
+    const dir = if (end == 0) "." else path[0..end];
+    @memcpy(z[0..dir.len], dir);
+    z[dir.len] = 0;
+    const fd = c.open(@ptrCast(&z), .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
+    if (fd < 0) return -1;
+    while (flock(fd, lock_ex) != 0) {
+        switch (c.errno(-1)) {
+            .INTR => continue,
+            else => {
+                close(fd);
+                return -1;
+            },
+        }
+    }
+    return fd;
+}
 
 fn unixAddress(path: []const u8) c.sockaddr.un {
     var sa = std.mem.zeroes(c.sockaddr.un);
@@ -435,8 +475,8 @@ fn unixAddress(path: []const u8) c.sockaddr.un {
 /// socket, is left alone and refused.
 ///
 /// The socket is bound at a path of its own beside `path`, made 0600 and listening there, and
-/// only then renamed to `path`: it is never at `path` with wider rights or not yet listening, so
-/// no other starter takes it for one left by a server that is gone.
+/// only then linked at `path`, which a link never replaces: it is never at `path` with wider
+/// rights or not yet listening, and of two servers started together one only gets the path.
 pub fn listenUnix(path: []const u8) UnixListenError!UnixListener {
     if (path.len == 0 or path.len > unix_path_max) return error.PathTooLong;
     if (std.mem.findScalar(u8, path, 0) != null) return error.PathTooLong;
@@ -462,10 +502,35 @@ pub fn listenUnix(path: []const u8) UnixListenError!UnixListener {
     if (c.listen(fd, 512) != 0) return error.ListenFailed;
     var st: c.Stat = undefined;
     if (c.stat(temp_z, &st) != 0) return error.ListenFailed;
-    // Looked at again just before: a server that started meanwhile keeps its path.
-    try checkFree(&sa, path_z);
-    if (c.rename(temp_z, path_z) != 0) return error.ListenFailed;
+    {
+        const lock = lockDirOf(path);
+        if (lock < 0) return error.ListenFailed;
+        defer close(lock);
+        try publish(&sa, path_z, temp_z);
+    }
+    _ = c.unlink(temp_z);
     return .{ .fd = fd, .dev = st.dev, .ino = st.ino };
+}
+
+/// Links the socket at `temp_z` at `path_z`. Something there already: a socket no server answers
+/// on is removed and the link tried once more; a live one, or one that took the path meanwhile,
+/// keeps it.
+fn publish(sa: *const c.sockaddr.un, path_z: [*:0]const u8, temp_z: [*:0]const u8) UnixListenError!void {
+    for (0..2) |_| {
+        if (c.link(temp_z, path_z) == 0) return;
+        switch (c.errno(-1)) {
+            .EXIST => {},
+            else => return error.ListenFailed,
+        }
+        try checkFree(sa, path_z);
+        // A socket no server answers on; under the directory's lock no other starter of Silo's
+        // removes or replaces it meanwhile.
+        if (c.unlink(path_z) != 0) switch (c.errno(-1)) {
+            .NOENT => {},
+            else => return error.ListenFailed,
+        };
+    }
+    return error.InUse;
 }
 
 /// Whether `sa`'s path may take a new socket: nothing is there, or a socket no server answers on.
@@ -574,10 +639,23 @@ pub const Resolved = union(enum) {
 
 /// Waits until `fd` can be read, or written.
 pub fn wait(fd: Fd, for_read: bool, timeout_ms: i32) Error!void {
-    var fds = [1]c.pollfd{.{ .fd = fd, .events = if (for_read) c.POLL.IN else c.POLL.OUT, .revents = 0 }};
+    return waitOr(fd, for_read, timeout_ms, -1);
+}
+
+/// `wait`, which ends with `error.Closed` as soon as `cancel` is readable: the read end of a pipe
+/// whose write end the server closes when it stops, so every wait of every connection it serves
+/// ends at once, whatever it waits for. -1 for none (`poll` skips it).
+pub fn waitOr(fd: Fd, for_read: bool, timeout_ms: i32, cancel: Fd) Error!void {
+    var fds = [2]c.pollfd{
+        .{ .fd = fd, .events = if (for_read) c.POLL.IN else c.POLL.OUT, .revents = 0 },
+        .{ .fd = cancel, .events = c.POLL.IN, .revents = 0 },
+    };
     while (true) {
-        const rc = c.poll(&fds, 1, timeout_ms);
-        if (rc > 0) return;
+        const rc = c.poll(&fds, 2, timeout_ms);
+        if (rc > 0) {
+            if (fds[1].revents != 0) return error.Closed;
+            return;
+        }
         if (rc == 0) return error.TimedOut;
         switch (c.errno(rc)) {
             .INTR => {},
@@ -588,8 +666,8 @@ pub fn wait(fd: Fd, for_read: bool, timeout_ms: i32) Error!void {
 
 /// Looks at the first bytes a socket holds without taking them, until `need` says how many it
 /// wants or the limit passes. Returns how many of `buf` are filled.
-pub fn peek(fd: Fd, buf: []u8, timeout_ms: i32) Error!usize {
-    try wait(fd, true, timeout_ms);
+pub fn peek(fd: Fd, buf: []u8, timeout_ms: i32, cancel: Fd) Error!usize {
+    try waitOr(fd, true, timeout_ms, cancel);
     const rc = c.recv(fd, buf.ptr, buf.len, c.MSG.PEEK);
     if (rc > 0) return @intCast(rc);
     if (rc == 0) return 0;
@@ -602,6 +680,8 @@ pub fn peek(fd: Fd, buf: []u8, timeout_ms: i32) Error!usize {
 pub const Stream = struct {
     fd: Fd,
     conn: ?*tls.Conn = null,
+    /// Ends every wait of the stream when readable (`waitOr`); -1 for none.
+    cancel: Fd = -1,
     /// Bytes read from, and written to, the other side, as the application's bytes.
     read_total: u64 = 0,
     written_total: u64 = 0,
@@ -622,8 +702,8 @@ pub const Stream = struct {
                 }
                 switch (rc) {
                     tls.io_end => return 0,
-                    tls.io_want_read => try wait(s.fd, true, timeout_ms),
-                    tls.io_want_write => try wait(s.fd, false, timeout_ms),
+                    tls.io_want_read => try waitOr(s.fd, true, timeout_ms, s.cancel),
+                    tls.io_want_write => try waitOr(s.fd, false, timeout_ms, s.cancel),
                     else => {
                         // A host that closes without saying so in TLS ends the stream all the same.
                         var f: tls.Fail = undefined;
@@ -640,7 +720,7 @@ pub const Stream = struct {
                 }
                 if (rc == 0) return 0;
                 switch (c.errno(rc)) {
-                    .AGAIN => try wait(s.fd, true, timeout_ms),
+                    .AGAIN => try waitOr(s.fd, true, timeout_ms, s.cancel),
                     .INTR => {},
                     else => return error.Closed,
                 }
@@ -658,8 +738,8 @@ pub const Stream = struct {
                     continue;
                 }
                 switch (rc) {
-                    tls.io_want_read => try wait(s.fd, true, timeout_ms),
-                    tls.io_want_write => try wait(s.fd, false, timeout_ms),
+                    tls.io_want_read => try waitOr(s.fd, true, timeout_ms, s.cancel),
+                    tls.io_want_write => try waitOr(s.fd, false, timeout_ms, s.cancel),
                     else => return error.Closed,
                 }
             } else {
@@ -670,7 +750,7 @@ pub const Stream = struct {
                     continue;
                 }
                 switch (c.errno(rc)) {
-                    .AGAIN => try wait(s.fd, false, timeout_ms),
+                    .AGAIN => try waitOr(s.fd, false, timeout_ms, s.cancel),
                     .INTR => {},
                     else => return error.Closed,
                 }
@@ -685,8 +765,8 @@ pub const Stream = struct {
         while (true) {
             switch (tls.stls_handshake(conn)) {
                 tls.done => return,
-                tls.want_read => try wait(s.fd, true, timeout_ms),
-                tls.want_write => try wait(s.fd, false, timeout_ms),
+                tls.want_read => try waitOr(s.fd, true, timeout_ms, s.cancel),
+                tls.want_write => try waitOr(s.fd, false, timeout_ms, s.cancel),
                 else => return error.Closed,
             }
         }
@@ -710,13 +790,17 @@ pub const Ready = enum { first, second };
 pub fn waitEither(a: *const Stream, b: *const Stream, timeout_ms: i32) Error!Ready {
     if (a.buffered()) return .first;
     if (b.buffered()) return .second;
-    var fds = [2]c.pollfd{
+    var fds = [3]c.pollfd{
         .{ .fd = a.fd, .events = c.POLL.IN, .revents = 0 },
         .{ .fd = b.fd, .events = c.POLL.IN, .revents = 0 },
+        .{ .fd = if (a.cancel >= 0) a.cancel else b.cancel, .events = c.POLL.IN, .revents = 0 },
     };
     while (true) {
-        const rc = c.poll(&fds, 2, timeout_ms);
-        if (rc > 0) return if (fds[0].revents != 0) .first else .second;
+        const rc = c.poll(&fds, 3, timeout_ms);
+        if (rc > 0) {
+            if (fds[2].revents != 0) return error.Closed;
+            return if (fds[0].revents != 0) .first else .second;
+        }
         if (rc == 0) return error.TimedOut;
         switch (c.errno(rc)) {
             .INTR => {},
@@ -745,4 +829,34 @@ pub fn monotonicNs() u64 {
 
 pub fn entropy(buf: []u8) void {
     c.arc4random_buf(buf.ptr, buf.len);
+}
+
+test "a stream's waits end as soon as its cancel pipe is closed, whatever they wait for" {
+    var pipe: [2]Fd = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.pipe(&pipe));
+    defer close(pipe[0]);
+    var a: [2]Fd = undefined;
+    var b: [2]Fd = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &a));
+    try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &b));
+    defer for ([_]Fd{ a[0], a[1], b[0], b[1] }) |fd| close(fd);
+    setNonBlocking(a[0]);
+    var s: Stream = .{ .fd = a[0], .cancel = pipe[0] };
+    const other: Stream = .{ .fd = b[0], .cancel = pipe[0] };
+    // Nothing comes on either side: both waits would run for a minute.
+    const Closer = struct {
+        fn run(fd: Fd) void {
+            var ts: c.timespec = .{ .sec = 0, .nsec = 100_000_000 };
+            _ = c.nanosleep(&ts, null);
+            close(fd);
+        }
+    };
+    const t0 = monotonicMs();
+    const t = try std.Thread.spawn(.{}, Closer.run, .{pipe[1]});
+    var buf: [16]u8 = undefined;
+    try std.testing.expectError(error.Closed, s.read(&buf, 60_000));
+    t.join();
+    try std.testing.expectError(error.Closed, waitEither(&s, &other, 60_000));
+    try std.testing.expectError(error.Closed, peek(a[0], &buf, 60_000, pipe[0]));
+    try std.testing.expect(monotonicMs() - t0 < 1000);
 }

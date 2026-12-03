@@ -493,8 +493,8 @@ pub const Way = enum {
 
 /// Reads the PROXY protocol header the network stack puts before a connection it hands over,
 /// and returns the address the computer asked for.
-fn readHandoff(fd: net.Fd) ?net.Address {
-    var s: net.Stream = .{ .fd = fd };
+fn readHandoff(fd: net.Fd, cancel: net.Fd) ?net.Address {
+    var s: net.Stream = .{ .fd = fd, .cancel = cancel };
     var head: [16]u8 = undefined;
     var got: usize = 0;
     while (got < head.len) {
@@ -520,8 +520,8 @@ fn readHandoff(fd: net.Fd) ?net.Address {
 }
 
 /// Reads `CONNECT host:port`, answers it, and returns the name and the port it gave.
-fn readConnect(fd: net.Fd, name_buf: []u8, port: *u16) ?[]const u8 {
-    var s: net.Stream = .{ .fd = fd };
+fn readConnect(fd: net.Fd, name_buf: []u8, port: *u16, cancel: net.Fd) ?[]const u8 {
+    var s: net.Stream = .{ .fd = fd, .cancel = cancel };
     var buf: [4096]u8 = undefined;
     var got: usize = 0;
     // One deadline for the whole head, not one per byte.
@@ -550,22 +550,28 @@ fn readConnect(fd: net.Fd, name_buf: []u8, port: *u16) ?[]const u8 {
 }
 
 pub fn serve(shared: *Shared, fd: net.Fd, way: Way) void {
+    serveOr(shared, fd, way, -1);
+}
+
+/// `serve`, every wait of which ends as soon as `cancel` is readable (`net.waitOr`): on the
+/// program's side and the host's, while it connects, shakes hands or relays.
+pub fn serveOr(shared: *Shared, fd: net.Fd, way: Way, cancel: net.Fd) void {
     var name_buf: [256]u8 = undefined;
     var asked: ?net.Address = null;
     var named: ?[]const u8 = null;
     var port: u16 = 443;
     switch (way) {
-        .handoff => asked = readHandoff(fd) orelse {
+        .handoff => asked = readHandoff(fd, cancel) orelse {
             net.close(fd);
             return;
         },
-        .connect => named = readConnect(fd, &name_buf, &port) orelse {
+        .connect => named = readConnect(fd, &name_buf, &port, cancel) orelse {
             net.close(fd);
             return;
         },
     }
     if (asked) |a| port = a.port;
-    var conn: Connection = .{ .shared = shared, .id = shared.next_id.fetchAdd(1, .monotonic), .client = .{ .fd = fd }, .asked = asked, .named = named, .port = port };
+    var conn: Connection = .{ .shared = shared, .id = shared.next_id.fetchAdd(1, .monotonic), .client = .{ .fd = fd, .cancel = cancel }, .asked = asked, .named = named, .port = port, .cancel = cancel };
     conn.run();
     conn.leave();
 }
@@ -581,6 +587,8 @@ pub const HandoffListener = struct {
     workers: net.Workers(max_workers) = .{},
     limit: usize = max_workers,
     thread: ?std.Thread = null,
+    /// Its write end is closed when the listener stops: every connection's waits end at once.
+    cancel_pipe: [2]net.Fd = .{ -1, -1 },
     path_buf: [net.unix_path_max]u8 = undefined,
     path_len: usize = 0,
 
@@ -594,12 +602,16 @@ pub const HandoffListener = struct {
 
     /// Listens at `path`, and serves every connection there until `stop`.
     pub fn start(l: *HandoffListener, shared: *Shared, path: []const u8, options: Options) !void {
+        var pipe: [2]net.Fd = undefined;
+        if (c.pipe(&pipe) != 0) return error.NoPipe;
+        errdefer for (pipe) |fd| net.close(fd);
         const listener = try net.listenUnix(path);
-        l.* = .{ .shared = shared, .listener = listener, .limit = options.max_workers };
+        l.* = .{ .shared = shared, .listener = listener, .limit = options.max_workers, .cancel_pipe = pipe };
         @memcpy(l.path_buf[0..path.len], path);
         l.path_len = path.len;
         l.thread = std.Thread.spawn(.{}, loop, .{l}) catch |err| {
             l.listener.close(l.socketPath());
+            for (pipe) |fd| net.close(fd);
             return err;
         };
     }
@@ -614,8 +626,12 @@ pub const HandoffListener = struct {
         l.stopping.store(true, .release);
         if (l.thread) |t| t.join();
         l.thread = null;
+        // Every wait of every connection ends, whatever it waits for, and the program's side is
+        // shut down besides.
+        net.close(l.cancel_pipe[1]);
         l.workers.cancel();
         l.workers.wait();
+        net.close(l.cancel_pipe[0]);
         l.listener.close(l.socketPath());
     }
 
@@ -641,7 +657,7 @@ pub const HandoffListener = struct {
 
     fn serveOne(l: *HandoffListener, fd: net.Fd, slot: usize) void {
         defer l.workers.release(slot);
-        serve(l.shared, fd, .handoff);
+        serveOr(l.shared, fd, .handoff, l.cancel_pipe[0]);
     }
 };
 
@@ -654,6 +670,8 @@ const Connection = struct {
     id: u64,
     client: net.Stream,
     upstream: net.Stream = .{ .fd = -1 },
+    /// Ends every wait of the connection when readable (`serveOr`); -1 for none.
+    cancel: net.Fd = -1,
     asked: ?net.Address,
     named: ?[]const u8,
     /// The port the computer asked for, by the network stack or by `CONNECT`: the port reached.
@@ -736,7 +754,7 @@ const Connection = struct {
         var have: usize = 0;
         const hello = while (true) {
             const left: i32 = @intCast(@max(1, deadline - net.nowMs()));
-            const n = net.peek(self.client.fd, &peek_buf, left) catch |err| {
+            const n = net.peek(self.client.fd, &peek_buf, left, self.cancel) catch |err| {
                 self.refuse(switch (err) {
                     error.TimedOut => "no-hello-in-time",
                     error.Closed => "closed-before-hello",
@@ -832,7 +850,9 @@ const Connection = struct {
             self.refuse("destination-is-a-private-address", clienthello.alert_access_denied, &hello);
             return;
         }
-        const up_fd = net.connectTcpWith(address, connect_ms, self.shared.dial) catch |err| {
+        var dial = self.shared.dial;
+        dial.cancel = self.cancel;
+        const up_fd = net.connectTcpWith(address, connect_ms, dial) catch |err| {
             switch (err) {
                 error.Denied => self.refuse("destination-is-a-private-address", clienthello.alert_access_denied, &hello),
                 error.TunnelDefault => self.refuse("default-route-is-a-tunnel", clienthello.alert_internal_error, &hello),
@@ -841,7 +861,7 @@ const Connection = struct {
             }
             return;
         };
-        self.upstream = .{ .fd = up_fd };
+        self.upstream = .{ .fd = up_fd, .cancel = self.cancel };
         if (!self.registry().attach(&self.entry, upstream_slot, up_fd)) {
             self.endUpstream(false);
             self.refuse("policy-narrowed", clienthello.alert_access_denied, &hello);
@@ -860,7 +880,9 @@ const Connection = struct {
     /// Looks the host up with Silo's resolver; refuses the connection and returns null when it
     /// has no address a connection may reach.
     fn lookUp(self: *Connection, host: []const u8, hello: *const clienthello.Hello) ?net.Address {
-        return switch (dns.resolveHost(self.shared.upstream, host, self.port)) {
+        var up = self.shared.upstream;
+        up.cancel = self.cancel;
+        return switch (dns.resolveHost(up, host, self.port)) {
             .found => |a| a,
             .refused => {
                 self.refuse("name-is-a-private-address", clienthello.alert_access_denied, hello);
@@ -3116,4 +3138,96 @@ test "past the listener's limit a connection is closed at once, and those served
     stopped = true;
     try testing.expect(net.monotonicMs() - t1 < 2000);
     try testing.expectEqual(@as(usize, 0), l.workers.active());
+}
+
+/// Roots for a test's real TLS client: this system's bundle.
+fn testRoots() ?[:0]const u8 {
+    var st: c.Stat = undefined;
+    for ([_][:0]const u8{ "/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt" }) |p| {
+        if (c.stat(p.ptr, &st) == 0) return p;
+    }
+    return null;
+}
+
+/// A handoff to `dst` naming `name`, left open: the program then says nothing more.
+fn handOffAndHold(path: []const u8, dst: net.Address, name: []const u8) !net.Fd {
+    const fd = try connectUnix(path);
+    errdefer net.close(fd);
+    const p: Peer = .{ .fd = fd };
+    try p.write(&proxyHeader(dst));
+    var hello: std.ArrayList(u8) = .empty;
+    defer hello.deinit(testing.allocator);
+    try clienthello.build(testing.allocator, &hello, .{ .server_name = name });
+    try p.write(hello.items);
+    return fd;
+}
+
+test "stopping the listener cuts a connection waiting on its host's TLS handshake, at once" {
+    // A host that takes the connection and never answers: the boundary waits in its handshake.
+    const silent = try net.listenTcp(net.Address.loopback(0));
+    defer net.close(silent);
+    const roots = testRoots() orelse return error.TestUnexpectedResult;
+    var cfg_buf: [256]u8 = undefined;
+    const cfg = try std.fmt.bufPrint(&cfg_buf, "{{\"computer\":\"c1\",\"epoch\":1,\"mode\":\"open\",\"read\":[\"example.com\"],\"roots\":\"{s}\"}}", .{roots});
+    const h = try Harness.create(cfg, null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    var err: [200]u8 = undefined;
+    h.shared.client_ctx = tls.stls_ctx_new(0, roots.ptr, 0, &err, err.len) orelse return error.TestUnexpectedResult;
+    defer tls.stls_ctx_free(h.shared.client_ctx);
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "tls");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    var stopped = false;
+    defer if (!stopped) l.stop();
+    const fd = try handOffAndHold(path, net.Address.loopback(net.boundPort(silent)), "example.com");
+    defer net.close(fd);
+    // Let it reach the host's handshake.
+    var ts: c.timespec = .{ .sec = 0, .nsec = 300_000_000 };
+    _ = c.nanosleep(&ts, null);
+    try testing.expectEqual(@as(usize, 1), l.workers.active());
+    const t0 = net.monotonicMs();
+    l.stop();
+    stopped = true;
+    try testing.expect(net.monotonicMs() - t0 < 1000);
+    try testing.expectEqual(@as(usize, 0), l.workers.active());
+}
+
+test "listeners started together on one path: one wins, and no other takes its place" {
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "race");
+    var path_z: [129]u8 = undefined;
+    @memcpy(path_z[0..path.len], path);
+    path_z[path.len] = 0;
+    const pz: [*:0]const u8 = @ptrCast(&path_z);
+    defer _ = c.unlink(pz);
+    const Racer = struct {
+        path: []const u8,
+        got: ?net.UnixListener = null,
+        fn run(r: *@This()) void {
+            r.got = net.listenUnix(r.path) catch null;
+        }
+    };
+    for (0..30) |_| {
+        var racers: [8]Racer = undefined;
+        var threads: [8]std.Thread = undefined;
+        for (&racers, &threads) |*r, *t| {
+            r.* = .{ .path = path };
+            t.* = try std.Thread.spawn(.{}, Racer.run, .{r});
+        }
+        for (threads) |t| t.join();
+        var winners: usize = 0;
+        var st: c.Stat = undefined;
+        try testing.expectEqual(@as(c_int, 0), c.stat(pz, &st));
+        for (racers) |r| {
+            const l = r.got orelse continue;
+            winners += 1;
+            // The one that won is the socket at the path.
+            try testing.expect(l.dev == st.dev and l.ino == st.ino);
+        }
+        try testing.expectEqual(@as(usize, 1), winners);
+        for (racers) |r| if (r.got) |l| l.close(path);
+        try testing.expect(c.stat(pz, &st) != 0);
+    }
 }
