@@ -51,8 +51,8 @@
 //!
 //! A raw write (`blkwrite`) accounts for facts only when it is to the root disk: the bridge is
 //! given the root disk's block devices, and a raw write to another (a loop device) is counted and
-//! not fed. Its range must be a length past zero that does not run past 64 bits, nor past the
-//! disk when its size is known, or it is malformed and lost.
+//! not fed. Its range must be a length past zero that runs neither past 64 bits nor past the
+//! disk's size, or it is malformed and lost.
 //!
 //! The disk source's facts come from the journal's observer, a transaction at a time, each
 //! transaction ending with its commit, also one that gave no fact. They are held until
@@ -198,10 +198,15 @@ const Batch = struct {
 };
 
 /// The root disk, as the kernel names it in a raw write: the block devices of the whole disk and
-/// of its partitions (`new_encode_dev`), and its size in bytes when known.
+/// of its partitions (`new_encode_dev`), and its size in bytes, past which no raw write lands.
 pub const Disk = struct {
     devs: []const u32,
-    bytes: ?u64 = null,
+    bytes: u64,
+};
+
+pub const InitError = types.Error || error{
+    /// A disk of no bytes: every raw write would be past its end.
+    EmptyDisk,
 };
 
 /// What one record says, for the matcher.
@@ -236,13 +241,16 @@ pub const Bridge = struct {
     last_commit: ?Tid = null,
     /// A commit lost that the matcher could not be told of: `delivered` stays below it.
     deliver_hold: ?Tid = null,
+    /// The newest commit lost that the matcher was told of: delivered, as a gap.
+    gap_through: ?Tid = null,
     /// The record line of the next fact: facts take lines in the order `flushFacts` feeds them.
     next_line: u64,
     /// The root disk the disk source reads: what a raw write must change to account for a fact.
     disk: Disk,
 
     /// A bridge over `m`, at the count `m` has open, with the record's next fact at `first_line`.
-    pub fn init(m: *matcher.Matcher, first_line: u64, disk: Disk) types.Error!Bridge {
+    pub fn init(m: *matcher.Matcher, first_line: u64, disk: Disk) InitError!Bridge {
+        if (disk.bytes == 0) return error.EmptyDisk;
         const c = m.count();
         const start = (try m.counts.infoConst(c)).start;
         return .{ .m = m, .count = c, .next = start, .start = start, .next_line = first_line, .disk = disk };
@@ -413,9 +421,7 @@ pub const Bridge = struct {
                 }
                 if (r.aux == 0) return self.malformed();
                 const end = std.math.add(u64, r.ino, r.aux) catch return self.malformed();
-                if (self.disk.bytes) |bytes| {
-                    if (end > bytes) return self.malformed();
-                }
+                if (end > self.disk.bytes) return self.malformed();
                 if (r.aux32 > blk_ways) self.stats.blk_unknown_way += 1;
                 return .{ .report = .{ .pser = pser, .body = .{ .blkwrite = .{ .offset = r.ino, .len = r.aux } } } };
             },
@@ -559,12 +565,16 @@ pub const Bridge = struct {
     /// name report from it on as a gap; when it cannot be told, `delivered` stays below `tid`.
     fn lostCommit(self: *Bridge, tid: Tid) void {
         self.stats.disk_lost_commits += 1;
-        self.m.diskGap(self.count, tid) catch |err| switch (err) {
+        if (self.m.diskGap(self.count, tid)) |_| {
+            // The matcher holds it as a gap: it counts as delivered, and a restore up to it
+            // waits for nothing that will come.
+            self.gap_through = if (self.gap_through) |g| @max(g, tid) else tid;
+        } else |err| switch (err) {
             error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => {
                 self.stats.disk_gaps_unheld += 1;
                 self.deliver_hold = if (self.deliver_hold) |h| @min(h, tid) else tid;
             },
-        };
+        }
     }
 
     /// The batch facts of commit `tid` go into: the last one while it is that commit's and not
@@ -653,8 +663,8 @@ pub const Bridge = struct {
             self.batches[i].from -= kept_from;
         }
         self.batch_len -= done;
-        const t = newest orelse return;
-        const through = if (self.deliver_hold) |h| (if (h == 0) return else @min(t, h - 1)) else t;
+        const seen: Tid = if (newest) |t| (if (self.gap_through) |g| @max(t, g) else t) else self.gap_through orelse return;
+        const through = if (self.deliver_hold) |h| (if (h == 0) return else @min(seen, h - 1)) else seen;
         self.m.delivered(self.count, through) catch |err| switch (err) {
             error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => self.stats.matcher_other += 1,
         };
@@ -671,18 +681,26 @@ pub const Bridge = struct {
     }
 
     /// A restore to the checkpoint whose moment is `to`, or a fork from it, while every vCPU is
-    /// stopped. What the matcher needs to open a count is checked first, and nothing moves when
-    /// it is missing. Then the old count is closed whole: every committed record is read, and
-    /// what no record will say (a record whose pieces never came, slots reserved and never
-    /// committed, drops the kernel counted in its head) is lost in it (`finishCount`); data
-    /// written in place that no commit followed is a disk gap of it; the facts held are fed.
-    /// Then the matcher opens the new count once the disk source delivered every commit up to
-    /// `disk_head`, and the rings' generation changes so that a record reserved before is
-    /// stale. A refusal of the matcher there leaves the generation as it was, and everything
-    /// read is in the old count, accounted. The new count's numbers go on from the moment's.
+    /// stopped. What `Matcher.restore` asks is checked first, once the facts held are fed, and
+    /// the rings do not move when it is missing. Then the old count is closed whole
+    /// (`finishCount`): every committed record is read, wherever it lies among slots reserved
+    /// and never committed, and what no record will say (a record whose pieces never came, the
+    /// slots reserved and never committed, drops the kernel counted in its head) is lost in it,
+    /// with every slot still reserved kept pinned before the tail. Data written in place that
+    /// no commit followed is a disk gap of it. Then the matcher opens the new count and the
+    /// rings' generation changes, which lets the pins go: a record reserved before is stale. A
+    /// refusal of the matcher there leaves the generation and the pins as they were, and
+    /// everything read is in the old count, accounted. The new count's numbers go on from the
+    /// moment's.
     pub fn onRestoreOrFork(self: *Bridge, reader: *ring_drain.Reader, region: ring_drain.Region, to: types.Moment, disk_head: Tid) matcher.Error!Count {
+        // What `Matcher.restore` asks is checked before the rings move: room for a count, a
+        // moment of a count it knows, every loss held, and the disk delivered up to `disk_head`
+        // once the commits held are fed.
         if (self.m.counts.len >= types.limits.counts) return error.TooMany;
         if (to.count >= self.m.counts.len) return error.UnknownCount;
+        if (self.held != null) return error.RingNotDrained;
+        self.flushFacts();
+        if ((try self.m.counts.infoConst(self.count)).delivered < disk_head) return error.DiskNotDelivered;
         const losses = reader.finishCount(region, self.sink());
         for (losses, [_]types.Ring{ .lifecycle, .act }) |l, ring| {
             const n = l.records + @intFromBool(l.more);
@@ -697,7 +715,8 @@ pub const Bridge = struct {
             self.in_place_lost = false;
             self.lostCommit(self.nextCommit());
         }
-        self.flushFacts();
+        // Refused here only for a loss the matcher could not hold while the count closed: the
+        // generation stays, and the slots still reserved stay pinned.
         const c = try self.m.restore(to, self.next, disk_head);
         _ = reader.bumpGeneration(region);
         self.count = c;
@@ -707,6 +726,7 @@ pub const Bridge = struct {
         self.seqs = .{};
         self.last_commit = null;
         self.deliver_hold = null;
+        self.gap_through = null;
         return c;
     }
 };

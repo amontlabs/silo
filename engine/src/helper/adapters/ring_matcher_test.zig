@@ -730,6 +730,13 @@ test "data in place past what the bridge holds is a hole in the next commit" {
     try testing.expectEqual(@as(usize, rm.in_place_held), r.m.factsSlice().len);
 }
 
+test "a bridge needs the root disk's size" {
+    const m = try gpa.create(matcher.Matcher);
+    defer gpa.destroy(m);
+    try m.init(7, 0);
+    try testing.expectError(error.EmptyDisk, rm.Bridge.init(m, 0, .{ .devs = &root_devs, .bytes = 0 }));
+}
+
 test "a raw write counts only on the root disk, with a range that fits" {
     var r: Rig = undefined;
     try r.init();
@@ -740,6 +747,8 @@ test "a raw write counts only on the root disk, with a range that fits" {
     r.k.emit(file, .{ .kind = kind(.blkwrite), .pser = 1, .ino = 4096, .dev = 7, .aux = 0 });
     r.k.emit(file, .{ .kind = kind(.blkwrite), .pser = 1, .ino = std.math.maxInt(u64) - 10, .dev = 7, .aux = 4096 });
     r.k.emit(file, .{ .kind = kind(.blkwrite), .pser = 1, .ino = 1 << 40, .dev = 7, .aux = 1 });
+    // One that starts on the disk and spans past its end.
+    r.k.emit(file, .{ .kind = kind(.blkwrite), .pser = 1, .ino = (1 << 40) - 4096, .dev = 7, .aux = 8192 });
     // The partition's own device and the whole disk's both are the root disk.
     r.k.emit(file, .{ .kind = kind(.blkwrite), .pser = 1, .ino = 8192, .dev = 7, .aux = 4096 });
     r.k.emit(file, .{ .kind = kind(.blkwrite), .pser = 1, .ino = (1 << 40) - 4096, .dev = 0x0fe0_0001, .aux = 4096 });
@@ -749,8 +758,8 @@ test "a raw write counts only on the root disk, with a range that fits" {
     try testing.expectEqual(@as(u64, 8192), reps[0].body.blkwrite.offset);
     try testing.expectEqual(@as(u64, (1 << 40) - 4096), reps[1].body.blkwrite.offset);
     try testing.expectEqual(@as(u64, 1), r.b.stats.other_dev_blkwrites);
-    try testing.expectEqual(@as(u64, 3), r.b.stats.malformed);
-    try testing.expectEqual(@as(usize, 3), r.gaps().len);
+    try testing.expectEqual(@as(u64, 4), r.b.stats.malformed);
+    try testing.expectEqual(@as(usize, 4), r.gaps().len);
 }
 
 test "a restore counts in the old count every record no record will say" {
@@ -773,8 +782,9 @@ test "a restore counts in the old count every record no record will say" {
     const c = try r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, 0);
     try testing.expectEqual(@as(types.Count, 1), c);
     try testing.expectEqual(@as(usize, 1), r.reports().len);
-    // Three reserved slots in ring 0; the record and the head's four drops in ring 1.
-    try testing.expectEqual(@as(u64, 3 + 1 + 4), r.b.stats.finish_lost);
+    // Three reserved slots in ring 0; in ring 1 the record's whole reservation of three slots,
+    // each counted as a record, and the head's four drops.
+    try testing.expectEqual(@as(u64, 3 + 3 + 4), r.b.stats.finish_lost);
     var lifecycle: u64 = 0;
     var act: u64 = 0;
     for (r.gaps()) |g| {
@@ -785,9 +795,9 @@ test "a restore counts in the old count every record no record will say" {
         }
     }
     try testing.expectEqual(@as(u64, 3), lifecycle);
-    try testing.expectEqual(@as(u64, 5), act);
+    try testing.expectEqual(@as(u64, 7), act);
     // Every number of the old count is drained or lost before it closed.
-    try testing.expectEqual(@as(types.Number, 1 + 8), (try r.m.counts.infoConst(0)).drained);
+    try testing.expectEqual(@as(types.Number, 1 + 10), (try r.m.counts.infoConst(0)).drained);
 }
 
 test "a restore the matcher cannot open a count for moves nothing" {
@@ -848,4 +858,52 @@ test "a restore drains the paused guest's ring, opens a count, and leaves earlie
     const gen_now = r.reader.generation;
     try testing.expectError(error.DiskNotDelivered, r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, 1000));
     try testing.expectEqual(gen_now, r.reader.generation);
+}
+
+fn publishedTail(r: *Rig, ring: usize) u64 {
+    return rd(u64, r.k.buf, ring_drain.ring_ctl_off + ring * ring_drain.ring_ctl_size + ring_drain.tail_off);
+}
+
+test "a restore refused leaves the old guest's reserved slots pinned before the tail" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    const moment: types.Moment = .{ .count = 0, .kernel = 0, .kernel_at_line = 0, .commit = 0, .boundary = 0 };
+    try r.m.checkpoint(moment);
+    // A vCPU paused with slot 0 of the file ring reserved; a record committed after it.
+    const h1 = Kernel.headAt(file);
+    wr(u64, r.k.buf, h1, rd(u64, r.k.buf, h1) + 1);
+    r.k.seq[file] += 1;
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 1, .ino = 30, .dev = 7 });
+    // Refused before the rings move: the disk is not delivered.
+    try testing.expectError(error.DiskNotDelivered, r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, 5));
+    try testing.expectEqual(@as(u64, 0), r.reader.cursor[file]);
+    try testing.expectEqual(@as(usize, 0), r.reports().len);
+    // Refused once the count closed: a loss the matcher cannot hold. The record past the hole
+    // was read, and the tail stays before the slot the paused vCPU still owns.
+    for (&r.m.counts.gaps) |*g| g.* = .{ .count = 99, .ring = .act, .from = 0, .len = 0 };
+    r.m.counts.gap_len = types.limits.gaps;
+    const gen = r.reader.generation;
+    try testing.expectError(error.RingNotDrained, r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, 0));
+    try testing.expectEqual(@as(usize, 1), r.reports().len);
+    try testing.expectEqual(@as(u64, 2), r.reader.cursor[file]);
+    try testing.expectEqual(@as(u64, 0), publishedTail(&r, file));
+    try testing.expectEqual(gen, r.reader.generation);
+}
+
+test "a restore at a commit the bridge could not hold is not refused for it" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    const moment: types.Moment = .{ .count = 0, .kernel = 0, .kernel_at_line = 0, .commit = 0, .boundary = 0 };
+    try r.m.checkpoint(moment);
+    // 64 quiet commits fill what the bridge holds before a flush; the 65th is lost.
+    var t: types.Tid = 1;
+    while (t <= rm.commits_held + 1) : (t += 1) r.b.onDiskEvent(.{ .commit = t });
+    try testing.expect(r.m.counts.diskGapUpTo(0, rm.commits_held + 1));
+    try testing.expect(!r.m.counts.diskGapUpTo(0, rm.commits_held));
+    r.b.flushFacts();
+    try testing.expectEqual(@as(types.Tid, rm.commits_held + 1), (try r.m.counts.infoConst(0)).delivered);
+    const c = try r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, rm.commits_held + 1);
+    try testing.expectEqual(@as(types.Count, 1), c);
 }

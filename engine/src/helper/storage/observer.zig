@@ -732,7 +732,11 @@ pub const Observer = struct {
         if (self.fresh) {
             // Before the first transaction, the log may begin at the sequence or one past it, as
             // a clean mount begins; any other sequence replaces the one expected, and says so.
-            if (s.sequence != self.next_seq and s.sequence != self.next_seq +% 1) self.gap(.{ .reason = .resync, .commit = s.sequence });
+            // The gap names the first transaction not applied: the one expected, or the one the
+            // superblock goes back to.
+            if (s.sequence != self.next_seq and s.sequence != self.next_seq +% 1) {
+                self.gap(.{ .reason = .resync, .commit = if (seqBefore(s.sequence, self.next_seq)) s.sequence else self.next_seq });
+            }
             if (s.start != 0) {
                 self.dropRange(s.start);
                 self.next_start = s.start;
@@ -751,7 +755,9 @@ pub const Observer = struct {
             self.resyncAt(s.start, s.sequence);
         } else {
             self.dropRange(null);
-            self.gap(.{ .reason = .resync, .commit = s.sequence });
+            // Transactions from the one expected to the superblock's were committed unseen: the
+            // gap names the first of them.
+            self.gap(.{ .reason = .resync, .commit = self.next_seq });
             self.next_seq = s.sequence;
             self.stalled = false;
             self.fresh = true;
@@ -806,14 +812,16 @@ pub const Observer = struct {
         }
     }
 
-    /// Follows the log again at position `pos` and sequence `seq`, and says so.
+    /// Follows the log again at position `pos` and sequence `seq`, and says so: the gap names the
+    /// first transaction not applied, the one expected before.
     fn resyncAt(self: *Observer, pos: u32, seq: u32) void {
+        const first_missing = self.next_seq;
         self.dropRange(pos);
         self.next_start = pos;
         self.next_seq = seq;
         self.stalled = false;
         self.fresh = false;
-        self.gap(.{ .reason = .resync, .commit = seq });
+        self.gap(.{ .reason = .resync, .commit = if (seqBefore(seq, first_missing)) seq else first_missing });
     }
 
     /// Applies every transaction committed, in order.
@@ -1903,4 +1911,39 @@ test "every transaction applied is said as a commit, one that changed nothing th
         .commit => |t| try testing.expectEqual((seq orelse return error.TestUnexpectedResult) +% 1, t),
         .fact, .gap => return error.TestUnexpectedResult,
     }
+}
+
+test "a superblock that jumps past transactions not seen names the first of them in its gap" {
+    const gpa = testing.allocator;
+    const disk = try gpa.alloc(u8, 64 * block_size);
+    defer gpa.free(disk);
+    try image.format(disk, true);
+    var mr: MemReader = .{ .img = disk };
+    var rec: Recorder = .{ .gpa = gpa };
+    defer rec.events.deinit(gpa);
+    var obs = try Observer.init(gpa, mr.reader(), rec.sink(), 7, .{});
+    defer obs.deinit();
+    const logical = try gpa.dupe(u8, disk);
+    defer gpa.free(logical);
+    var touched: std.ArrayList(u64) = .empty;
+    defer touched.deinit(gpa);
+    var j: image.Journal = .{};
+    image.setBlockUsed(logical, 40, true);
+    try j.commit(logical, disk, &.{image.bbitmap_block}, &touched, gpa);
+    for (touched.items) |b| obs.written(b, disk[b * block_size ..][0..block_size]);
+    const expected = obs.next_seq;
+    // Two transactions commit and are written in place unseen: the superblock says the log is
+    // empty from two sequences on.
+    rec.events.clearRetainingCapacity();
+    touched.clearRetainingCapacity();
+    j.seq = expected + 2;
+    try j.checkpoint(logical, disk, &.{}, &touched, gpa);
+    for (touched.items) |b| obs.written(b, disk[b * block_size ..][0..block_size]);
+    var gap_commit: ?types.Tid = null;
+    for (rec.events.items) |e| switch (e) {
+        .gap => |g| gap_commit = g.commit,
+        .fact, .commit => {},
+    };
+    try testing.expectEqual(@as(?types.Tid, expected), gap_commit);
+    try testing.expectEqual(expected + 2, obs.next_seq);
 }

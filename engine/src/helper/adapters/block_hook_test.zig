@@ -57,6 +57,7 @@ const Rig = struct {
     }
 
     fn deinit(r: *Rig) void {
+        r.hook.deinit();
         if (r.store_live) r.store.deinit();
         r.sim.deinit();
     }
@@ -442,4 +443,84 @@ test "a flush of the disk that fails pauses the computer" {
     try testing.expectError(error.NoSpace, r.hook.flushDisk(&out));
     try testing.expect(r.hook.paused_by_fault);
     try testing.expectEqual(krun.HookVerdict.fail, r.before(.write, 0, bs));
+}
+
+/// libkrun's disk worker: lets the in-flight change end, then asks for the next one and notes
+/// which checkpoint was open when `before` let it through.
+const NextWrite = struct {
+    r: *Rig,
+    open_at_before: ?u64 = null,
+
+    fn run(w: *NextWrite) void {
+        const done = w.r.bh_.done orelse return;
+        done(w.r.bh_.ctx, .write, 8 * bs, bs, true);
+        _ = w.r.before(.write, 9 * bs, bs);
+        w.open_at_before = w.r.store.openId();
+        done(w.r.bh_.ctx, .write, 9 * bs, bs, true);
+    }
+};
+
+test "a moment waiting for the change in flight comes before the guest's next change" {
+    var r: Rig = undefined;
+    try r.init(32, true);
+    defer r.deinit();
+    try testing.expectEqual(krun.HookVerdict.proceed, r.before(.write, 8 * bs, bs));
+    var asker: Asker = .{ .hook = &r.hook, .id = 2 };
+    const t = try std.Thread.spawn(.{}, Asker.run, .{&asker});
+    // Until the moment is registered as waiting.
+    var waited: u64 = 0;
+    var spins: usize = 0;
+    while (waited == 0 and spins < 5000) : (spins += 1) {
+        r.hook.mutex.lock();
+        waited = r.hook.stats.moments_waited;
+        r.hook.mutex.unlock();
+        if (waited == 0) @import("io").sys.sleepMs(1);
+    }
+    try testing.expectEqual(@as(u64, 1), waited);
+    // The worker ends its change and at once asks for the next: the moment is made between.
+    var worker: NextWrite = .{ .r = &r };
+    const w = try std.Thread.spawn(.{}, NextWrite.run, .{&worker});
+    t.join();
+    w.join();
+    try (asker.result orelse return error.TestUnexpectedResult);
+    try testing.expectEqual(@as(?u64, 2), worker.open_at_before);
+    try testing.expect(!r.hook.in_flight);
+}
+
+/// A guest that writes without a pause, on the disk's worker, until told to stop.
+const Writer = struct {
+    r: *Rig,
+    stop: std.atomic.Value(bool) = .init(false),
+    writes: u64 = 0,
+
+    fn run(w: *Writer) void {
+        const done = w.r.bh_.done orelse return;
+        while (!w.stop.load(.acquire)) {
+            const at = (w.writes % 16) * bs;
+            switch (w.r.before(.write, at, bs)) {
+                .fail => return,
+                .proceed, .capture, .drop_discard => {},
+            }
+            done(w.r.bh_.ctx, .write, at, bs, true);
+            w.writes += 1;
+        }
+    }
+};
+
+test "a guest writing without a pause never keeps a moment waiting" {
+    var r: Rig = undefined;
+    try r.init(32, true);
+    defer r.deinit();
+    var writer: Writer = .{ .r = &r };
+    const t = try std.Thread.spawn(.{}, Writer.run, .{&writer});
+    var out: [delta.moments_max]u64 = undefined;
+    var id: u64 = 2;
+    while (id < 40) : (id += 1) {
+        try r.hook.takeMoment(id);
+        try testing.expectEqualSlices(u64, &.{id}, try r.hook.flushDisk(&out));
+    }
+    writer.stop.store(true, .release);
+    t.join();
+    try testing.expectEqual(@as(?u64, 39), r.store.openId());
+    try testing.expect(!r.hook.paused_by_fault);
 }

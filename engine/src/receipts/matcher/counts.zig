@@ -245,3 +245,17 @@ test "a gap reaches a window only when it lies in it, in the same count" {
     try testing.expect(!c.gapIn(boot, 0, 3));
     try testing.expect(!c.gapIn(other, 0, 9));
 }
+
+test "a count restored or forked from a moment at or after a disk gap inherits it" {
+    var c: Counts = .{};
+    const root = try c.open(null, 0, 0);
+    try c.diskLost(root, 10);
+    // A fork at commit 10, the first transaction missing: its disk is not known.
+    const at_gap = try c.open(root, 5, 10);
+    try std.testing.expect(c.diskGapUpTo(at_gap, 0));
+    // A fork at commit 9 starts from a disk the source read whole.
+    const before = try c.open(root, 5, 9);
+    try std.testing.expect(!c.diskGapUpTo(before, 9));
+    try std.testing.expect(c.diskGapUpTo(root, 10));
+    try std.testing.expect(!c.diskGapUpTo(root, 9));
+}

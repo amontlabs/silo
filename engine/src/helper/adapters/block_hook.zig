@@ -15,7 +15,9 @@
 //! A moment is a swap between two changes (`checkpoint-per-system-v2`). From `before` letting a
 //! change through until `done` says it is over, landed or failed, a change is in flight; libkrun
 //! makes one change at a time and calls `done` after every change `before` let through, so
-//! `takeMoment` waits for that one change, never for the guest's next one.
+//! `takeMoment` waits for that one change, never for the guest's next one. A moment asked for
+//! comes first: `before` lets no new change through while one waits, so a guest that writes
+//! without a pause never keeps it waiting past the change in flight.
 //!
 //! A copy or a flush that fails fails the change and pauses the store; `paused_by_fault` tells
 //! the helper's control loop to pause the computer. A change past the disk's end is refused and
@@ -80,9 +82,16 @@ pub const Hook = struct {
     paused_by_fault: bool = false,
     /// A change was let through and libkrun has not said it is done.
     in_flight: bool = false,
-    /// Signalled when the change in flight is done.
+    /// Moments waiting for the change in flight: `before` lets no new change through meanwhile.
+    moment_waiters: u32 = 0,
+    /// Signalled when the change in flight is done, and when a moment was made.
     settled: io.sys.Cond = .{},
     stats: Stats = .{},
+
+    /// Frees the hook's condition, once the machine stopped and no thread calls it.
+    pub fn deinit(self: *Hook) void {
+        self.settled.deinit();
+    }
 
     /// The hook libkrun is given. The `BlockHook` must stay at one address while the machine
     /// runs, and so must `self`.
@@ -106,6 +115,8 @@ pub const Hook = struct {
         const self = of(ctx);
         self.mutex.lock();
         defer self.mutex.unlock();
+        // A moment asked for is made before the next change.
+        while (self.moment_waiters > 0) self.settled.wait(&self.mutex);
         switch (kind) {
             .write => self.stats.writes += 1,
             .write_zeroes => self.stats.zeroes += 1,
@@ -250,6 +261,12 @@ pub const Hook = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         if (self.in_flight) self.stats.moments_waited += 1;
+        self.moment_waiters += 1;
+        defer {
+            self.moment_waiters -= 1;
+            // `before` waits for the moment: it goes on, made or refused.
+            self.settled.broadcast();
+        }
         while (self.in_flight) self.settled.wait(&self.mutex);
         try self.store.moment(id);
     }

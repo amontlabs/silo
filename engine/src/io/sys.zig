@@ -777,6 +777,14 @@ pub const Cond = struct {
             else => @panic("pthread_cond_broadcast"),
         }
     }
+
+    /// Frees the condition, which no thread waits on any more.
+    pub fn deinit(cv: *Cond) void {
+        switch (c.pthread_cond_destroy(&cv.inner)) {
+            .SUCCESS => {},
+            else => @panic("pthread_cond_destroy"),
+        }
+    }
 };
 
 // ---------------------------------------------------------------------------------------------
