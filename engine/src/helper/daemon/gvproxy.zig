@@ -175,8 +175,13 @@ pub const Budget = struct {
     };
 
     /// One computer's share when `n` computers run on the Mac: each bound of the single
-    /// computer's budget divided by `n`, never below 1 (a bound of 0 is gvproxy's "default").
-    /// `n` of 0 counts as 1.
+    /// computer's budget divided by `n`, never below 1. `n` of 0 counts as 1.
+    ///
+    /// 1 is the smallest share gvproxy can be given: for every one of these flags it reads 0 as
+    /// "keep the default" (patch 0018's `if m.n > 0`, and 0019's `setMax`, which keeps
+    /// `DefaultHandoffLargeBuffers` for 0), so a share of 0 would hand a computer the whole
+    /// single-computer budget. Past 4 computers, the shares of `-handoff-large-buffers` add up
+    /// to more than 4: each computer keeps one connection with 8 MiB buffers.
     pub fn forComputers(n: u32) Budget {
         const d = @max(n, 1);
         return .{

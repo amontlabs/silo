@@ -17,12 +17,18 @@
 //!   gives one, the descriptor of its new connection to that port of the computer, passed over the
 //!   socket (`SCM_RIGHTS`); one byte with no descriptor is a refusal. That ends the connection.
 //!
-//! Nothing here allocates: a connection's buffers are the caller's `Session` or `Client`.
+//! - **Its own socket file.** A helper publishes its socket only once it listens, with mode
+//!   0600, never over a helper that still listens there, and removes only the file it made
+//!   (`Listener`).
+//!
+//! Nothing here allocates: a connection's buffers are the caller's `Session` or `Client`, and
+//! frames are read and written by `control_json`, which keeps every string in them.
 
 const std = @import("std");
 const io = @import("io");
 const lease = @import("lease.zig");
 const secrets = @import("secrets.zig");
+const json = @import("control_json.zig");
 
 const c = std.c;
 const sys = io.sys;
@@ -32,16 +38,20 @@ pub const Fd = sys.Fd;
 
 /// The longest frame, its newline included.
 pub const frame_max = 64 * 1024;
-/// The parser's scratch for one frame: the strings it unescapes and the lists it builds.
+/// The parser's scratch for one frame: the strings it decodes and the lists it builds. A frame's
+/// strings never decode longer than the frame, and each string of a list takes one slice.
 pub const scratch_size = 4 * frame_max;
+const Scratch = [scratch_size]u8;
 /// The longest path a Unix socket takes on macOS: `sun_path` is 104 bytes with its NUL.
 pub const socket_path_max = 103;
 /// The longest link a `open_port` names, and the longest directory a `fork` names.
 pub const text_max = 4096;
 
 /// The helper socket of computer `computer`: `{data_dir}/h/<hex16>.sock`. A path longer than a
-/// Unix socket takes is refused, never cut.
-pub fn socketPath(buf: *[socket_path_max + 1]u8, data_dir: []const u8, computer: u64) error{PathTooLong}![:0]const u8 {
+/// Unix socket takes is refused, never cut, and so is a directory with a NUL byte, which would
+/// end the path early.
+pub fn socketPath(buf: *[socket_path_max + 1]u8, data_dir: []const u8, computer: u64) error{ PathTooLong, BadPath }![:0]const u8 {
+    if (std.mem.indexOfScalar(u8, data_dir, 0) != null) return error.BadPath;
     const dir = "/h/";
     const ext = ".sock";
     const len = data_dir.len + dir.len + 16 + ext.len;
@@ -104,9 +114,12 @@ pub const Command = union(enum) {
             .attach_secret => |a| a.id != 0 and a.value.len <= secrets.value_max and hostsValid(a.hosts),
             .detach_secret, .wipe_secret => |s| s.id != 0,
             .fork => |f| f.dest_dir.len > 0 and f.dest_dir[0] == '/' and plainText(f.dest_dir),
-            .open_port => |o| o.link_url.len > 0 and plainText(o.link_url),
             .connect => |k| k.port != 0,
-            .pause, .@"resume", .checkpoint, .restore, .close_port, .stop, .status, .ping => true,
+            .checkpoint => |k| k.id != 0,
+            .restore => |r| r.checkpoint_id != 0,
+            .close_port => |k| k.port_id != 0,
+            .open_port => |o| o.port_id != 0 and o.link_url.len > 0 and plainText(o.link_url),
+            .pause, .@"resume", .stop, .status, .ping => true,
         };
     }
 };
@@ -178,7 +191,7 @@ pub const End = enum {
 pub const Session = struct {
     buf: [frame_max]u8 = undefined,
     len: usize = 0,
-    scratch: [scratch_size]u8 = undefined,
+    scratch: Scratch align(json.scratch_align) = undefined,
     out: [frame_max]u8 = undefined,
 
     /// Serves `fd` until it ends; the caller closes `fd`. Its peer must be `uid`; each read or
@@ -186,6 +199,8 @@ pub const Session = struct {
     pub fn serve(s: *Session, fd: Fd, uid: sys.Uid, timeout_ms: u32, h: Handler) End {
         if (!socket.peerIs(fd, uid)) return .wrong_peer;
         noSigpipe(fd);
+        // macOS gives an accepted socket the listener's O_NONBLOCK: the waits are the timeouts'.
+        if (!blocking(fd)) return .failed;
         socket.setTimeouts(fd, timeout_ms);
         s.len = 0;
         defer s.wipe();
@@ -220,8 +235,7 @@ pub const Session = struct {
             socket.sendAll(fd, text) catch return .failed;
             return .stop;
         }
-        var fba = std.heap.FixedBufferAllocator.init(&s.scratch);
-        const cmd = std.json.parseFromSliceLeaky(Command, fba.allocator(), line, .{}) catch {
+        const cmd = json.parse(Command, line, &s.scratch) catch {
             s.reply(fd, .{ .err = .{ .code = .bad_command } }) catch return .failed;
             return null;
         };
@@ -251,7 +265,7 @@ pub const Session = struct {
 
     /// Sends `r` as one line: a reply, or an event the helper sends unasked.
     pub fn reply(s: *Session, fd: Fd, r: Reply) error{ SendFailed, TooLong }!void {
-        const line = encodeLine(&s.out, r) catch return error.TooLong;
+        const line = json.writeLine(&s.out, r) catch return error.TooLong;
         socket.sendAll(fd, line) catch return error.SendFailed;
     }
 
@@ -270,12 +284,13 @@ pub const Session = struct {
     }
 };
 
-/// `v` as one JSON line in `buf`.
-fn encodeLine(buf: *[frame_max]u8, v: anytype) error{WriteFailed}![]const u8 {
-    var w: std.Io.Writer = .fixed(buf);
-    try std.json.Stringify.value(v, .{}, &w);
-    try w.writeByte('\n');
-    return w.buffered();
+/// Clears O_NONBLOCK on `fd`; false when it cannot.
+fn blocking(fd: Fd) bool {
+    const flags = c.fcntl(fd, c.F.GETFL);
+    if (flags < 0) return false;
+    const nonblock: c_int = @bitCast(c.O{ .NONBLOCK = true });
+    if (flags & nonblock == 0) return true;
+    return c.fcntl(fd, c.F.SETFL, flags & ~nonblock) == 0;
 }
 
 /// The engine's end of a helper's control socket.
@@ -283,10 +298,10 @@ pub const Client = struct {
     fd: Fd,
     buf: [frame_max]u8 = undefined,
     len: usize = 0,
-    scratch: [frame_max]u8 = undefined,
+    scratch: Scratch align(json.scratch_align) = undefined,
     out: [frame_max]u8 = undefined,
 
-    pub const Error = error{ Unreachable, WrongPeer, SendFailed, TooLong, Closed, RecvFailed, BadReply };
+    pub const Error = error{ Unreachable, WrongPeer, SendFailed, TooLong, BadText, Closed, RecvFailed, BadReply };
 
     /// Connects to the helper at `path`, whose peer must be `uid`. Each read or write waits at
     /// most `timeout_ms`.
@@ -303,20 +318,18 @@ pub const Client = struct {
     /// Sends one command. The bytes that held it, a secret's value among them, are wiped.
     pub fn send(cl: *Client, cmd: Command) Error!void {
         defer std.crypto.secureZero(u8, &cl.out);
-        const line = encodeLine(&cl.out, cmd) catch return error.TooLong;
+        const line = try json.writeLine(&cl.out, cmd);
         socket.sendAll(cl.fd, line) catch return error.SendFailed;
     }
 
-    /// The next reply or event. Its slices hold until the next call.
+    /// The next reply or event. Its slices lie in the scratch and hold until the next call.
+    /// On any error, everything the client had read is wiped.
     pub fn next(cl: *Client) Error!Reply {
         std.crypto.secureZero(u8, &cl.scratch);
+        errdefer cl.wipe();
         while (true) {
             if (std.mem.indexOfScalar(u8, cl.buf[0..cl.len], '\n')) |nl| {
-                var fba = std.heap.FixedBufferAllocator.init(&cl.scratch);
-                const r = std.json.parseFromSliceLeaky(Reply, fba.allocator(), cl.buf[0..nl], .{ .allocate = .alloc_always }) catch {
-                    cl.drop(nl + 1);
-                    return error.BadReply;
-                };
+                const r = json.parse(Reply, cl.buf[0..nl], &cl.scratch) catch return error.BadReply;
                 cl.drop(nl + 1);
                 return r;
             }
@@ -328,6 +341,12 @@ pub const Client = struct {
         }
     }
 
+    fn wipe(cl: *Client) void {
+        std.crypto.secureZero(u8, &cl.buf);
+        std.crypto.secureZero(u8, &cl.scratch);
+        cl.len = 0;
+    }
+
     fn drop(cl: *Client, n: usize) void {
         const rest = cl.len - n;
         std.mem.copyForwards(u8, cl.buf[0..rest], cl.buf[n..cl.len]);
@@ -337,9 +356,120 @@ pub const Client = struct {
 
     pub fn close(cl: *Client) void {
         sys.close(cl.fd);
-        std.crypto.secureZero(u8, &cl.buf);
-        std.crypto.secureZero(u8, &cl.scratch);
-        cl.len = 0;
+        cl.wipe();
+    }
+};
+
+/// A helper's listening socket, published at its path only once it listens and removed only
+/// while the path still names it.
+///
+/// It binds a sibling of the path with a random name, makes it 0600, listens, and then links the
+/// path to it, which fails rather than replace a file there. A file already at the path is
+/// replaced only when it is a socket nobody listens on (a helper that ended without removing
+/// it); a helper that still listens keeps it, and this one gets `AddressInUse`. On `close` the
+/// path is removed only while it is the same file (device and inode) this listener linked, and
+/// before the socket closes, so that no client finds a path that refuses it.
+pub const Listener = struct {
+    fd: Fd,
+    path_buf: [socket_path_max + 1]u8,
+    path_len: usize,
+    dev: u64,
+    ino: u64,
+
+    pub const OpenError = error{ PathTooLong, BadPath, AddressInUse, ListenFailed };
+
+    pub fn path(l: *const Listener) [:0]const u8 {
+        return l.path_buf[0..l.path_len :0];
+    }
+
+    pub fn open(at: []const u8) OpenError!Listener {
+        if (at.len > socket_path_max) return error.PathTooLong;
+        if (at.len == 0 or std.mem.indexOfScalar(u8, at, 0) != null) return error.BadPath;
+        const dir_end = std.mem.lastIndexOfScalar(u8, at, '/') orelse return error.BadPath;
+        var l: Listener = .{ .fd = -1, .path_buf = undefined, .path_len = at.len, .dev = 0, .ino = 0 };
+        @memcpy(l.path_buf[0..at.len], at);
+        l.path_buf[at.len] = 0;
+        // The sibling: `<dir>/.t<16 hex>`.
+        var tmp_buf: [socket_path_max + 1]u8 = undefined;
+        const tmp_len = dir_end + 1 + 2 + 16;
+        if (tmp_len > socket_path_max) return error.PathTooLong;
+        var rnd: [8]u8 = undefined;
+        sys.randomBytes(&rnd) catch return error.ListenFailed;
+        @memcpy(tmp_buf[0 .. dir_end + 1], at[0 .. dir_end + 1]);
+        @memcpy(tmp_buf[dir_end + 1 ..][0..2], ".t");
+        lease.hex16(tmp_buf[dir_end + 3 ..][0..16], std.mem.readInt(u64, &rnd, .little));
+        tmp_buf[tmp_len] = 0;
+        const tmp = tmp_buf[0..tmp_len :0];
+
+        var addr: c.sockaddr.un = .{ .path = @splat(0) };
+        @memcpy(addr.path[0..tmp.len], tmp);
+        const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+        if (fd < 0) return error.ListenFailed;
+        errdefer sys.close(fd);
+        _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+        if (c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)) != 0) return error.ListenFailed;
+        // The sibling goes on every way out: once linked, the path holds the socket.
+        defer _ = c.unlink(tmp.ptr);
+        if (c.fchmodat(c.AT.FDCWD, tmp.ptr, 0o600, 0) != 0) return error.ListenFailed;
+        if (c.listen(fd, 64) != 0) return error.ListenFailed;
+        const info = sys.stat(tmp) catch return error.ListenFailed;
+        if (!publish(tmp, l.path())) return error.AddressInUse;
+        l.fd = fd;
+        l.dev = info.dev;
+        l.ino = info.ino;
+        return l;
+    }
+
+    /// Links `to` to the socket at `from`; a socket at `to` that nobody listens on is replaced,
+    /// once. False when `to` is taken.
+    fn publish(from: [:0]const u8, to: [:0]const u8) bool {
+        if (c.link(from.ptr, to.ptr) == 0) return true;
+        switch (c.errno(@as(c_int, -1))) {
+            .EXIST => {},
+            else => return false,
+        }
+        const info = sys.stat(to) catch return false;
+        switch (info.kind) {
+            .socket => {},
+            .file, .directory, .symlink, .other => return false,
+        }
+        if (listening(to)) return false;
+        if (c.unlink(to.ptr) != 0) return false;
+        return c.link(from.ptr, to.ptr) == 0;
+    }
+
+    /// Whether a process listens on the socket at `at`. Only a refused connection says no one
+    /// does; any other failure counts as someone, so nothing live is ever replaced.
+    fn listening(at: [:0]const u8) bool {
+        var addr: c.sockaddr.un = .{ .path = @splat(0) };
+        @memcpy(addr.path[0..at.len], at);
+        const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+        if (fd < 0) return true;
+        defer sys.close(fd);
+        while (true) {
+            if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)) == 0) return true;
+            switch (c.errno(@as(c_int, -1))) {
+                .INTR => continue,
+                .CONNREFUSED => return false,
+                else => return true,
+            }
+        }
+    }
+
+    /// The next connection, or null when none waits.
+    pub fn accept(l: *const Listener) socket.AcceptError!?Fd {
+        return socket.acceptNext(l.fd);
+    }
+
+    /// Removes the path while it still names this listener's socket, then closes it.
+    pub fn close(l: *Listener) void {
+        if (sys.stat(l.path())) |info| {
+            if (info.dev == l.dev and info.ino == l.ino) _ = c.unlink(l.path().ptr);
+        } else |err| switch (err) {
+            error.NotFound, error.AccessDenied, error.NameTooLong, error.OpenFailed, error.AlreadyExists => {},
+        }
+        sys.close(l.fd);
+        l.fd = -1;
     }
 };
 
@@ -393,38 +523,62 @@ pub fn sendFd(sock: Fd, fd: Fd) error{SendFailed}!void {
     }
 }
 
-/// Receives the descriptor a helper sent, the caller's to close. One byte with none is a
-/// refusal; any descriptor of a message that is not exactly one is closed.
+/// Room for the descriptors one message may carry beyond the one wanted: each is closed.
+const recv_fds_max = 16;
+const RecvControl = extern struct {
+    bytes: [data_off + std.mem.alignForward(usize, recv_fds_max * @sizeOf(c_int), c.cmsg_align)]u8 align(@alignOf(c.cmsghdr)),
+};
+const cmsg_cloexec: u32 = if (sys.is_darwin) 0 else std.os.linux.MSG.CMSG_CLOEXEC;
+
+/// Receives the descriptor a helper sent, the caller's to close, close-on-exec. One byte with
+/// none is a refusal. A message with anything but exactly one descriptor, or cut short, is
+/// refused, and every descriptor it carried is closed.
 pub fn recvFd(sock: Fd) error{ RecvFailed, Refused }!Fd {
     var byte: [1]u8 = undefined;
     var iov = [1]c.iovec{.{ .base = &byte, .len = 1 }};
-    var control: Control = .{ .bytes = @splat(0) };
+    var control: RecvControl = .{ .bytes = @splat(0) };
     var msg: c.msghdr = std.mem.zeroes(c.msghdr);
     msg.iov = &iov;
     msg.iovlen = 1;
     msg.control = &control;
-    msg.controllen = @intCast(cmsg_space);
+    msg.controllen = @intCast(control.bytes.len);
     var rc: isize = 0;
     while (true) {
-        rc = c.recvmsg(sock, &msg, 0);
+        rc = c.recvmsg(sock, &msg, cmsg_cloexec);
         if (rc >= 0) break;
         switch (c.errno(rc)) {
             .INTR => continue,
             else => return error.RecvFailed,
         }
     }
-    if (rc == 0) return error.RecvFailed;
-    const hdr: *const c.cmsghdr = @ptrCast(&control.bytes);
-    const have: usize = @intCast(msg.controllen);
-    const rights = have >= cmsg_len and hdr.level == c.SOL.SOCKET and hdr.type == c.SCM.RIGHTS;
-    if (!rights) return error.Refused;
-    var number: c_int = undefined;
-    @memcpy(std.mem.asBytes(&number), control.bytes[data_off .. data_off + @sizeOf(c_int)]);
-    if (hdr.len != cmsg_len or msg.flags & ctrunc != 0) {
-        if (number > 2) sys.close(number);
+    const have: usize = @min(@as(usize, @intCast(msg.controllen)), control.bytes.len);
+    var got: ?Fd = null;
+    var count: usize = 0;
+    var off: usize = 0;
+    // Every descriptor of every control message: the first kept, the others closed.
+    while (off + hdr_size <= have) {
+        const hdr: *const c.cmsghdr = @ptrCast(@alignCast(&control.bytes[off]));
+        const len: usize = @intCast(hdr.len);
+        if (len < hdr_size or off + len > have) break;
+        if (hdr.level == c.SOL.SOCKET and hdr.type == c.SCM.RIGHTS and len >= data_off) {
+            var at = off + data_off;
+            while (at + @sizeOf(c_int) <= off + len) : (at += @sizeOf(c_int)) {
+                var number: c_int = undefined;
+                @memcpy(std.mem.asBytes(&number), control.bytes[at..][0..@sizeOf(c_int)]);
+                if (number < 0) continue;
+                count += 1;
+                if (got == null) got = number else sys.close(number);
+            }
+        }
+        off += std.mem.alignForward(usize, len, c.cmsg_align);
+    }
+    const one = rc == 1 and count == 1 and msg.flags & ctrunc == 0;
+    const fd = got orelse return if (rc == 0) error.RecvFailed else error.Refused;
+    if (!one or c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC)) != 0) {
+        sys.close(fd);
         return error.Refused;
     }
-    return number;
+    return fd;
 }
 
 /// Asks the helper at `path` for a connection to the computer's SSH server, as `silo proxy`
@@ -701,13 +855,13 @@ test "the plain line shutdown stops the helper and is answered ok, as prep-base.
 }
 
 /// Accepts one connection on `listen_fd` and serves it.
-const Listener = struct {
+const Acceptor = struct {
     listen_fd: Fd,
     fake: *Fake,
     end: End = .failed,
     thread: std.Thread = undefined,
 
-    fn run(l: *Listener) void {
+    fn run(l: *Acceptor) void {
         var tries: usize = 0;
         const conn = while (tries < 2) : (tries += 1) {
             if (socket.acceptNext(l.listen_fd) catch return) |fd| break fd;
@@ -732,11 +886,10 @@ test "connect passes a descriptor of the computer's port over the helper socket,
     defer ssh.close();
     var fake: Fake = .{ .give = ssh.fds[0] };
     {
-        const lfd = try socket.listen(path);
-        defer sys.close(lfd);
-        defer socket.removeSocketFile(path) catch {};
-        var l: Listener = .{ .listen_fd = lfd, .fake = &fake };
-        l.thread = try std.Thread.spawn(.{}, Listener.run, .{&l});
+        var listener = try Listener.open(path);
+        defer listener.close();
+        var l: Acceptor = .{ .listen_fd = listener.fd, .fake = &fake };
+        l.thread = try std.Thread.spawn(.{}, Acceptor.run, .{&l});
         const got = try connectSsh(path, sys.geteuid(), 5000);
         defer sys.close(got);
         l.thread.join();
@@ -751,11 +904,10 @@ test "connect passes a descriptor of the computer's port over the helper socket,
     {
         // A helper that has no connection to give refuses: one byte, no descriptor.
         fake.give = null;
-        const lfd = try socket.listen(path);
-        defer sys.close(lfd);
-        defer socket.removeSocketFile(path) catch {};
-        var l: Listener = .{ .listen_fd = lfd, .fake = &fake };
-        l.thread = try std.Thread.spawn(.{}, Listener.run, .{&l});
+        var listener = try Listener.open(path);
+        defer listener.close();
+        var l: Acceptor = .{ .listen_fd = listener.fd, .fake = &fake };
+        l.thread = try std.Thread.spawn(.{}, Acceptor.run, .{&l});
         try testing.expectError(error.Refused, connectSsh(path, sys.geteuid(), 5000));
         l.thread.join();
         try testing.expectEqual(End.connected, l.end);
@@ -782,4 +934,274 @@ test "a descriptor is passed whole over a socket pair, and a bare byte is a refu
     sys.close(pair.fds[1]);
     pair.fds[1] = -1;
     try testing.expectError(error.SendFailed, sendFd(pair.fds[0], other.fds[0]));
+}
+
+/// Sends `line` to a served session and returns the raw line it answered.
+fn ask(fd: Fd, line: []const u8, out: []u8) ![]const u8 {
+    try socket.sendAll(fd, line);
+    var n: usize = 0;
+    while (n < out.len) {
+        const got = try socket.recvFull(fd, out[n .. n + 1]);
+        if (got == 0) break;
+        n += 1;
+        if (out[n - 1] == '\n') break;
+    }
+    return out[0..n];
+}
+
+test "fields of the wrong JSON type, zero ids, and malformed frames are refused" {
+    var pair = try Pair.make();
+    defer pair.close();
+    var fake: Fake = .{};
+    var served: Served = .{ .session = &test_session, .fake = &fake, .fd = pair.fds[1], .uid = sys.geteuid() };
+    try served.start();
+    socket.setTimeouts(pair.fds[0], 5000);
+    const bad = [_][]const u8{
+        // A number written as a string, a path written as bytes.
+        "{\"connect\":{\"port\":\"22\"}}\n",
+        "{\"fork\":{\"target_id\":4,\"dest_dir\":[47,97]}}\n",
+        "{\"attach_secret\":{\"id\":\"5\",\"value\":\"v\"}}\n",
+        // Ids that name nothing.
+        "{\"checkpoint\":{\"id\":0}}\n",
+        "{\"restore\":{\"checkpoint_id\":0}}\n",
+        "{\"close_port\":{\"port_id\":0}}\n",
+        // Numbers that are not plain integers.
+        "{\"checkpoint\":{\"id\":1.0}}\n",
+        "{\"checkpoint\":{\"id\":-1}}\n",
+        "{\"checkpoint\":{\"id\":01}}\n",
+        "{\"checkpoint\":{\"id\":18446744073709551616}}\n",
+        "{\"connect\":{\"port\":65536}}\n",
+        // A key twice, a byte after the object, an unknown field.
+        "{\"checkpoint\":{\"id\":1,\"id\":2}}\n",
+        "{\"ping\":{}} x\n",
+        "{\"ping\":{\"x\":1}}\n",
+        // Text that is not UTF-8, a lone surrogate, a raw control byte.
+        "{\"attach_secret\":{\"id\":5,\"value\":\"\xff\"}}\n",
+        "{\"attach_secret\":{\"id\":5,\"value\":\"\\ud800\"}}\n",
+        "{\"attach_secret\":{\"id\":5,\"value\":\"a\x01b\"}}\n",
+    };
+    var out: [256]u8 = undefined;
+    for (bad) |line| {
+        const r = try ask(pair.fds[0], line, &out);
+        testing.expectEqualStrings("{\"err\":{\"code\":\"bad_command\"}}\n", r) catch |err| {
+            std.debug.print("accepted: {s}", .{line});
+            return err;
+        };
+    }
+    try testing.expectEqual(@as(usize, 0), fake.n);
+    try testing.expectEqual(@as(usize, 0), fake.n_ports);
+    // A surrogate pair is one character, decoded whole.
+    try testing.expectEqualStrings("{\"ok\":{}}\n", try ask(pair.fds[0], "{\"attach_secret\":{\"id\":5,\"value\":\"\\ud83d\\ude00\\u00e9\"}}\n", &out));
+    try testing.expectEqualStrings("\xf0\x9f\x98\x80\xc3\xa9", fake.secret[0..fake.secret_len]);
+    pair.closeOne(0);
+    _ = served.join();
+}
+
+test "an escaped secret is wiped from the session after a frame refused midway" {
+    var pair = try Pair.make();
+    defer pair.close();
+    var fake: Fake = .{};
+    var served: Served = .{ .session = &test_session, .fake = &fake, .fd = pair.fds[1], .uid = sys.geteuid() };
+    try served.start();
+    socket.setTimeouts(pair.fds[0], 5000);
+    var out: [256]u8 = undefined;
+    // Decoded, then refused at the unknown field after it.
+    _ = try ask(pair.fds[0], "{\"attach_secret\":{\"id\":5,\"value\":\"\\u0053ECRETX\",\"x\":1}}\n", &out);
+    _ = try ask(pair.fds[0], "{\"ping\":{}}\n", &out);
+    try testing.expect(!holds(&test_session.scratch, "SECRETX"));
+    try testing.expect(!holds(&test_session.buf, "ECRETX"));
+    pair.closeOne(0);
+    _ = served.join();
+}
+
+test "a client wipes what it read when a reply is malformed, cut short or too long" {
+    var pair = try Pair.make();
+    defer pair.close();
+    const cl = clientOn(pair.fds[0]);
+    try socket.sendAll(pair.fds[1], "{\"link_requested\":{\"url\":\"SECRETX\"}} junk\n");
+    try testing.expectError(error.BadReply, cl.next());
+    try testing.expect(std.mem.allEqual(u8, &cl.buf, 0));
+    try testing.expect(std.mem.allEqual(u8, &cl.scratch, 0));
+    // Cut short by the end of the stream.
+    try socket.sendAll(pair.fds[1], "{\"link_requested\":{\"url\":\"SECRETY");
+    pair.closeOne(1);
+    try testing.expectError(error.Closed, cl.next());
+    try testing.expect(std.mem.allEqual(u8, &cl.buf, 0));
+    try testing.expect(std.mem.allEqual(u8, &cl.scratch, 0));
+}
+
+test "a client wipes a reply too long for its buffer" {
+    var pair = try Pair.make();
+    defer pair.close();
+    const cl = clientOn(pair.fds[0]);
+    const T = struct {
+        fn feed(fd: Fd) void {
+            var big: [frame_max + 16]u8 = @splat('S');
+            socket.sendAll(fd, &big) catch {};
+        }
+    };
+    const t = try std.Thread.spawn(.{}, T.feed, .{pair.fds[1]});
+    try testing.expectError(error.TooLong, cl.next());
+    t.join();
+    try testing.expect(std.mem.allEqual(u8, &cl.buf, 0));
+}
+
+test "a data directory with a NUL byte is refused" {
+    var buf: [socket_path_max + 1]u8 = undefined;
+    try testing.expectError(error.BadPath, socketPath(&buf, "/data\x00/x", 1));
+}
+
+test "a connection accepted from a non-blocking listener waits for a slow client" {
+    var d = try SockDir.make(43);
+    defer d.remove();
+    const path = d.path();
+    var listener = try Listener.open(path);
+    defer listener.close();
+    try socket.setNonBlocking(listener.fd);
+    var fake: Fake = .{};
+    var l: Acceptor = .{ .listen_fd = listener.fd, .fake = &fake };
+    l.thread = try std.Thread.spawn(.{}, Acceptor.run, .{&l});
+    const fd = try socket.connect(path);
+    defer sys.close(fd);
+    socket.setTimeouts(fd, 5000);
+    // The helper accepts first; the command comes 20 ms later.
+    @import("io").sys.sleepMs(20);
+    var out: [64]u8 = undefined;
+    try testing.expectEqualStrings("{\"ok\":{}}\n", try ask(fd, "{\"ping\":{}}\n", &out));
+    try testing.expectEqualStrings("{\"ok\":{}}\n", try ask(fd, "{\"stop\":{}}\n", &out));
+    l.thread.join();
+    try testing.expectEqual(End.stop, l.end);
+}
+
+/// Sends `fds` in one `SCM_RIGHTS` message, with one byte.
+fn sendFdsTest(sock: Fd, fds: []const c_int) !void {
+    var byte = [1]u8{0};
+    var iov = [1]c.iovec_const{.{ .base = &byte, .len = 1 }};
+    const off = std.mem.alignForward(usize, @sizeOf(c.cmsghdr), c.cmsg_align);
+    var control: extern struct { bytes: [64]u8 align(@alignOf(c.cmsghdr)) } = .{ .bytes = @splat(0) };
+    const hdr: *c.cmsghdr = @ptrCast(&control.bytes);
+    const len = off + fds.len * @sizeOf(c_int);
+    hdr.len = @intCast(len);
+    hdr.level = c.SOL.SOCKET;
+    hdr.type = c.SCM.RIGHTS;
+    @memcpy(control.bytes[off..len], std.mem.sliceAsBytes(fds));
+    var msg: c.msghdr_const = std.mem.zeroes(c.msghdr_const);
+    msg.iov = &iov;
+    msg.iovlen = 1;
+    msg.control = &control;
+    msg.controllen = @intCast(std.mem.alignForward(usize, len, c.cmsg_align));
+    if (c.sendmsg(sock, &msg, 0) != 1) return error.SendFailed;
+}
+
+/// Whether every write end of `p` is closed: its read end, non-blocking, sees the end.
+fn pipeEnded(read_end: Fd) bool {
+    var b: [1]u8 = undefined;
+    return c.read(read_end, &b, 1) == 0;
+}
+
+test "a received descriptor is close-on-exec, and a message of two leaks neither" {
+    var pair = try Pair.make();
+    defer pair.close();
+    var other = try Pair.make();
+    defer other.close();
+    try sendFd(pair.fds[0], other.fds[0]);
+    const got = try recvFd(pair.fds[1]);
+    defer sys.close(got);
+    try testing.expect(c.fcntl(got, c.F.GETFD) & c.FD_CLOEXEC != 0);
+    // Two pipes' write ends in one message: refused, and both closed here.
+    var p1: [2]c.fd_t = undefined;
+    var p2: [2]c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&p1));
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&p2));
+    defer _ = c.close(p1[0]);
+    defer _ = c.close(p2[0]);
+    try sendFdsTest(pair.fds[0], &.{ p1[1], p2[1] });
+    _ = c.close(p1[1]);
+    _ = c.close(p2[1]);
+    try socket.setNonBlocking(p1[0]);
+    try socket.setNonBlocking(p2[0]);
+    try testing.expectError(error.Refused, recvFd(pair.fds[1]));
+    try testing.expect(pipeEnded(p1[0]));
+    try testing.expect(pipeEnded(p2[0]));
+}
+
+/// A test directory with its `h/` folder, and the socket path of computer `id` in it.
+const SockDir = struct {
+    dir: TestDir,
+    h_buf: sys.PathBuf = undefined,
+    h_len: usize = 0,
+    p_buf: [socket_path_max + 1]u8 = undefined,
+    p_len: usize = 0,
+
+    fn make(id: u64) !SockDir {
+        var d: SockDir = .{ .dir = try TestDir.make() };
+        const h = try sys.pathZ(&d.h_buf, "{s}/h", .{d.dir.path()});
+        d.h_len = h.len;
+        try sys.mkdirExclusive(h);
+        d.p_len = (try socketPath(&d.p_buf, d.dir.path(), id)).len;
+        return d;
+    }
+
+    fn path(d: *const SockDir) [:0]const u8 {
+        return d.p_buf[0..d.p_len :0];
+    }
+
+    fn remove(d: *SockDir) void {
+        _ = c.unlink(d.path().ptr);
+        _ = c.rmdir(d.h_buf[0..d.h_len :0].ptr);
+        d.dir.remove();
+    }
+};
+
+test "a listener's socket is 0600, and a second one never takes a live helper's path" {
+    var d = try SockDir.make(44);
+    defer d.remove();
+    var first = try Listener.open(d.path());
+    defer first.close();
+    const info = try sys.stat(d.path());
+    try testing.expectEqual(sys.Info.Kind.socket, info.kind);
+    try testing.expectEqual(@as(u32, 0o600), info.mode & 0o777);
+    // Nothing but the socket is left in the directory: the sibling went.
+    const names = try sys.listDir(testing.allocator, d.h_buf[0..d.h_len :0]);
+    defer sys.freeNames(testing.allocator, names);
+    try testing.expectEqual(@as(usize, 1), names.len);
+    try testing.expectError(error.AddressInUse, Listener.open(d.path()));
+    // The live helper's socket is untouched, and still answers.
+    const again = try sys.stat(d.path());
+    try testing.expectEqual(info.ino, again.ino);
+    const fd = try socket.connect(d.path());
+    sys.close(fd);
+}
+
+test "a socket nobody listens on is replaced, and a file of another kind never is" {
+    var d = try SockDir.make(45);
+    defer d.remove();
+    {
+        // A helper that ended without removing its socket.
+        const dead = try Listener.open(d.path());
+        sys.close(dead.fd);
+    }
+    var l = try Listener.open(d.path());
+    const fd = try socket.connect(d.path());
+    sys.close(fd);
+    l.close();
+    try testing.expectError(error.NotFound, sys.stat(d.path()));
+    // A plain file at the path is not a helper's: left alone.
+    const f = c.open(d.path().ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(c.mode_t, 0o600));
+    try testing.expect(f >= 0);
+    _ = c.close(f);
+    try testing.expectError(error.AddressInUse, Listener.open(d.path()));
+    try testing.expectEqual(sys.Info.Kind.file, (try sys.stat(d.path())).kind);
+}
+
+test "a listener's close leaves a file that replaced its socket" {
+    var d = try SockDir.make(46);
+    defer d.remove();
+    var l = try Listener.open(d.path());
+    _ = c.unlink(d.path().ptr);
+    const f = c.open(d.path().ptr, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(c.mode_t, 0o600));
+    try testing.expect(f >= 0);
+    _ = c.close(f);
+    l.close();
+    try testing.expectEqual(sys.Info.Kind.file, (try sys.stat(d.path())).kind);
 }

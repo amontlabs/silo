@@ -48,6 +48,7 @@ pub const console = @import("console.zig");
 pub const signin = @import("signin.zig");
 pub const secrets = @import("secrets.zig");
 pub const control = @import("control.zig");
+pub const control_json = @import("control_json.zig");
 
 const sys = io.sys;
 const Lease = lease.Lease;
@@ -211,6 +212,7 @@ test {
     _ = signin;
     _ = secrets;
     _ = control;
+    _ = control_json;
 }
 
 const testing = std.testing;
