@@ -49,14 +49,21 @@
 //! A record reserved before the last restore or fork (`stale`) is not fed to the new count; the
 //! drops it carries are counted lost in it, since nothing says which count they belonged to.
 //!
-//! The disk source's facts come from the journal's observer, a transaction at a time. They are
-//! held until `flushFacts`, which the helper calls after it drained the rings: the mark a commit
-//! carries is the bridge's next number then, at or past every report of the acts behind it. A
-//! data block written in place (the observer's commit 0) joins the next commit the observer
-//! delivers, the first by which the disk holds it. The matcher has no input for a gap of the
-//! disk source: the bridge counts one as a report lost in the file ring at the next number, so
-//! every fact whose window reaches it is unattributed (`gap`) rather than matched on what the
-//! observer could not read.
+//! A raw write (`blkwrite`) accounts for facts only when it is to the root disk: the bridge is
+//! given the root disk's block devices, and a raw write to another (a loop device) is counted and
+//! not fed. Its range must be a length past zero that does not run past 64 bits, nor past the
+//! disk when its size is known, or it is malformed and lost.
+//!
+//! The disk source's facts come from the journal's observer, a transaction at a time, each
+//! transaction ending with its commit, also one that gave no fact. They are held until
+//! `flushFacts`, which the helper calls after it drained the rings: the mark a commit carries is
+//! the bridge's next number then, at or past every report of the acts behind it. A data block
+//! written in place (the observer's commit 0) joins the next commit the observer applies, the
+//! first by which the disk holds it, quiet or not. A gap of the observer, a fact the bridge could
+//! not hold, or a commit the matcher refused is a disk gap of that commit (`Matcher.diskGap`):
+//! every file fact from it on is unattributed (`gap`) and no name report of it gets an opinion,
+//! while the boundary's facts are untouched. A disk gap the matcher cannot hold keeps
+//! `delivered` below its commit.
 
 const std = @import("std");
 const daemon = @import("helper_daemon");
@@ -105,6 +112,10 @@ pub const Stats = struct {
     argv_cut: u64 = 0,
     /// A raw block change of a way the kernel does not name (aux32 past 4): still a change.
     blk_unknown_way: u64 = 0,
+    /// Raw writes to a disk that is not the root disk: they account for no fact of it.
+    other_dev_blkwrites: u64 = 0,
+    /// Records counted lost when a count ended (`finishCount`).
+    finish_lost: u64 = 0,
     /// The matcher refused a report: counted lost.
     too_many: u64 = 0,
     unknown_count: u64 = 0,
@@ -118,9 +129,15 @@ pub const Stats = struct {
     disk_unchecked: u64 = 0,
     /// Commits fed to the matcher.
     disk_commits: u64 = 0,
-    /// Gaps of the disk source, each counted lost at a number.
+    /// Gaps the observer said.
     disk_gaps: u64 = 0,
-    /// Facts the bridge could not hold until `flushFacts`, or the matcher refused: each a gap.
+    /// Commits the observer said were applied, those fed to the matcher being `disk_commits`.
+    disk_commits_seen: u64 = 0,
+    /// Commits told to the matcher as lost by the disk source, and those it could not hold.
+    disk_lost_commits: u64 = 0,
+    disk_gaps_unheld: u64 = 0,
+    /// Facts the bridge could not hold until `flushFacts`, or the matcher refused: each in a
+    /// commit told lost.
     disk_dropped: u64 = 0,
     /// Facts of data written in place that no commit followed before a restore or a fork.
     disk_orphans: u64 = 0,
@@ -172,7 +189,20 @@ const Seqs = struct {
     }
 };
 
-const Batch = struct { tid: Tid, from: usize, len: usize };
+const Batch = struct {
+    tid: Tid,
+    from: usize,
+    len: usize,
+    /// The observer said the commit was applied: no more facts of it come.
+    closed: bool = false,
+};
+
+/// The root disk, as the kernel names it in a raw write: the block devices of the whole disk and
+/// of its partitions (`new_encode_dev`), and its size in bytes when known.
+pub const Disk = struct {
+    devs: []const u32,
+    bytes: ?u64 = null,
+};
 
 /// What one record says, for the matcher.
 const Decoded = union(enum) {
@@ -200,14 +230,29 @@ pub const Bridge = struct {
     batch_len: usize = 0,
     in_place: [in_place_held]FileFact = undefined,
     in_place_len: usize = 0,
+    /// A fact of data written in place was not kept: the next commit has a hole.
+    in_place_lost: bool = false,
+    /// The last commit the observer said was applied in this count.
+    last_commit: ?Tid = null,
+    /// A commit lost that the matcher could not be told of: `delivered` stays below it.
+    deliver_hold: ?Tid = null,
     /// The record line of the next fact: facts take lines in the order `flushFacts` feeds them.
     next_line: u64,
+    /// The root disk the disk source reads: what a raw write must change to account for a fact.
+    disk: Disk,
 
     /// A bridge over `m`, at the count `m` has open, with the record's next fact at `first_line`.
-    pub fn init(m: *matcher.Matcher, first_line: u64) types.Error!Bridge {
+    pub fn init(m: *matcher.Matcher, first_line: u64, disk: Disk) types.Error!Bridge {
         const c = m.count();
         const start = (try m.counts.infoConst(c)).start;
-        return .{ .m = m, .count = c, .next = start, .start = start, .next_line = first_line };
+        return .{ .m = m, .count = c, .next = start, .start = start, .next_line = first_line, .disk = disk };
+    }
+
+    fn onRootDisk(self: *const Bridge, dev: u32) bool {
+        for (self.disk.devs) |d| {
+            if (d == dev) return true;
+        }
+        return false;
     }
 
     /// The number the next record gets: the kernel's next number, as a checkpoint's moment and
@@ -360,6 +405,17 @@ pub const Bridge = struct {
                 .head = self.seqs.below(@truncate(r.aux)) orelse self.start,
             } } } },
             .blkwrite => {
+                // A raw write to another disk (a loop device, a second disk) changes no block the
+                // disk source reads: it accounts for none of its facts.
+                if (!self.onRootDisk(r.dev)) {
+                    self.stats.other_dev_blkwrites += 1;
+                    return .none;
+                }
+                if (r.aux == 0) return self.malformed();
+                const end = std.math.add(u64, r.ino, r.aux) catch return self.malformed();
+                if (self.disk.bytes) |bytes| {
+                    if (end > bytes) return self.malformed();
+                }
                 if (r.aux32 > blk_ways) self.stats.blk_unknown_way += 1;
                 return .{ .report = .{ .pser = pser, .body = .{ .blkwrite = .{ .offset = r.ino, .len = r.aux } } } };
             },
@@ -467,66 +523,139 @@ pub const Bridge = struct {
                 self.stats.disk_facts += 1;
                 if (f.checksum_unchecked) self.stats.disk_unchecked += 1;
                 if (f.commit == 0) {
-                    if (self.in_place_len == in_place_held) return self.diskGap(1);
+                    if (self.in_place_len == in_place_held) {
+                        // Its commit is not known yet: the next one has a hole.
+                        self.stats.disk_dropped += 1;
+                        self.in_place_lost = true;
+                        return;
+                    }
                     self.in_place[self.in_place_len] = f.fact;
                     self.in_place_len += 1;
                     return;
                 }
                 self.hold(f.commit, f.fact);
             },
-            .gap => self.diskGap(0),
+            .commit => |t| self.close(t),
+            .gap => |g| {
+                self.stats.disk_gaps += 1;
+                // A gap of a transaction names it; one of a block written in place reaches the
+                // next commit, by which the disk holds it.
+                self.lostCommit(if (g.commit != 0) g.commit else self.nextCommit());
+            },
         }
     }
 
-    /// A fact the observer could not give, or one the bridge could not keep: a gap at the next
-    /// number, which every fact flushed from now on has in its window.
-    fn diskGap(self: *Bridge, dropped: u64) void {
-        self.stats.disk_gaps += 1;
-        self.stats.disk_dropped += dropped;
-        self.lose(.act, 1);
-        self.settle();
+    /// The commit after the last one the observer said, by which data written in place now is
+    /// on the disk.
+    fn nextCommit(self: *const Bridge) Tid {
+        if (self.last_commit) |t| return t +% 1;
+        const info = self.m.counts.infoConst(self.count) catch |err| switch (err) {
+            error.UnknownCount, error.TooMany, error.AlreadyDecided, error.TooLong => return 1,
+        };
+        return info.commit +% 1;
+    }
+
+    /// The disk source lost commit `tid`, or part of it. The matcher holds every file fact and
+    /// name report from it on as a gap; when it cannot be told, `delivered` stays below `tid`.
+    fn lostCommit(self: *Bridge, tid: Tid) void {
+        self.stats.disk_lost_commits += 1;
+        self.m.diskGap(self.count, tid) catch |err| switch (err) {
+            error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => {
+                self.stats.disk_gaps_unheld += 1;
+                self.deliver_hold = if (self.deliver_hold) |h| @min(h, tid) else tid;
+            },
+        };
+    }
+
+    /// The batch facts of commit `tid` go into: the last one while it is that commit's and not
+    /// closed, else a new one; null when the bridge holds no more.
+    fn batchFor(self: *Bridge, tid: Tid) ?*Batch {
+        if (self.batch_len > 0) {
+            const last = &self.batches[self.batch_len - 1];
+            if (last.tid == tid and !last.closed) return last;
+        }
+        if (self.batch_len == commits_held) return null;
+        self.batches[self.batch_len] = .{ .tid = tid, .from = self.fact_len, .len = 0 };
+        self.batch_len += 1;
+        return &self.batches[self.batch_len - 1];
     }
 
     fn hold(self: *Bridge, tid: Tid, fact: FileFact) void {
-        const open_new = if (self.batch_len == 0) true else self.batches[self.batch_len - 1].tid != tid;
-        if (open_new) {
-            if (self.batch_len == commits_held or self.fact_len + self.in_place_len + 1 > facts_held) {
-                const dropped = 1 + self.in_place_len;
-                self.in_place_len = 0;
-                return self.diskGap(dropped);
-            }
-            self.batches[self.batch_len] = .{ .tid = tid, .from = self.fact_len, .len = 0 };
-            self.batch_len += 1;
-            // Data written in place before this commit is on the disk by it.
-            const b = &self.batches[self.batch_len - 1];
+        const b = self.batchFor(tid) orelse {
+            self.stats.disk_dropped += 1;
+            return self.lostCommit(tid);
+        };
+        if (self.fact_len == facts_held) {
+            self.stats.disk_dropped += 1;
+            return self.lostCommit(tid);
+        }
+        self.facts[self.fact_len] = fact;
+        self.fact_len += 1;
+        b.len += 1;
+    }
+
+    /// Commit `tid` was applied, with or without facts: the data written in place before it is
+    /// on the disk by it, and joins it.
+    fn close(self: *Bridge, tid: Tid) void {
+        self.stats.disk_commits_seen += 1;
+        self.last_commit = tid;
+        const b = self.batchFor(tid) orelse {
+            self.stats.disk_dropped += self.in_place_len;
+            self.in_place_len = 0;
+            self.in_place_lost = false;
+            return self.lostCommit(tid);
+        };
+        if (self.fact_len + self.in_place_len > facts_held) {
+            self.stats.disk_dropped += self.in_place_len;
+            self.in_place_lost = true;
+        } else {
             @memcpy(self.facts[self.fact_len..][0..self.in_place_len], self.in_place[0..self.in_place_len]);
             self.fact_len += self.in_place_len;
             b.len += self.in_place_len;
-            self.in_place_len = 0;
         }
-        if (self.fact_len == facts_held) return self.diskGap(1);
-        self.facts[self.fact_len] = fact;
-        self.fact_len += 1;
-        self.batches[self.batch_len - 1].len += 1;
+        self.in_place_len = 0;
+        b.closed = true;
+        if (self.in_place_lost) {
+            self.in_place_lost = false;
+            self.lostCommit(tid);
+        }
     }
 
-    /// Feeds the commits held, each with the bridge's next number as its mark. The helper calls
-    /// it once it drained the rings after the facts were seen.
+    /// Feeds the commits the observer finished, each with the bridge's next number as its mark,
+    /// and says the disk source delivered up to the newest, never past a commit lost that the
+    /// matcher could not be told of. The helper calls it once it drained the rings after the
+    /// facts were seen.
     pub fn flushFacts(self: *Bridge) void {
         var newest: ?Tid = null;
-        for (self.batches[0..self.batch_len]) |b| {
+        var done: usize = 0;
+        while (done < self.batch_len and self.batches[done].closed) : (done += 1) {
+            const b = self.batches[done];
             const facts = self.facts[b.from..][0..b.len];
             if (self.m.commit(self.count, b.tid, self.next, self.next_line, facts)) |_| {
                 self.next_line += facts.len;
                 self.stats.disk_commits += 1;
-                newest = if (newest) |t| @max(t, b.tid) else b.tid;
             } else |err| switch (err) {
-                error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => self.diskGap(facts.len),
+                error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => {
+                    self.stats.disk_dropped += facts.len;
+                    self.lostCommit(b.tid);
+                },
             }
+            newest = if (newest) |t| @max(t, b.tid) else b.tid;
         }
-        self.batch_len = 0;
-        self.fact_len = 0;
-        if (newest) |t| self.m.delivered(self.count, t) catch |err| switch (err) {
+        // What is left is the commit under way: its facts move to the front.
+        const kept_from = if (done < self.batch_len) self.batches[done].from else self.fact_len;
+        const kept = self.fact_len - kept_from;
+        std.mem.copyForwards(FileFact, self.facts[0..kept], self.facts[kept_from..self.fact_len]);
+        self.fact_len = kept;
+        var i: usize = 0;
+        while (done + i < self.batch_len) : (i += 1) {
+            self.batches[i] = self.batches[done + i];
+            self.batches[i].from -= kept_from;
+        }
+        self.batch_len -= done;
+        const t = newest orelse return;
+        const through = if (self.deliver_hold) |h| (if (h == 0) return else @min(t, h - 1)) else t;
+        self.m.delivered(self.count, through) catch |err| switch (err) {
             error.TooMany, error.UnknownCount, error.AlreadyDecided, error.TooLong, error.RingNotDrained, error.DiskNotDelivered => self.stats.matcher_other += 1,
         };
     }
@@ -541,19 +670,32 @@ pub const Bridge = struct {
         return .{ a, b };
     }
 
-    /// A restore to the checkpoint whose moment is `to`, or a fork from it, while the computer is
-    /// paused: drains what the paused guest left in both rings, feeds the facts held, opens the
-    /// new count once the disk source delivered every commit up to `disk_head`, and changes the
-    /// rings' generation so that a record reserved before is stale. The new count's numbers go on
-    /// from the moment's. Nothing changes when the matcher refuses: the computer stays paused.
+    /// A restore to the checkpoint whose moment is `to`, or a fork from it, while every vCPU is
+    /// stopped. What the matcher needs to open a count is checked first, and nothing moves when
+    /// it is missing. Then the old count is closed whole: every committed record is read, and
+    /// what no record will say (a record whose pieces never came, slots reserved and never
+    /// committed, drops the kernel counted in its head) is lost in it (`finishCount`); data
+    /// written in place that no commit followed is a disk gap of it; the facts held are fed.
+    /// Then the matcher opens the new count once the disk source delivered every commit up to
+    /// `disk_head`, and the rings' generation changes so that a record reserved before is
+    /// stale. A refusal of the matcher there leaves the generation as it was, and everything
+    /// read is in the old count, accounted. The new count's numbers go on from the moment's.
     pub fn onRestoreOrFork(self: *Bridge, reader: *ring_drain.Reader, region: ring_drain.Region, to: types.Moment, disk_head: Tid) matcher.Error!Count {
-        var rounds: usize = 0;
-        const budget: usize = @intCast(@max(reader.layout.nslots[0], reader.layout.nslots[1]));
-        while (true) : (rounds += 1) {
-            const stops = self.drainRings(reader, region, budget);
-            if (isEmpty(stops[0]) and isEmpty(stops[1])) break;
-            // A record whose pieces never come is passed over after `stall_drains_max` drains.
-            if (rounds > ring_drain.stall_drains_max + 1) return error.RingNotDrained;
+        if (self.m.counts.len >= types.limits.counts) return error.TooMany;
+        if (to.count >= self.m.counts.len) return error.UnknownCount;
+        const losses = reader.finishCount(region, self.sink());
+        for (losses, [_]types.Ring{ .lifecycle, .act }) |l, ring| {
+            const n = l.records + @intFromBool(l.more);
+            if (n == 0) continue;
+            self.stats.finish_lost += n;
+            self.lose(ring, n);
+        }
+        self.settle();
+        if (self.in_place_len > 0 or self.in_place_lost) {
+            self.stats.disk_orphans += self.in_place_len;
+            self.in_place_len = 0;
+            self.in_place_lost = false;
+            self.lostCommit(self.nextCommit());
         }
         self.flushFacts();
         const c = try self.m.restore(to, self.next, disk_head);
@@ -563,8 +705,8 @@ pub const Bridge = struct {
         self.start = to.kernel;
         self.held = null;
         self.seqs = .{};
-        self.stats.disk_orphans += self.in_place_len;
-        self.in_place_len = 0;
+        self.last_commit = null;
+        self.deliver_hold = null;
         return c;
     }
 };

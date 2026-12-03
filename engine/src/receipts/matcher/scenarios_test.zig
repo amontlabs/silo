@@ -938,3 +938,47 @@ test "a sync whose write a fact accounts for is matched, like the write" {
         try testing.expectEqual(types.ReportOpinion.matched, got.sync);
     }
 }
+
+test "a disk gap makes the disk's later facts unattributed and leaves the boundary's facts alone" {
+    var w = try W.init();
+    defer w.deinit();
+    // Before the gap: A's write is A's.
+    try w.rep(100, write(notes, 10));
+    const c10 = try w.commit(10, &.{wfact(notes, 5000)});
+    // The disk source loses transaction 11.
+    try w.m.diskGap(w.m.count(), 11);
+    try w.rep(100, write(notes, 12));
+    try w.rep(100, .{ .name = .{ .op = .link, .file = notes, .tid = 12, .entry = try entry(500, "copy") } });
+    const c12 = try w.commit(12, &.{ wfact(notes, 5001), .{ .op = .link, .file = notes, .entry = try entry(500, "copy") } });
+    // A TCP connection in the same window is the boundary's: still A's.
+    const web = ip4(1, 1, 1, 1);
+    try w.rep(100, .{ .tcp_syn = .{ .flow = .{ .src = ip4(172, 17, 0, 2), .sport = 40000, .dst = web, .dport = 80 }, .isn = 77 } });
+    const f = try w.conn(.{ .proto = .tcp, .flow = .{ .src = ip4(192, 168, 127, 3), .sport = 40945, .dst = web, .dport = 80 }, .isn = 77, .boundary_n = 1 });
+    try w.expect(c10, .{ .matched = run_a });
+    try w.expect(c12, .{ .unattributed = .gap });
+    try w.expect(c12 + 1, .{ .unattributed = .gap });
+    try w.expect(f, .{ .matched = run_a });
+    // The name report of the lost state's commit gets no opinion it cannot stand behind.
+    _ = try w.m.decide();
+    try w.m.finish();
+    var silenced = false;
+    for (0..w.m.report_len) |j| {
+        if (w.m.opinions.ofReport(@intCast(j))) |o| switch (o) {
+            .none => |why| switch (why) {
+                .disk_gap => silenced = true,
+                else => {},
+            },
+            else => {},
+        };
+    }
+    try testing.expect(silenced);
+}
+
+test "a raw write whose range runs past 64 bits never traps the matcher" {
+    var w = try W.init();
+    defer w.deinit();
+    try w.rep(200, .{ .blkwrite = .{ .offset = std.math.maxInt(u64) - 10, .len = std.math.maxInt(u64) } });
+    try w.rep(200, .{ .blkwrite = .{ .offset = vda_offset + 5000 * types.block_size, .len = std.math.maxInt(u64) } });
+    const c = try w.commit(50, &.{wfact(notes, 5000)});
+    try w.expect(c, .{ .matched = run_b });
+}

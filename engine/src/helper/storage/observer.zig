@@ -85,6 +85,10 @@ pub const Gap = struct { reason: GapReason, block: u64 = 0, commit: types.Tid = 
 pub const Event = union(enum) {
     fact: struct { commit: types.Tid, fact: FileFact, checksum_unchecked: bool },
     gap: Gap,
+    /// Transaction `commit` was applied: every fact of it was given before this, none or more.
+    /// A transaction that changed nothing the observer says is said too: the disk holds what was
+    /// written before it.
+    commit: types.Tid,
 };
 
 /// Where the observer's events go.
@@ -827,6 +831,7 @@ pub const Observer = struct {
             switch (jbd2.parseTxn(&sup, self.source(), self.next_start, self.next_seq, self.txn)) {
                 .done => {
                     self.apply(self.txn);
+                    self.sink.emit(self.sink.ctx, .{ .commit = self.txn.seq });
                     self.forgetTxn(&sup, self.txn.start, self.txn.blocks_read);
                     self.next_start = self.txn.end;
                     self.next_seq +%= 1;
@@ -1293,6 +1298,7 @@ const Recorder = struct {
         var n: usize = 0;
         for (self.events.items) |e| switch (e) {
             .gap => n += 1,
+            .commit => {},
             .fact => {},
         };
         return n;
@@ -1306,6 +1312,7 @@ const Recorder = struct {
                 if (have == want) return f.fact;
             },
             .gap => {},
+            .commit => {},
         };
         return null;
     }
@@ -1484,6 +1491,7 @@ const Rig = struct {
                 if (have == want) n += 1;
             },
             .gap => {},
+            .commit => {},
         };
         return n;
     }
@@ -1496,7 +1504,7 @@ const Rig = struct {
                 const want: usize = @backingInt(reason);
                 if (have == want) n += 1;
             },
-            .fact => {},
+            .fact, .commit => {},
         };
         return n;
     }
@@ -1622,6 +1630,7 @@ test "an extent tree is read from the transaction that writes it, and every exte
             }
         },
         .gap => {},
+        .commit => {},
     };
     try testing.expectEqual(runs.len, said);
     // A data block of the sixth extent is the file's.
@@ -1848,4 +1857,50 @@ test "a journal superblock that moves the next sequence of a fresh log is a gap"
     std.mem.writeInt(u32, jsb[0x18..0x1C], 500, .big);
     obs.written(image.journal_block, &jsb);
     try testing.expectEqual(@as(usize, 1), r.gapsOf(.resync));
+}
+
+test "every transaction applied is said as a commit, one that changed nothing the observer says too" {
+    const gpa = testing.allocator;
+    const disk = try gpa.alloc(u8, 64 * block_size);
+    defer gpa.free(disk);
+    try image.format(disk, true);
+    var mr: MemReader = .{ .img = disk };
+    var rec: Recorder = .{ .gpa = gpa };
+    defer rec.events.deinit(gpa);
+    var obs = try Observer.init(gpa, mr.reader(), rec.sink(), 7, .{});
+    defer obs.deinit();
+    const logical = try gpa.dupe(u8, disk);
+    defer gpa.free(logical);
+    var touched: std.ArrayList(u64) = .empty;
+    defer touched.deinit(gpa);
+    var j: image.Journal = .{};
+    // The root directory journaled as it already is: no name added or removed.
+    try j.commit(logical, disk, &.{image.root_block}, &touched, gpa);
+    for (touched.items) |b| obs.written(b, disk[b * block_size ..][0..block_size]);
+    var facts: usize = 0;
+    var commits: usize = 0;
+    var seq: ?types.Tid = null;
+    for (rec.events.items) |e| switch (e) {
+        .fact => facts += 1,
+        .gap => {},
+        .commit => |t| {
+            commits += 1;
+            seq = t;
+        },
+    };
+    try testing.expectEqual(@as(usize, 0), facts);
+    try testing.expectEqual(@as(usize, 1), commits);
+    try testing.expectEqual(@as(usize, 0), rec.gaps());
+    // A second transaction, with a change: its facts come before its commit.
+    rec.events.clearRetainingCapacity();
+    image.setBlockUsed(logical, 40, true);
+    touched.clearRetainingCapacity();
+    try j.commit(logical, disk, &.{image.bbitmap_block}, &touched, gpa);
+    for (touched.items) |b| obs.written(b, disk[b * block_size ..][0..block_size]);
+    const items = rec.events.items;
+    try testing.expect(items.len >= 2);
+    switch (items[items.len - 1]) {
+        .commit => |t| try testing.expectEqual((seq orelse return error.TestUnexpectedResult) +% 1, t),
+        .fact, .gap => return error.TestUnexpectedResult,
+    }
 }

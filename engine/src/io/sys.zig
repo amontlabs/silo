@@ -758,6 +758,27 @@ pub const Mutex = struct {
     }
 };
 
+/// A wait between threads, under a `Mutex`: `wait` lets the mutex go while it waits and takes it
+/// again before it returns. A wait may end with nothing signalled, so a waiter checks its
+/// condition again in a loop.
+pub const Cond = struct {
+    inner: c.pthread_cond_t = .{},
+
+    pub fn wait(cv: *Cond, m: *Mutex) void {
+        switch (c.pthread_cond_wait(&cv.inner, &m.inner)) {
+            .SUCCESS => {},
+            else => @panic("pthread_cond_wait"),
+        }
+    }
+
+    pub fn broadcast(cv: *Cond) void {
+        switch (c.pthread_cond_broadcast(&cv.inner)) {
+            .SUCCESS => {},
+            else => @panic("pthread_cond_broadcast"),
+        }
+    }
+};
+
 // ---------------------------------------------------------------------------------------------
 // The interface
 // ---------------------------------------------------------------------------------------------

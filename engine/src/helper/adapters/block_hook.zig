@@ -7,12 +7,15 @@
 //! `disk.raw` before the bytes it replaces are on the drive. libkrun then lands the change
 //! itself: the store is told to forget it, never to land it.
 //!
-//! A write's bytes are always asked for (`capture`): libkrun hands them to `written` once they
-//! landed, which hands them to the observer and tells the hook the write is done. A moment is a
-//! swap between two hook calls (`checkpoint-per-system-v2`): asked for while a change libkrun was
-//! let through may still be landing, it waits for the hook's next call, when the disk's worker,
-//! which makes one change at a time, is done with it. libkrun says nothing when a write of zeroes
-//! or a discard has landed: one keeps a moment waiting until the disk's next change.
+//! The observer is told only what landed, never what is about to: the bytes of a write as
+//! `written` hands them on, once they are on the disk (asked for only while an observer reads the
+//! disk), and the zeros of a write of zeroes or a discard once `done` says it succeeded (patch
+//! 0024). A change that failed tells it nothing more.
+//!
+//! A moment is a swap between two changes (`checkpoint-per-system-v2`). From `before` letting a
+//! change through until `done` says it is over, landed or failed, a change is in flight; libkrun
+//! makes one change at a time and calls `done` after every change `before` let through, so
+//! `takeMoment` waits for that one change, never for the guest's next one.
 //!
 //! A copy or a flush that fails fails the change and pauses the store; `paused_by_fault` tells
 //! the helper's control loop to pause the computer. A change past the disk's end is refused and
@@ -21,11 +24,11 @@
 //! The observer reads filesystem blocks of 4 KiB from `fs_offset` on the disk. A write that
 //! starts inside a block says that part as a `partial_block` gap and hands on the blocks after
 //! it, never shifted to another block; the observer says a part past the last whole block the
-//! same way. A write of zeroes or a discard is handed to it as the zeros that land, up to
+//! same way. A write of zeroes or a discard is handed to it as the zeros that landed, up to
 //! `zeroes_read_max` bytes, and as a `zeroes_unread` gap past that.
 //!
-//! Every function takes `mutex`: libkrun's worker thread calls `before` and `written`, the
-//! helper's control thread `takeMoment`, `flushDisk` and `unpause`.
+//! Every function takes `mutex`: libkrun's worker thread calls `before`, `written` and `done`,
+//! the helper's control thread `takeMoment`, `flushDisk` and `unpause`.
 
 const std = @import("std");
 const daemon = @import("helper_daemon");
@@ -58,24 +61,11 @@ pub const Stats = struct {
     outside_fs: u64 = 0,
     /// Writes of zeroes or discards too large to read block by block.
     zeroes_unread: u64 = 0,
-    /// Moments that waited for a change to land, and those that failed when made.
-    moments_deferred: u64 = 0,
-    moment_failures: u64 = 0,
+    /// Changes libkrun said failed after `before` let them through.
+    failed_after: u64 = 0,
+    /// Moments that waited for a change in flight.
+    moments_waited: u64 = 0,
 };
-
-/// Where a moment asked for stands.
-pub const MomentState = enum {
-    /// Made: the next `flushDisk` takes it.
-    taken,
-    /// A change may still be landing: made at the disk's next hook call.
-    deferred,
-};
-
-/// A moment made late that failed.
-pub const MomentFailure = struct { id: u64, err: delta.Error };
-
-/// A change libkrun was let through, which may not have landed yet.
-const Landing = struct { len: u64, got: u64 = 0 };
 
 pub const Hook = struct {
     mutex: io.sys.Mutex = .{},
@@ -88,16 +78,16 @@ pub const Hook = struct {
     next_req_id: u64 = 1,
     /// A copy or a flush failed: the helper pauses the computer.
     paused_by_fault: bool = false,
-    landing: ?Landing = null,
-    /// A moment waiting for the change in flight to land.
-    deferred: ?u64 = null,
-    moment_failed: ?MomentFailure = null,
+    /// A change was let through and libkrun has not said it is done.
+    in_flight: bool = false,
+    /// Signalled when the change in flight is done.
+    settled: io.sys.Cond = .{},
     stats: Stats = .{},
 
     /// The hook libkrun is given. The `BlockHook` must stay at one address while the machine
     /// runs, and so must `self`.
     pub fn blockHook(self: *Hook) krun.BlockHook {
-        return .{ .ctx = self, .before = before, .written = written };
+        return .{ .ctx = self, .before = before, .written = written, .done = done };
     }
 
     fn of(ctx: *anyopaque) *Hook {
@@ -116,15 +106,13 @@ pub const Hook = struct {
         const self = of(ctx);
         self.mutex.lock();
         defer self.mutex.unlock();
-        // The disk's worker makes one change at a time: the last one has landed.
-        self.landed();
         switch (kind) {
             .write => self.stats.writes += 1,
             .write_zeroes => self.stats.zeroes += 1,
             .discard => self.stats.discards += 1,
         }
-        // A change of nothing changes nothing.
-        if (len == 0) return .proceed;
+        // A change of nothing changes nothing; libkrun still says when it is done.
+        if (len == 0) return self.letThrough(kind);
         const id = self.next_req_id;
         self.next_req_id += 1;
         const state = self.store.submit(id, deltaKind(kind), offset, len) catch |err| return self.refuse(id, err);
@@ -142,22 +130,26 @@ pub const Hook = struct {
         }
         // libkrun lands the change once this returns.
         self.store.forget(id);
-        self.landing = .{ .len = len };
+        return self.letThrough(kind);
+    }
+
+    /// The change goes on to the disk: in flight until `done`. A write's bytes are asked for
+    /// only while an observer reads them.
+    fn letThrough(self: *Hook, kind: krun.WriteKind) krun.HookVerdict {
+        self.in_flight = true;
         switch (kind) {
-            .write => {
+            .write => if (self.observer != null) {
                 self.stats.captures += 1;
                 return .capture;
             },
-            .write_zeroes, .discard => {
-                if (self.observer) |obs| self.zeroesLanding(obs, offset, len);
-                return .proceed;
-            },
+            .write_zeroes, .discard => {},
         }
+        return .proceed;
     }
 
-    /// Fails a change the store did not let through. Only a change past the disk's end leaves
-    /// the computer running: anything else is a copy or a flush that failed, and the store is
-    /// paused.
+    /// Fails a change the store did not let through: libkrun calls no `done` for it. Only a
+    /// change past the disk's end leaves the computer running: anything else is a copy or a
+    /// flush that failed, and the store is paused.
     fn refuse(self: *Hook, id: u64, err: delta.Error) krun.HookVerdict {
         self.store.forget(id);
         self.stats.failed += 1;
@@ -168,27 +160,31 @@ pub const Hook = struct {
         return .fail;
     }
 
-    /// The change in flight has landed: a moment waiting for it is made.
-    fn landed(self: *Hook) void {
-        self.landing = null;
-        const id = self.deferred orelse return;
-        self.deferred = null;
-        self.store.moment(id) catch |err| {
-            self.stats.moment_failures += 1;
-            self.moment_failed = .{ .id = id, .err = err };
-        };
-    }
-
+    /// Bytes of a captured write, on the disk already.
     fn written(ctx: *anyopaque, offset: u64, data: []const u8) void {
         const self = of(ctx);
         self.mutex.lock();
         defer self.mutex.unlock();
         self.stats.written_calls += 1;
         if (self.observer) |obs| self.observe(obs, offset, data);
-        if (self.landing) |*l| {
-            l.got += data.len;
-            if (l.got >= l.len) self.landed();
+    }
+
+    /// The change in flight is over. The zeros of a write of zeroes or a discard that succeeded
+    /// are what the disk now holds; one that failed changed what it changed, unknown, and the
+    /// observer reads on from the next change it sees. A write's bytes came through `written`.
+    fn done(ctx: *anyopaque, kind: krun.WriteKind, offset: u64, len: u64, ok: bool) void {
+        const self = of(ctx);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!ok) self.stats.failed_after += 1;
+        switch (kind) {
+            .write => {},
+            .write_zeroes, .discard => if (ok) {
+                if (self.observer) |obs| self.zeroesLanded(obs, offset, len);
+            },
         }
+        self.in_flight = false;
+        self.settled.broadcast();
     }
 
     /// Hands the observer the bytes that land at disk offset `offset`, by whole filesystem blocks.
@@ -222,9 +218,9 @@ pub const Hook = struct {
         obs.written(rel / block_size, bytes);
     }
 
-    /// A write of zeroes or a discard: what lands is zeros, handed to the observer as they will
-    /// read, in pieces that end on blocks.
-    fn zeroesLanding(self: *Hook, obs: *observer.Observer, offset: u64, len: u64) void {
+    /// A write of zeroes or a discard that landed: zeros, handed to the observer as they read, in
+    /// pieces that end on blocks.
+    fn zeroesLanded(self: *Hook, obs: *observer.Observer, offset: u64, len: u64) void {
         if (len > zeroes_read_max) {
             self.stats.zeroes_unread += 1;
             const block = if (offset >= self.fs_offset) (offset - self.fs_offset) / block_size else 0;
@@ -247,19 +243,15 @@ pub const Hook = struct {
 
     // --- The helper's control thread.
 
-    /// A checkpoint's moment, made between two hook calls: now when no change is landing, else
-    /// at the disk's next hook call. One moment waits at a time.
-    pub fn takeMoment(self: *Hook, id: u64) delta.Error!MomentState {
+    /// A checkpoint's moment, made between two changes: once the change in flight, if any, is
+    /// done. libkrun's worker makes the change it let through in one call to the disk and then
+    /// says so, so the wait lasts that call, landed or failed.
+    pub fn takeMoment(self: *Hook, id: u64) delta.Error!void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (self.landing != null) {
-            if (self.deferred != null) return error.TooMany;
-            self.deferred = id;
-            self.stats.moments_deferred += 1;
-            return .deferred;
-        }
+        if (self.in_flight) self.stats.moments_waited += 1;
+        while (self.in_flight) self.settled.wait(&self.mutex);
         try self.store.moment(id);
-        return .taken;
     }
 
     /// `F_FULLFSYNC` of `disk.raw`: the moments it takes, copied into `out`. A flush that fails

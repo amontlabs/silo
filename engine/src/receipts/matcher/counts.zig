@@ -38,11 +38,17 @@ pub const CountInfo = struct {
 /// A run of numbers a ring lost: [from, from + len).
 pub const Gap = struct { count: Count, ring: types.Ring, from: Number, len: Number };
 
+/// A transaction of the disk the disk source could not give whole: what the disk shows from it
+/// on, in its count, is not known.
+pub const DiskGap = struct { count: Count, commit: types.Tid };
+
 pub const Counts = struct {
     infos: [limits.counts]CountInfo = undefined,
     len: u32 = 0,
     gaps: [limits.gaps]Gap = undefined,
     gap_len: u32 = 0,
+    disk_gaps: [limits.gaps]DiskGap = undefined,
+    disk_gap_len: u32 = 0,
     moments: [limits.moments]Moment = undefined,
     moment_len: u32 = 0,
 
@@ -82,6 +88,39 @@ pub const Counts = struct {
         if (self.gap_len == limits.gaps) return error.TooMany;
         self.gaps[self.gap_len] = .{ .count = c, .ring = ring, .from = from, .len = len };
         self.gap_len += 1;
+    }
+
+    /// The disk source lost transaction `commit` of count `c`, or part of it.
+    pub fn diskLost(self: *Counts, c: Count, commit: types.Tid) Error!void {
+        if (c >= self.len) return error.UnknownCount;
+        for (self.disk_gaps[0..self.disk_gap_len]) |*g| {
+            if (g.count != c) continue;
+            // One gap per count, at its earliest commit: what follows it is unknown already.
+            if (commit < g.commit) g.commit = commit;
+            return;
+        }
+        if (self.disk_gap_len == limits.gaps) return error.TooMany;
+        self.disk_gaps[self.disk_gap_len] = .{ .count = c, .commit = commit };
+        self.disk_gap_len += 1;
+    }
+
+    /// Whether the disk source lost a transaction of `c` up to `commit`: what the disk shows at
+    /// `commit` is not known. A count restored or forked from a moment inherits its parent's
+    /// disk at the moment's commit, and so a gap of the parent up to it.
+    pub fn diskGapUpTo(self: *const Counts, c: Count, commit: types.Tid) bool {
+        var cur = c;
+        var upto = commit;
+        var steps: u32 = 0;
+        while (steps < limits.counts) : (steps += 1) {
+            for (self.disk_gaps[0..self.disk_gap_len]) |g| {
+                if (g.count == cur and g.commit <= upto) return true;
+            }
+            if (cur >= self.len) return false;
+            const p = self.infos[cur].parent orelse return false;
+            cur = p.count;
+            upto = p.commit;
+        }
+        return false;
     }
 
     /// Every report numbered below `through` in `c` has left the ring.

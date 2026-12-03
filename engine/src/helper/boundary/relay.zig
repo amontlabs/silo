@@ -1193,19 +1193,20 @@ fn bestEffort(result: net.Error!void) void {
     std.mem.doNotOptimizeAway(sent);
 }
 
-/// Writes the facts a decoder reads of a model call to the record, one line each.
-const RecordSink = struct {
+/// Writes the facts a decoder reads of a model call to the record, one line each, whole: escaped
+/// for JSON, a line of `model.line_max` bytes takes at most twice as many.
+pub const RecordSink = struct {
     record: *rec.Record,
     conn: u64,
     request: u64,
 
     fn line(ctx: *anyopaque, side: model.Side, text: []const u8) void {
         const s: *RecordSink = @ptrCast(@alignCast(ctx));
-        var esc_buf: [1400]u8 = undefined;
+        var esc_buf: [2 * model.line_max]u8 = undefined;
         s.record.write("\"kind\":\"model\",\"id\":{d},\"request\":{d},\"side\":\"{t}\",\"fact\":\"{s}\"", .{ s.conn, s.request, side, rec.esc(&esc_buf, text) });
     }
 
-    fn sink(s: *RecordSink) model.Sink {
+    pub fn sink(s: *RecordSink) model.Sink {
         return .{ .ctx = s, .line = line };
     }
 };

@@ -238,6 +238,17 @@ pub const Record = struct {
     passed_over_before: u64,
 };
 
+/// What `finishCount` found no record will say, in one ring.
+pub const Loss = struct {
+    /// Records lost, at least: each slot that may have held one counts as one.
+    records: u64 = 0,
+    /// At least one more was lost: a drop count reached its limit.
+    more: bool = false,
+    /// Of `records`, the slots reserved and never committed, and the drops the head counted.
+    reserved: u64 = 0,
+    head_drops: u32 = 0,
+};
+
 /// What the reader passed over or counted, for the helper's own counters.
 pub const Stats = struct {
     records: u64 = 0,
@@ -581,6 +592,70 @@ pub const Reader = struct {
         if (own_more) r.stats.gaps_more += 1;
         if (stale) r.stats.stale += 1;
         sink.record(sink.ctx, &record);
+    }
+
+    /// Ends the reading of every record reserved so far, while every vCPU is stopped, before a
+    /// restore or a fork changes the generation: reads every committed record of both rings and
+    /// hands it to `sink`, then counts as lost, by ring, what no record will ever say now:
+    ///
+    /// - a record read whose pieces never all came, with the drops its header carried;
+    /// - the slots the kernel reserved (its head is past them) and never committed;
+    /// - the slots passed over, and the drops of headers passed over, not handed on yet;
+    /// - the drops the kernel counted in its head for a next record that will not come
+    ///   (`SILO_F_DROPS_MORE` when they reached their limit).
+    ///
+    /// The cursor moves to the head and the head's drops are cleared, so that no later record
+    /// says them again: a second call counts nothing twice. A slot counts as one record: a gap
+    /// may be wider than what was lost, never narrower.
+    pub fn finishCount(r: *Reader, region: Region, sink: Sink) [rings]Loss {
+        var out: [rings]Loss = .{ .{}, .{} };
+        var ri: usize = 0;
+        while (ri < rings) : (ri += 1) {
+            const ring: Ring = @fromBackingInt(@intCast(ri));
+            const nslots = r.layout.nslots[ri];
+            // Each read inspects up to a ring's worth of slots: two reach every committed one.
+            var rounds: usize = 0;
+            while (rounds < 2) : (rounds += 1) {
+                var used: usize = 0;
+                switch (r.read(region, ring, @intCast(nslots), &used, sink)) {
+                    .budget => continue,
+                    .empty, .pieces_pending => break,
+                }
+            }
+            var loss: Loss = .{};
+            if (r.staged[ri]) |*st| {
+                const gap = rd(u32, &st.rec, 12) & drops_max;
+                loss.records += 1 + gap;
+                if (rd(u16, &st.rec, 10) & f_drops_more != 0) loss.more = true;
+                r.cursor[ri] = st.seq + 1 + st.pieces;
+                r.staged[ri] = null;
+                r.stats.evicted += 1;
+                r.stats.evicted_slots += 1 + st.pieces;
+            }
+            loss.records += r.passed_over[ri] + r.carried_gap[ri];
+            if (r.carried_more[ri]) loss.more = true;
+            r.passed_over[ri] = 0;
+            r.carried_gap[ri] = 0;
+            r.carried_more[ri] = false;
+            r.stalls[ri] = 0;
+            const at = ring_ctl_off + ri * ring_ctl_size + head_off;
+            const head = loadAcquire(region, at);
+            const dist = ((head & seq_mask) -% (r.cursor[ri] & seq_mask)) & seq_mask;
+            // A head further on than the ring holds is the guest's forgery: at most a ring.
+            const reserved_slots = @min(dist, nslots);
+            loss.records += reserved_slots;
+            loss.reserved = reserved_slots;
+            r.cursor[ri] += reserved_slots;
+            const head_drops: u32 = @intCast((head >> 32) & drops_max);
+            loss.records += head_drops;
+            loss.head_drops = head_drops;
+            if (head_drops == drops_max) loss.more = true;
+            storeRelease(region, at, head & ~(@as(u64, drops_max) << 32));
+            r.stats.gaps += head_drops;
+            r.publish(region, ri);
+            out[ri] = loss;
+        }
+        return out;
     }
 
     /// Changes the host's generation in both rings' heads. Valid only while every vCPU is
@@ -1278,4 +1353,52 @@ test "with a budget of one, pinned slots committed late are let go and their hea
     try testing.expect(!seen.records[before].gap_more);
     // And nothing the reader still carries: the 5 went to this record.
     try testing.expectEqual(@as(u64, 0), reader.carried_gap[1]);
+}
+
+test "the end of a count counts every record no record will say: pieces missing, slots reserved, drops in the head" {
+    var buf: [data_off_min + 48 * 64]u8 align(8) = undefined;
+    makeRegion(&buf, 16, 32);
+    var p: Producer = .{ .region = &buf, .layout = try Layout.parse(&buf) };
+    var reader = try Reader.init(&buf);
+    var seen: Seen = .{};
+    // Ring 0: one record committed, then a header reserved with two pieces and never committed.
+    try testing.expect(p.emit(0, .fork, "", 1));
+    const head0 = p.head(0);
+    p.setHead(0, (head0 & ~seq_mask) | ((head0 & seq_mask) + 3));
+    // Ring 1: a record whose second piece never comes, with 2 drops in its header, then 5 drops
+    // the kernel counted in its head for a next record.
+    try testing.expect(p.emit(1, .create, "a name longer than forty-eight bytes, so in two pieces", 3));
+    const hdr_off: usize = @intCast(p.layout.data_off[1]);
+    wr(u32, &buf, hdr_off + 12, 2);
+    wr(u64, &buf, hdr_off + 2 * rec_size, 0);
+    const head1 = p.head(1);
+    p.setHead(1, (head1 & ~(@as(u64, drops_max) << 32)) | (@as(u64, 5) << 32));
+
+    const loss = reader.finishCount(&buf, seen.sink());
+    try testing.expectEqual(@as(usize, 1), seen.len);
+    try testing.expectEqual(@as(u64, 3), loss[0].records);
+    try testing.expectEqual(@as(u64, 3), loss[0].reserved);
+    try testing.expect(!loss[0].more);
+    // The record with its 2 drops, and the head's 5.
+    try testing.expectEqual(@as(u64, 1 + 2 + 5), loss[1].records);
+    try testing.expectEqual(@as(u32, 5), loss[1].head_drops);
+    try testing.expectEqual(@as(u64, 0), loss[1].reserved);
+    try testing.expectEqual(@as(u64, 4), reader.cursor[0]);
+    try testing.expectEqual(@as(u64, 3), reader.cursor[1]);
+    // The head keeps its sequence and loses its drops; the tail reaches it.
+    try testing.expectEqual(@as(u64, 0), (p.head(1) >> 32) & drops_max);
+    try testing.expectEqual(@as(u64, 3), p.head(1) & seq_mask);
+    try testing.expectEqual(@as(u64, 4), rd(u64, &buf, ring_ctl_off + tail_off));
+    // Nothing is counted twice.
+    const again = reader.finishCount(&buf, seen.sink());
+    try testing.expectEqual(@as(u64, 0), again[0].records);
+    try testing.expectEqual(@as(u64, 0), again[1].records);
+    // A head at its drops' limit says at least one more; one further than the ring is a forgery,
+    // counted as a ring's worth.
+    p.setHead(1, (p.head(1) & seq_mask) | (@as(u64, drops_max) << 32));
+    p.setHead(0, (p.head(0) & ~seq_mask) | ((p.head(0) & seq_mask) + 1000));
+    const forged = reader.finishCount(&buf, seen.sink());
+    try testing.expect(forged[1].more);
+    try testing.expectEqual(@as(u64, drops_max), forged[1].records);
+    try testing.expectEqual(@as(u64, 16), forged[0].reserved);
 }

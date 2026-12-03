@@ -161,6 +161,7 @@ pub const Syms = struct {
     krun_block_device_set_sync_mode: *const fn (handle: KrunBlockDevice, sync_mode: u32) callconv(.c) void,
     krun_block_device_set_write_hook: *const fn (handle: KrunBlockDevice, hook: ?*const anyopaque, user: ?*const anyopaque, err_out: *KrunError) callconv(.c) KrunResult,
     krun_block_device_set_written_hook: *const fn (handle: KrunBlockDevice, written: ?*const anyopaque, err_out: *KrunError) callconv(.c) KrunResult,
+    krun_block_device_set_done_hook: *const fn (handle: KrunBlockDevice, done: ?*const anyopaque, err_out: *KrunError) callconv(.c) KrunResult,
     krun_block_device_destroy: *const fn (handle: KrunBlockDevice) callconv(.c) void,
 
     krun_net_device_new_unixgram_fd: *const fn (id: KrunStr, fd: c_int, mac: KrunBytes, features: u32, flags: u32, err_out: *KrunError) callconv(.c) KrunNetDevice,
@@ -408,7 +409,14 @@ pub const BlockHook = struct {
     /// The bytes of a write `before` answered `capture` to, once they landed, in pieces of at
     /// most 1 MiB (patch 0016). `data` lives only during the call.
     written: ?*const fn (ctx: *anyopaque, offset: u64, data: []const u8) void = null,
+    /// Once a change `before` answered `proceed` or `capture` to is done with the disk, landed
+    /// (`ok`) or failed, after its last `written` (patch 0024). Never for a change it failed or
+    /// whose discard it dropped.
+    done: ?*const fn (ctx: *anyopaque, kind: WriteKind, offset: u64, len: u64, ok: bool) void = null,
 };
+
+/// The C type of libkrun's done hook (patch 0024).
+pub const CDoneHook = fn (user: ?*const anyopaque, kind: u32, offset: u64, len: u64, ok: bool) callconv(.c) void;
 
 /// libkrun's write hook. A kind it does not know, a verdict that does not fit the kind, or a
 /// capture with nothing to take the bytes fails the request: the disk is left unchanged.
@@ -445,6 +453,26 @@ fn writtenTrampoline(user: ?*const anyopaque, offset: u64, data: ?[*]const u8, l
     if (n == 0) return written(hook.ctx, offset, &.{});
     const bytes = data orelse return;
     written(hook.ctx, offset, bytes[0..n]);
+}
+
+/// libkrun's done hook. A kind the write hook never lets through cannot be done: it is not
+/// handed on.
+fn doneTrampoline(user: ?*const anyopaque, kind: u32, offset: u64, len: u64, ok: bool) callconv(.c) void {
+    const raw = user orelse return;
+    const hook: *const BlockHook = @ptrCast(@alignCast(raw));
+    const done = hook.done orelse return;
+    const k: WriteKind = switch (kind) {
+        0 => .write,
+        1 => .write_zeroes,
+        2 => .discard,
+        else => return,
+    };
+    done(hook.ctx, k, offset, len, ok);
+}
+
+comptime {
+    const want: *const CDoneHook = &doneTrampoline;
+    _ = want;
 }
 
 // The machine.
@@ -605,6 +633,10 @@ pub const Vm = struct {
                 if (hook.written != null) {
                     const w = s.krun_block_device_set_written_hook(dev, &writtenTrampoline, &err);
                     try lib.check(w, &err, "krun_block_device_set_written_hook", diag);
+                }
+                if (hook.done != null) {
+                    const d = s.krun_block_device_set_done_hook(dev, &doneTrampoline, &err);
+                    try lib.check(d, &err, "krun_block_device_set_done_hook", diag);
                 }
             }
             s.krun_mmio_device_manager_add(manager, dev);
@@ -809,6 +841,7 @@ const Mock = struct {
     var disks: usize = 0;
     var write_hook: ?*const anyopaque = null;
     var written_hook: ?*const anyopaque = null;
+    var done_hook: ?*const anyopaque = null;
     var hook_user: ?*const anyopaque = null;
     var ports: u32 = 0;
     var net_features: u32 = 0;
@@ -844,6 +877,7 @@ const Mock = struct {
         disks = 0;
         write_hook = null;
         written_hook = null;
+        done_hook = null;
         hook_user = null;
         ports = 0;
         net_features = 0;
@@ -988,6 +1022,11 @@ const Mock = struct {
         _ = d;
         written_hook = written;
         return if (failing("krun_block_device_set_written_hook", err_out)) fail_result else result_success;
+    }
+    fn block_done_hook(d: KrunBlockDevice, done: ?*const anyopaque, err_out: *KrunError) callconv(.c) KrunResult {
+        _ = d;
+        done_hook = done;
+        return if (failing("krun_block_device_set_done_hook", err_out)) fail_result else result_success;
     }
     fn net_new(id: KrunStr, fd: c_int, mac: KrunBytes, features: u32, flags: u32, err_out: *KrunError) callconv(.c) KrunNetDevice {
         _ = id;
@@ -1141,6 +1180,7 @@ const Mock = struct {
         .krun_block_device_set_sync_mode = block_sync,
         .krun_block_device_set_write_hook = block_write_hook,
         .krun_block_device_set_written_hook = block_written_hook,
+        .krun_block_device_set_done_hook = block_done_hook,
         .krun_block_device_destroy = destroy,
         .krun_net_device_new_unixgram_fd = net_new,
         .krun_net_device_destroy = destroy,
@@ -1189,6 +1229,9 @@ const HookLog = struct {
     pieces: usize = 0,
     next_offset: u64 = 0,
     in_order: bool = true,
+    done_kinds: [4]?WriteKind = @splat(null),
+    done_ok: [4]bool = @splat(false),
+    dones: usize = 0,
 
     fn before(ctx: *anyopaque, kind: WriteKind, offset: u64, len: u64) HookVerdict {
         _ = offset;
@@ -1206,6 +1249,17 @@ const HookLog = struct {
         seen.got_len += data.len;
         seen.next_offset = offset + data.len;
         seen.pieces += 1;
+    }
+
+    fn done(ctx: *anyopaque, kind: WriteKind, offset: u64, len: u64, ok: bool) void {
+        _ = offset;
+        _ = len;
+        const seen: *HookLog = @ptrCast(@alignCast(ctx));
+        if (seen.dones < seen.done_kinds.len) {
+            seen.done_kinds[seen.dones] = kind;
+            seen.done_ok[seen.dones] = ok;
+        }
+        seen.dones += 1;
     }
 };
 
@@ -1273,7 +1327,7 @@ const Fixture = struct {
 
     fn init(f: *Fixture) !void {
         f.* = .{};
-        f.hook = .{ .ctx = &f.seen, .before = HookLog.before, .written = HookLog.written };
+        f.hook = .{ .ctx = &f.seen, .before = HookLog.before, .written = HookLog.written, .done = HookLog.done };
         f.disks = .{
             .{ .id = "root", .path = "/d/root.raw", .hook = &f.hook },
             .{ .id = "seed", .path = "/d/seed.iso", .read_only = true, .sync_mode = sync_mode_none },
@@ -1322,7 +1376,7 @@ test "a machine with every device builds, runs until its event loop fails, and f
     try testing.expectEqual(2, Mock.disks);
     try testing.expectEqual([2]bool{ false, true }, Mock.read_only[0..2].*);
     try testing.expectEqual([2]u32{ sync_mode_full, sync_mode_none }, Mock.sync_modes[0..2].*);
-    try testing.expect(Mock.write_hook != null and Mock.written_hook != null);
+    try testing.expect(Mock.write_hook != null and Mock.written_hook != null and Mock.done_hook != null);
     try testing.expectEqual(@as(?*const anyopaque, &f.hook), Mock.hook_user);
     try testing.expectEqual(2, Mock.ports);
     try testing.expectEqual(silo_net_features, Mock.net_features);
@@ -1428,11 +1482,11 @@ test "every call that fails leaves nothing behind: no handle, no error, no descr
     const steps = [_][]const u8{
         "krun_console_builder_add_default_console", "krun_console_builder_build",
         "krun_block_device_new",                    "krun_block_device_set_write_hook",
-        "krun_block_device_set_written_hook",       "krun_vsock_device_new",
-        "krun_balloon_device_new",                  "krun_rng_device_new",
-        "krun_payload_load_external",               "krun_net_device_new_unixgram_fd",
-        "krun_vmm_builder_vcpus",                   "krun_vmm_builder_ram_mib",
-        "krun_vmm_builder_build",
+        "krun_block_device_set_written_hook",       "krun_block_device_set_done_hook",
+        "krun_vsock_device_new",                    "krun_balloon_device_new",
+        "krun_rng_device_new",                      "krun_payload_load_external",
+        "krun_net_device_new_unixgram_fd",          "krun_vmm_builder_vcpus",
+        "krun_vmm_builder_ram_mib",                 "krun_vmm_builder_build",
     };
     for (steps) |step| {
         Mock.reset();
@@ -1602,6 +1656,40 @@ test "the bytes of a captured write reach the hook piece by piece, each of at mo
     writtenTrampoline(null, base, piece.ptr, 512);
     writtenTrampoline(&hook, base, null, 512);
     try testing.expectEqual(3, seen.pieces);
+}
+
+test "a change's end reaches the hook with its kind and outcome, and a kind no hook lets through does not" {
+    var seen: HookLog = .{};
+    var hook: BlockHook = .{ .ctx = &seen, .before = HookLog.before, .written = HookLog.written, .done = HookLog.done };
+    doneTrampoline(&hook, 0, 4096, 512, true);
+    doneTrampoline(&hook, 1, 0, 1 << 20, false);
+    doneTrampoline(&hook, 2, 8192, 4096, true);
+    try testing.expectEqual(3, seen.dones);
+    try testing.expectEqual([4]?WriteKind{ .write, .write_zeroes, .discard, null }, seen.done_kinds);
+    try testing.expectEqual([4]bool{ true, false, true, false }, seen.done_ok);
+    // An unknown kind, no user, or no done hook: nothing reaches it.
+    doneTrampoline(&hook, 3, 0, 512, true);
+    doneTrampoline(null, 0, 0, 512, true);
+    hook.done = null;
+    doneTrampoline(&hook, 0, 0, 512, true);
+    try testing.expectEqual(3, seen.dones);
+}
+
+test "a disk whose hook has no done hook sets none" {
+    Mock.reset();
+    var lib = Lib.fromTable(Mock.table);
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.hook.done = null;
+    const cfg = f.config();
+    var vm = try Vm.build(&lib, &cfg, null);
+    try testing.expect(Mock.written_hook != null);
+    try testing.expect(Mock.done_hook == null);
+    vm.deinit();
+    try testing.expectEqual(0, Mock.live());
+    try testing.expectEqual(0, Mock.bad_frees);
+    try lib.close();
 }
 
 test "a handle outlives the machine it was taken from, and is freed once, by its own deinit" {

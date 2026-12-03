@@ -10,8 +10,9 @@
 //!   fact: both have lines named alike (`previous_reply=`, `conversation=`).
 //! - `finishRequest` fails closed: every reason a request could not be read is `Unreadable`, and
 //!   the boundary refuses to send it.
-//! - `accountOf` reads the ChatGPT account a sign-in's access token names: Codex renews the token,
-//!   and the account in it stays (`foreign-credential-on-a-secret-host`, 25 November 2026).
+//! - `accountOf` reads the ChatGPT account a sign-in's access token names, on OpenAI's hosts
+//!   only and from a token written strictly: Codex renews the token, and the account in it stays
+//!   (`foreign-credential-on-a-secret-host`, 25 November 2026).
 
 const std = @import("std");
 const dec = @import("decoders");
@@ -21,9 +22,10 @@ const model = boundary.model;
 const facts = dec.facts;
 const walk = dec.walk;
 
-/// Bytes a fact or an account line is written into. `shown.zig` says the longest line takes about
-/// 1.6 KB; one that does not fit is written as `facts.asText`'s notice, never cut.
-pub const line_max = 2048;
+/// Bytes a fact or an account line is written into, the longest line the boundary's sink takes
+/// whole. A tool call at the decoders' longest texts, each character escaped, fits; a line that
+/// does not is written as `facts.asText`'s notice, never cut.
+pub const line_max = model.line_max;
 /// What starts a line of the program's account.
 pub const account_prefix = "program.";
 
@@ -58,7 +60,10 @@ pub const Adapter = struct {
         return .{ .ptr = reader, .vtable = &Reader.vtable };
     }
 
-    fn accountOf(_: *anyopaque, _: []const u8, credential: []const u8) ?[]const u8 {
+    fn accountOf(_: *anyopaque, host: []const u8, credential: []const u8) ?[]const u8 {
+        // A ChatGPT sign-in's token is sent to OpenAI's hosts alone: on any other host a token
+        // that reads as one names no sign-in of this computer.
+        if (!isOpenAiHost(host)) return null;
         return chatgptAccount(credential, &account_buf);
     }
 };
@@ -260,45 +265,164 @@ const ClaimReader = struct {
     }
 };
 
-/// The token a credential carries: after `Bearer `, or the whole value.
+/// The token a credential carries: the whole value, or what follows `Bearer ` (one space, the
+/// scheme in any case). The relay hands the value trimmed; any other space is in no token.
 fn tokenOf(credential: []const u8) []const u8 {
-    const trimmed = std.mem.trim(u8, credential, " \t");
-    const sp = std.mem.findScalar(u8, trimmed, ' ') orelse return trimmed;
-    if (!std.ascii.eqlIgnoreCase(trimmed[0..sp], "bearer")) return trimmed;
-    return std.mem.trim(u8, trimmed[sp + 1 ..], " \t");
+    const scheme = "bearer ";
+    if (credential.len > scheme.len and std.ascii.eqlIgnoreCase(credential[0..scheme.len], scheme)) return credential[scheme.len..];
+    return credential;
+}
+
+/// Whether `host` is one of OpenAI's, where a ChatGPT sign-in's token goes: `openai.com`,
+/// `chatgpt.com` and the names under them, in any case, with or without the final dot.
+pub fn isOpenAiHost(host: []const u8) bool {
+    const h = if (std.mem.endsWith(u8, host, ".")) host[0 .. host.len - 1] else host;
+    for ([_][]const u8{ "openai.com", "chatgpt.com" }) |domain| {
+        if (std.ascii.eqlIgnoreCase(h, domain)) return true;
+        if (h.len > domain.len + 1 and h[h.len - domain.len - 1] == '.' and std.ascii.eqlIgnoreCase(h[h.len - domain.len ..], domain)) return true;
+    }
+    return false;
+}
+
+/// The value of base64url character `c`, or null for any other byte.
+fn b64Value(c: u8) ?u8 {
+    return switch (c) {
+        'A'...'Z' => c - 'A',
+        'a'...'z' => c - 'a' + 26,
+        '0'...'9' => c - '0' + 52,
+        '-' => 62,
+        '_' => 63,
+        else => null,
+    };
+}
+
+/// Whether `seg` is base64url as a JWT writes it, with one way only to write its bytes: not
+/// empty, only `A-Z a-z 0-9 - _`, no padding, a length that ends no byte in the middle of a
+/// character, and the bits past the last byte zero.
+pub fn canonicalB64(seg: []const u8) bool {
+    if (seg.len == 0 or seg.len % 4 == 1) return false;
+    for (seg) |c| {
+        if (b64Value(c) == null) return false;
+    }
+    const last = b64Value(seg[seg.len - 1]) orelse return false;
+    return switch (seg.len % 4) {
+        2 => last & 0x0f == 0,
+        3 => last & 0x03 == 0,
+        else => true,
+    };
+}
+
+/// Decodes a canonical base64url segment into `buf`.
+fn decodeSegment(seg: []const u8, buf: []u8) ?[]const u8 {
+    if (!canonicalB64(seg)) return null;
+    const b64 = std.base64.url_safe_no_pad.Decoder;
+    const size = b64.calcSizeForSlice(seg) catch |err| switch (err) {
+        error.InvalidCharacter, error.InvalidPadding, error.NoSpaceLeft => return null,
+    };
+    if (size > buf.len) return null;
+    b64.decode(buf[0..size], seg) catch |err| switch (err) {
+        error.InvalidCharacter, error.InvalidPadding, error.NoSpaceLeft => return null,
+    };
+    return buf[0..size];
+}
+
+const HeaderKey = enum { unknown, alg };
+
+/// Reads the one `alg` a token's header names, as `ClaimReader` reads the account.
+const HeaderReader = struct {
+    w: Walker = undefined,
+    alg: [32]u8 = undefined,
+    len: usize = 0,
+    taking: bool = false,
+    found: u32 = 0,
+    refused: bool = false,
+
+    const Walker = walk.Walker(HeaderKey, HeaderReader);
+
+    pub fn value(self: *HeaderReader, w: *Walker, v: walk.Value) void {
+        if (!walk.is(HeaderKey, w.path(), &.{.alg})) return;
+        if (w.depth != 1) {
+            if (v.carries()) self.refused = true;
+            return;
+        }
+        switch (v) {
+            .string => |piece| {
+                if (!self.taking) {
+                    self.taking = true;
+                    self.found += 1;
+                    self.len = 0;
+                }
+                if (piece.bytes.len > self.alg.len - self.len) {
+                    self.refused = true;
+                } else {
+                    @memcpy(self.alg[self.len..][0..piece.bytes.len], piece.bytes);
+                    self.len += piece.bytes.len;
+                }
+                if (piece.last) self.taking = false;
+            },
+            .begin, .number, .bool, .null => self.refused = true,
+            .end => {},
+        }
+    }
+
+    pub fn raw(_: *HeaderReader, _: []const u8) void {}
+
+    pub fn twice(self: *HeaderReader, key: HeaderKey) void {
+        switch (key) {
+            .unknown => {},
+            .alg => self.refused = true,
+        }
+    }
+};
+
+/// Whether a token's header names one signing algorithm, and not `none`.
+fn signedHeader(json_text: []const u8) bool {
+    var h: HeaderReader = .{};
+    h.w = HeaderReader.Walker.init(&h);
+    h.w.feed(json_text) catch |err| switch (err) {
+        error.Syntax, error.TooDeep, error.NumberTooLong => return false,
+    };
+    h.w.finish() catch |err| switch (err) {
+        error.Syntax, error.TooDeep, error.NumberTooLong => return false,
+    };
+    if (h.refused or h.found != 1 or h.taking or h.len == 0 or h.w.loneHalves() > 0) return false;
+    return !std.ascii.eqlIgnoreCase(h.alg[0..h.len], "none");
 }
 
 /// The ChatGPT account id an access token (a JWT) names, copied into `out`; null when the
 /// credential is no such token, names none, or names one in a way two readers could read apart.
-/// The signature is not checked: a token made up inside the computer is refused by OpenAI, and a
-/// real token of another account names that account.
+///
+/// The token is read strictly: three segments of canonical base64url, a header that names a
+/// signing algorithm other than `none`, and a payload of valid UTF-8 JSON with no UTF-16 half
+/// alone. Its signature is not checked here, and need not be for what this answer decides,
+/// which is only whether a request may carry the token to OpenAI's hosts: OpenAI checks it. A
+/// token made up or changed inside the computer to name this computer's account fails there
+/// (401) and carries nothing out, and a real token of another account carries that account's
+/// id, signed, which matches no sign-in of this computer and is refused at the boundary.
 pub fn chatgptAccount(credential: []const u8, out: *[account_max]u8) ?[]const u8 {
     const token = tokenOf(credential);
     if (token.len == 0 or token.len > token_max) return null;
+    if (std.mem.count(u8, token, ".") != 2) return null;
     var parts = std.mem.splitScalar(u8, token, '.');
-    _ = parts.next() orelse return null;
-    const payload_padded = parts.next() orelse return null;
-    _ = parts.next() orelse return null;
-    if (parts.next() != null) return null;
-    const payload = std.mem.trimEnd(u8, payload_padded, "=");
-    const b64 = std.base64.url_safe_no_pad.Decoder;
-    const size = b64.calcSizeForSlice(payload) catch |err| switch (err) {
-        error.InvalidCharacter, error.InvalidPadding, error.NoSpaceLeft => return null,
-    };
+    const header_seg = parts.next() orelse return null;
+    const payload_seg = parts.next() orelse return null;
+    const signature_seg = parts.next() orelse return null;
+    if (!canonicalB64(signature_seg)) return null;
     var json_buf: [token_max]u8 = undefined;
-    if (size > json_buf.len) return null;
-    b64.decode(json_buf[0..size], payload) catch |err| switch (err) {
-        error.InvalidCharacter, error.InvalidPadding, error.NoSpaceLeft => return null,
-    };
+    const header = decodeSegment(header_seg, &json_buf) orelse return null;
+    if (!std.unicode.utf8ValidateSlice(header) or !signedHeader(header)) return null;
+    const payload = decodeSegment(payload_seg, &json_buf) orelse return null;
+    if (!std.unicode.utf8ValidateSlice(payload)) return null;
     var claims: ClaimReader = .{};
     claims.w = ClaimReader.Walker.init(&claims);
-    claims.w.feed(json_buf[0..size]) catch |err| switch (err) {
+    claims.w.feed(payload) catch |err| switch (err) {
         error.Syntax, error.TooDeep, error.NumberTooLong => return null,
     };
     claims.w.finish() catch |err| switch (err) {
         error.Syntax, error.TooDeep, error.NumberTooLong => return null,
     };
     if (claims.refused or claims.found != 1 or claims.taking or claims.len == 0) return null;
+    if (claims.w.loneHalves() > 0) return null;
     @memcpy(out[0..claims.len], claims.id[0..claims.len]);
     return out[0..claims.len];
 }
@@ -547,15 +671,23 @@ test "a fact with control characters is written escaped, and never too long for 
     try testing.expect(sink_lines.has("request program.(an account too long to write)\n"));
 }
 
-/// A token `{"alg":"none"}.<payload>.sig`, base64url without padding.
-fn makeToken(buf: []u8, payload: []const u8) []const u8 {
+/// A token `<header>.<payload>.<signature>`, each segment base64url without padding.
+fn makeTokenWith(buf: []u8, header: []const u8, payload: []const u8, signature: []const u8) []const u8 {
     const enc = std.base64.url_safe_no_pad.Encoder;
-    const head = "eyJhbGciOiJub25lIn0.";
-    @memcpy(buf[0..head.len], head);
-    const body = enc.encode(buf[head.len..], payload);
-    const end = head.len + body.len;
-    @memcpy(buf[end..][0..4], ".sig");
-    return buf[0 .. end + 4];
+    var at: usize = 0;
+    for ([_][]const u8{ header, payload, signature }, 0..) |part, i| {
+        if (i > 0) {
+            buf[at] = '.';
+            at += 1;
+        }
+        at += enc.encode(buf[at..], part).len;
+    }
+    return buf[0..at];
+}
+
+/// A token signed with RS256, whose signature is not checked here.
+fn makeToken(buf: []u8, payload: []const u8) []const u8 {
+    return makeTokenWith(buf, "{\"alg\":\"RS256\",\"typ\":\"JWT\"}", payload, "signature-bytes");
 }
 
 test "a sign-in's renewed token names the same account, and another account's does not" {
@@ -608,4 +740,105 @@ test "a credential that names no account, or names one doubtfully, names none" {
     long[10] = '.';
     long[20] = '.';
     try testing.expectEqual(@as(?[]const u8, null), d.accountOf("api.openai.com", &long));
+}
+
+test "a token is read only on OpenAI's hosts, and only when written strictly" {
+    var adapter = Adapter.init(testing.allocator);
+    const d = adapter.decoders();
+    const claim = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct-1\"}}";
+    var b: [1024]u8 = undefined;
+    const good = makeToken(&b, claim);
+    for ([_][]const u8{ "chatgpt.com", "api.openai.com", "API.OpenAI.com.", "ab.chatgpt.com" }) |host| {
+        try testing.expectEqualStrings("acct-1", d.accountOf(host, good) orelse return error.TestUnexpectedResult);
+    }
+    for ([_][]const u8{ "api.anthropic.com", "evilopenai.com", "openai.com.evil.net", "chatgpt.co", "", "." }) |host| {
+        try testing.expectEqual(@as(?[]const u8, null), d.accountOf(host, good));
+    }
+    var c: [1024]u8 = undefined;
+    const refused = [_][]const u8{
+        // alg none, in any case, or missing, empty, twice, not a string.
+        makeTokenWith(&c, "{\"alg\":\"none\"}", claim, "s"),
+    };
+    for (refused) |t| try testing.expectEqual(@as(?[]const u8, null), d.accountOf("chatgpt.com", t));
+    const headers = [_][]const u8{
+        "{\"alg\":\"NoNe\"}",
+        "{\"typ\":\"JWT\"}",
+        "{\"alg\":\"\"}",
+        "{\"alg\":\"RS256\",\"alg\":\"none\"}",
+        "{\"alg\":7}",
+        "{\"x\":{\"alg\":\"RS256\"}}",
+        "{\"alg\":\"RS\\ud800\"}",
+        "not json",
+    };
+    for (headers) |h| {
+        var hb: [1024]u8 = undefined;
+        try testing.expectEqual(@as(?[]const u8, null), d.accountOf("chatgpt.com", makeTokenWith(&hb, h, claim, "sig")));
+    }
+    // A payload with bytes that are not UTF-8, or a UTF-16 half alone.
+    const payloads = [_][]const u8{
+        "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct-\xff\"}}",
+        "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct-1\"},\"x\":\"\\ud800\"}",
+    };
+    for (payloads) |p| {
+        var pb: [1024]u8 = undefined;
+        try testing.expectEqual(@as(?[]const u8, null), d.accountOf("chatgpt.com", makeToken(&pb, p)));
+    }
+    // Segments not written one way only: an empty signature, padding, a stray character,
+    // whitespace, a length no bytes give, bits past the last byte, a fourth segment.
+    var e: [1024]u8 = undefined;
+    const empty_sig = makeTokenWith(&e, "{\"alg\":\"RS256\"}", claim, "");
+    try testing.expectEqual(@as(?[]const u8, null), d.accountOf("chatgpt.com", empty_sig));
+    var forms: [6][1100]u8 = undefined;
+    const variants = [_][]const u8{ "=", "==", " ", "!", "A", ".sig" };
+    for (variants, &forms) |v, *f| {
+        @memcpy(f[0..good.len], good);
+        @memcpy(f[good.len..][0..v.len], v);
+        try testing.expectEqual(@as(?[]const u8, null), d.accountOf("chatgpt.com", f[0 .. good.len + v.len]));
+    }
+    try testing.expect(canonicalB64("AA"));
+    try testing.expect(!canonicalB64("AB"));
+    try testing.expect(canonicalB64("AAA"));
+    try testing.expect(!canonicalB64("AAB"));
+    try testing.expect(!canonicalB64("AAAAA"));
+    try testing.expect(!canonicalB64("AA=="));
+}
+
+test "a line at the sink's longest, of characters and backslashes, reaches the record whole and valid" {
+    var fds: [2]std.c.fd_t = undefined;
+    if (std.c.pipe(&fds) != 0) return error.Pipe;
+    defer _ = std.c.close(fds[0]);
+    var record: boundary.record.Record = .{ .fd = fds[1], .gpa = testing.allocator, .computer = "c1" };
+    var rs: boundary.relay.RecordSink = .{ .record = &record, .conn = 1, .request = 2 };
+    var ls: LineSink = .{ .sink = rs.sink(), .side = .request };
+    // 500 backslashes, each written `\\` on the line and `\\\\` in the record, and 500 "é".
+    var text: [1500]u8 = undefined;
+    @memset(text[0..500], '\\');
+    for (0..500) |i| @memcpy(text[500 + 2 * i ..][0..2], "é");
+    ls.fact(.{ .model_asked = &text });
+    _ = std.c.close(fds[1]);
+    var got: [8192]u8 = undefined;
+    var n: usize = 0;
+    while (n < got.len) {
+        const rc = std.c.read(fds[0], got[n..].ptr, got.len - n);
+        if (rc <= 0) break;
+        n += @intCast(rc);
+    }
+    const line = got[0..n];
+    try testing.expect(std.unicode.utf8ValidateSlice(line));
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, line, .{});
+    defer parsed.deinit();
+    const fact = switch (parsed.value) {
+        .object => |o| o.get("fact") orelse return error.TestUnexpectedResult,
+        else => return error.TestUnexpectedResult,
+    };
+    var want: [2100]u8 = undefined;
+    const prefix = "model_asked=";
+    @memcpy(want[0..prefix.len], prefix);
+    @memset(want[prefix.len..][0..1000], '\\');
+    @memcpy(want[prefix.len + 1000 ..][0..1000], text[500..]);
+    switch (fact) {
+        .string => |s| try testing.expectEqualStrings(want[0 .. prefix.len + 2000], s),
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expect(prefix.len + 2000 <= line_max);
 }

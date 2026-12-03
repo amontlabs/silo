@@ -15,6 +15,8 @@ const gpa = testing.allocator;
 
 const proc = 0;
 const file = 1;
+/// The root disk's block devices: the filesystem's (7) and the whole disk's.
+const root_devs = [_]u32{ 7, 0x0fe0_0001 };
 
 /// One record as the kernel fills `struct silo_rec`, before it is put in a slot.
 const Rec = struct {
@@ -148,7 +150,7 @@ const Rig = struct {
         r.k = try Kernel.init();
         errdefer r.k.deinit();
         r.reader = try ring_drain.Reader.init(r.k.region());
-        r.b = try rm.Bridge.init(r.m, 100);
+        r.b = try rm.Bridge.init(r.m, 100, .{ .devs = &root_devs, .bytes = 1 << 40 });
     }
 
     fn deinit(r: *Rig) void {
@@ -592,16 +594,24 @@ fn fileFact(op: types.FileOp, ino: u64, block: u64) types.FileFact {
     return f;
 }
 
-test "the observer's facts go in by commit, with the mark after the drain, and its gaps are explicit" {
+fn ev(commit: types.Tid, f: types.FileFact) storage.observer.Event {
+    return .{ .fact = .{ .commit = commit, .fact = f, .checksum_unchecked = false } };
+}
+
+test "the observer's facts go in by commit, with the mark after the drain, data in place with the next commit" {
     var r: Rig = undefined;
     try r.init();
     defer r.deinit();
     r.k.emit(file, .{ .kind = kind(.write), .pser = 1, .ino = 11, .dev = 7, .tid = 5 });
-    // Data written in place before the commit that follows it.
-    r.b.onDiskEvent(.{ .fact = .{ .commit = 0, .fact = fileFact(.write, 11, 30), .checksum_unchecked = false } });
-    r.b.onDiskEvent(.{ .fact = .{ .commit = 5, .fact = fileFact(.change, 11, 4), .checksum_unchecked = false } });
+    // Data written in place before commit 5 is applied.
+    r.b.onDiskEvent(ev(0, fileFact(.write, 11, 30)));
+    r.b.onDiskEvent(ev(5, fileFact(.change, 11, 4)));
     r.b.onDiskEvent(.{ .fact = .{ .commit = 5, .fact = fileFact(.unowned, 0, 2), .checksum_unchecked = true } });
-    r.b.onDiskEvent(.{ .fact = .{ .commit = 6, .fact = fileFact(.change, 12, 4), .checksum_unchecked = false } });
+    r.b.onDiskEvent(.{ .commit = 5 });
+    r.b.onDiskEvent(ev(6, fileFact(.change, 12, 4)));
+    r.b.onDiskEvent(.{ .commit = 6 });
+    // A fact of a commit not applied yet stays held.
+    r.b.onDiskEvent(ev(7, fileFact(.change, 13, 4)));
     // Nothing reaches the matcher before the helper drained.
     try testing.expectEqual(@as(usize, 0), r.m.factsSlice().len);
     r.drain();
@@ -612,44 +622,187 @@ test "the observer's facts go in by commit, with the mark after the drain, and i
         try testing.expectEqual(@as(u64, 100 + i), f.line);
         try testing.expectEqual(@as(types.Number, 1), f.mark);
     }
-    try testing.expectEqual(@as(types.Tid, 5), facts[0].body.file.commit);
-    try testing.expectEqual(types.FileOp.write, facts[0].body.file.fact.op);
     try testing.expectEqual(@as(types.Tid, 5), facts[2].body.file.commit);
+    try testing.expectEqual(types.FileOp.write, facts[2].body.file.fact.op);
     try testing.expectEqual(@as(types.Tid, 6), facts[3].body.file.commit);
     try testing.expectEqual(@as(types.Tid, 6), (try r.m.counts.infoConst(0)).delivered);
-    try testing.expectEqual(@as(u64, 2), r.b.stats.disk_commits);
     try testing.expectEqual(@as(u64, 1), r.b.stats.disk_unchecked);
-
-    // A gap of the disk source is a loss at the next number: every fact after it has it in its
-    // window, and is not matched on what the observer could not read.
-    r.b.onDiskEvent(.{ .gap = .{ .reason = .transaction, .commit = 7 } });
-    r.b.onDiskEvent(.{ .fact = .{ .commit = 8, .fact = fileFact(.change, 13, 4), .checksum_unchecked = false } });
+    // Commit 7 is applied: its fact goes in with the next flush.
+    r.b.onDiskEvent(.{ .commit = 7 });
     r.b.flushFacts();
-    try testing.expectEqual(@as(u64, 1), r.b.stats.disk_gaps);
-    const gaps = r.gaps();
-    try testing.expectEqual(@as(usize, 1), gaps.len);
-    try testing.expectEqual(@as(types.Number, 1), gaps[0].from);
-    try testing.expect(r.m.counts.gapIn(0, 0, r.m.factsSlice()[4].mark));
-    try testing.expectEqual(@as(u64, 104), r.m.factsSlice()[4].line);
+    try testing.expectEqual(@as(usize, 5), r.m.factsSlice().len);
+    try testing.expectEqual(@as(types.Tid, 7), r.m.factsSlice()[4].body.file.commit);
+    try testing.expectEqual(@as(types.Tid, 7), (try r.m.counts.infoConst(0)).delivered);
+    try testing.expectEqual(@as(u64, 3), r.b.stats.disk_commits);
 }
 
-test "more facts than the bridge holds before a flush are a gap, never dropped unsaid" {
+test "data in place joins the next commit even when that commit gives no fact" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    r.b.onDiskEvent(ev(0, fileFact(.write, 11, 30)));
+    // A quiet commit: the data is on the disk by it, not by a later one.
+    r.b.onDiskEvent(.{ .commit = 8 });
+    r.b.onDiskEvent(ev(9, fileFact(.change, 11, 4)));
+    r.b.onDiskEvent(.{ .commit = 9 });
+    r.b.flushFacts();
+    const facts = r.m.factsSlice();
+    try testing.expectEqual(@as(usize, 2), facts.len);
+    try testing.expectEqual(@as(types.Tid, 8), facts[0].body.file.commit);
+    try testing.expectEqual(types.FileOp.write, facts[0].body.file.fact.op);
+    try testing.expectEqual(@as(types.Tid, 9), facts[1].body.file.commit);
+    // A quiet commit with nothing in place is still delivered.
+    r.b.onDiskEvent(.{ .commit = 10 });
+    r.b.flushFacts();
+    try testing.expectEqual(@as(types.Tid, 10), (try r.m.counts.infoConst(0)).delivered);
+    try testing.expectEqual(@as(u64, 3), r.b.stats.disk_commits);
+}
+
+test "a gap of the disk source is a disk gap of its commit, and the boundary's facts stay matched" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    r.b.onDiskEvent(.{ .gap = .{ .reason = .transaction, .commit = 7 } });
+    try testing.expectEqual(@as(u64, 1), r.b.stats.disk_gaps);
+    try testing.expect(r.m.counts.diskGapUpTo(0, 7));
+    try testing.expect(!r.m.counts.diskGapUpTo(0, 6));
+    // No ring lost anything for it.
+    try testing.expectEqual(@as(usize, 0), r.gaps().len);
+    // A gap of a block written in place reaches the commit after the last one applied.
+    r.b.onDiskEvent(.{ .commit = 3 });
+    var other: Rig = undefined;
+    try other.init();
+    defer other.deinit();
+    other.b.onDiskEvent(.{ .commit = 3 });
+    other.b.onDiskEvent(.{ .gap = .{ .reason = .metadata_outside_journal, .block = 9 } });
+    try testing.expect(other.m.counts.diskGapUpTo(0, 4));
+    try testing.expect(!other.m.counts.diskGapUpTo(0, 3));
+}
+
+test "a commit the bridge cannot hold or the matcher refuses is a disk gap, and delivered never passes one it cannot tell" {
     var r: Rig = undefined;
     try r.init();
     defer r.deinit();
     var i: u32 = 0;
-    while (i < rm.facts_held + 3) : (i += 1) {
-        r.b.onDiskEvent(.{ .fact = .{ .commit = 9, .fact = fileFact(.unowned, 0, i), .checksum_unchecked = false } });
-    }
-    try testing.expectEqual(@as(u64, 3), r.b.stats.disk_gaps);
+    while (i < rm.facts_held + 3) : (i += 1) r.b.onDiskEvent(ev(9, fileFact(.unowned, 0, i)));
+    r.b.onDiskEvent(.{ .commit = 9 });
     try testing.expectEqual(@as(u64, 3), r.b.stats.disk_dropped);
-    i = 0;
-    while (i < rm.in_place_held + 1) : (i += 1) {
-        r.b.onDiskEvent(.{ .fact = .{ .commit = 0, .fact = fileFact(.unowned, 0, i), .checksum_unchecked = false } });
-    }
-    try testing.expectEqual(@as(u64, 4), r.b.stats.disk_gaps);
+    try testing.expect(r.m.counts.diskGapUpTo(0, 9));
     r.b.flushFacts();
     try testing.expectEqual(@as(usize, rm.facts_held), r.m.factsSlice().len);
+    // The matcher told of the hole, delivered goes on: its facts are a gap, not a match.
+    try testing.expectEqual(@as(types.Tid, 9), (try r.m.counts.infoConst(0)).delivered);
+
+    // A disk gap already covers every later commit of the count.
+    try testing.expect(r.m.counts.diskGapUpTo(0, 50));
+
+    // Batches the matcher refuses (its table of commits full), with the table of disk gaps
+    // full as well: delivered stays below the first.
+    var full: Rig = undefined;
+    try full.init();
+    defer full.deinit();
+    full.b.onDiskEvent(.{ .commit = 10 });
+    full.b.flushFacts();
+    full.m.commit_len = types.limits.commits;
+    // Full of another count's gaps.
+    for (&full.m.counts.disk_gaps) |*g| g.* = .{ .count = 99, .commit = 0 };
+    full.m.counts.disk_gap_len = types.limits.gaps;
+    full.b.onDiskEvent(ev(11, fileFact(.unowned, 0, 1)));
+    full.b.onDiskEvent(.{ .commit = 11 });
+    full.b.onDiskEvent(.{ .commit = 12 });
+    full.b.flushFacts();
+    try testing.expectEqual(@as(u64, 2), full.b.stats.disk_gaps_unheld);
+    try testing.expectEqual(@as(?types.Tid, 11), full.b.deliver_hold);
+    try testing.expectEqual(@as(types.Tid, 10), (try full.m.counts.infoConst(0)).delivered);
+}
+
+test "data in place past what the bridge holds is a hole in the next commit" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    var i: u32 = 0;
+    while (i < rm.in_place_held + 1) : (i += 1) r.b.onDiskEvent(ev(0, fileFact(.unowned, 0, i)));
+    try testing.expect(!r.m.counts.diskGapUpTo(0, 1000));
+    r.b.onDiskEvent(.{ .commit = 20 });
+    try testing.expect(r.m.counts.diskGapUpTo(0, 20));
+    try testing.expect(!r.m.counts.diskGapUpTo(0, 19));
+    r.b.flushFacts();
+    try testing.expectEqual(@as(usize, rm.in_place_held), r.m.factsSlice().len);
+}
+
+test "a raw write counts only on the root disk, with a range that fits" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    // A loop device's raw write is not the root disk's.
+    r.k.emit(file, .{ .kind = kind(.blkwrite), .pser = 1, .ino = 4096, .dev = 0x0700_0000, .aux = 4096 });
+    // No length; a range past 64 bits; a range past the disk.
+    r.k.emit(file, .{ .kind = kind(.blkwrite), .pser = 1, .ino = 4096, .dev = 7, .aux = 0 });
+    r.k.emit(file, .{ .kind = kind(.blkwrite), .pser = 1, .ino = std.math.maxInt(u64) - 10, .dev = 7, .aux = 4096 });
+    r.k.emit(file, .{ .kind = kind(.blkwrite), .pser = 1, .ino = 1 << 40, .dev = 7, .aux = 1 });
+    // The partition's own device and the whole disk's both are the root disk.
+    r.k.emit(file, .{ .kind = kind(.blkwrite), .pser = 1, .ino = 8192, .dev = 7, .aux = 4096 });
+    r.k.emit(file, .{ .kind = kind(.blkwrite), .pser = 1, .ino = (1 << 40) - 4096, .dev = 0x0fe0_0001, .aux = 4096 });
+    r.drain();
+    const reps = r.reports();
+    try testing.expectEqual(@as(usize, 2), reps.len);
+    try testing.expectEqual(@as(u64, 8192), reps[0].body.blkwrite.offset);
+    try testing.expectEqual(@as(u64, (1 << 40) - 4096), reps[1].body.blkwrite.offset);
+    try testing.expectEqual(@as(u64, 1), r.b.stats.other_dev_blkwrites);
+    try testing.expectEqual(@as(u64, 3), r.b.stats.malformed);
+    try testing.expectEqual(@as(usize, 3), r.gaps().len);
+}
+
+test "a restore counts in the old count every record no record will say" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    const moment: types.Moment = .{ .count = 0, .kernel = 0, .kernel_at_line = 0, .commit = 0, .boundary = 0 };
+    try r.m.checkpoint(moment);
+    r.k.emit(proc, .{ .kind = kind(.exit), .pser = 1 });
+    // A header reserved and never committed: the head is three slots past it.
+    const h0 = Kernel.headAt(proc);
+    wr(u64, r.k.buf, h0, rd(u64, r.k.buf, h0) + 3);
+    // Drops the kernel counted in the file ring's head for a record that will not come.
+    const h1 = Kernel.headAt(file);
+    wr(u64, r.k.buf, h1, rd(u64, r.k.buf, h1) | (@as(u64, 4) << 32));
+    // A record whose second piece never came.
+    r.k.emit(file, .{ .kind = kind(.create), .pser = 1, .ino = 30, .dev = 7, .text = "a-name-of-more-than-one-piece-of-forty-eight-bytes" });
+    wr(u64, r.k.buf, @intCast(rd(u64, r.k.buf, 64) + 2 * ring_drain.rec_size), 0);
+    wr(u64, r.k.buf, h1, rd(u64, r.k.buf, h1) | (@as(u64, 4) << 32));
+    const c = try r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, 0);
+    try testing.expectEqual(@as(types.Count, 1), c);
+    try testing.expectEqual(@as(usize, 1), r.reports().len);
+    // Three reserved slots in ring 0; the record and the head's four drops in ring 1.
+    try testing.expectEqual(@as(u64, 3 + 1 + 4), r.b.stats.finish_lost);
+    var lifecycle: u64 = 0;
+    var act: u64 = 0;
+    for (r.gaps()) |g| {
+        try testing.expectEqual(@as(types.Count, 0), g.count);
+        switch (g.ring) {
+            .lifecycle => lifecycle += g.len,
+            .act => act += g.len,
+        }
+    }
+    try testing.expectEqual(@as(u64, 3), lifecycle);
+    try testing.expectEqual(@as(u64, 5), act);
+    // Every number of the old count is drained or lost before it closed.
+    try testing.expectEqual(@as(types.Number, 1 + 8), (try r.m.counts.infoConst(0)).drained);
+}
+
+test "a restore the matcher cannot open a count for moves nothing" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    r.k.emit(proc, .{ .kind = kind(.exit), .pser = 1 });
+    const moment: types.Moment = .{ .count = 0, .kernel = 0, .kernel_at_line = 0, .commit = 0, .boundary = 0 };
+    r.m.counts.len = types.limits.counts;
+    try testing.expectError(error.TooMany, r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, 0));
+    r.m.counts.len = 1;
+    try testing.expectError(error.UnknownCount, r.b.onRestoreOrFork(&r.reader, r.k.region(), .{ .count = 5, .kernel = 0, .kernel_at_line = 0, .commit = 0, .boundary = 0 }, 0));
+    // The record is still in the ring, unread.
+    try testing.expectEqual(@as(usize, 0), r.reports().len);
+    try testing.expectEqual(@as(u64, 0), r.reader.cursor[proc]);
 }
 
 test "a restore drains the paused guest's ring, opens a count, and leaves earlier records stale" {
