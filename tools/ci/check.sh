@@ -261,7 +261,8 @@ zig_tests() {
   "$zig" build test --summary all -Drerun=true "$@" >"$log" 2>&1
   status=$?
   if [ "$status" -ne 0 ]; then
-    tail -n 60 "$log" >&2
+    awk '/^Build Summary:/ { exit } { print }' "$log" | tail -n 120 >&2 || true
+    sed -n '/^Build Summary:/,$p' "$log" | grep -E '^Build Summary:|fail|FAIL|error:' | head -n 40 >&2 || true
   elif ! tests_verdict "$log" "$expected" | sed "s/^/zig build test $*: /"; then
     echo "zig build test $*: the test steps did not all run" >&2
     status=1

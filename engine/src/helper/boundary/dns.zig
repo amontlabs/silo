@@ -939,6 +939,35 @@ pub fn resolveHost(up: Upstream, host: []const u8, port: u16) net.Resolved {
 
 // ---- The server on loopback ------------------------------------------------------------------
 
+const Pair = struct { udp: net.Fd, tcp: net.Fd, port: u16 };
+
+/// Binds TCP and UDP on `127.0.0.1` on the same ephemeral port. TCP is bound first so the
+/// kernel avoids active TCP listeners and TIME_WAIT sockets; colliding ports are held until
+/// return so each retry gets a fresh port.
+fn bindLoopbackPair() !Pair {
+    var held: [32]net.Fd = undefined;
+    var held_len: usize = 0;
+    defer for (held[0..held_len]) |fd| net.close(fd);
+    while (held_len < held.len) {
+        const tcp = try net.listenTcp(net.Address.loopback(0));
+        const port = net.boundPort(tcp);
+        if (port == 0) {
+            held[held_len] = tcp;
+            held_len += 1;
+            continue;
+        }
+        const udp = net.listenUdp(net.Address.loopback(port)) catch |err| switch (err) {
+            error.ListenFailed => {
+                held[held_len] = tcp;
+                held_len += 1;
+                continue;
+            },
+        };
+        return .{ .udp = udp, .tcp = tcp, .port = port };
+    }
+    return error.ListenFailed;
+}
+
 /// Silo's resolver on `127.0.0.1`, over UDP and TCP on one port: the address the network stack
 /// is given as its `-dns-upstream`.
 pub const Server = struct {
@@ -974,26 +1003,16 @@ pub const Server = struct {
             if (fd.* >= 0) net.close(fd.*);
             fd.* = -1;
         };
-        var tries: usize = 0;
-        while (true) : (tries += 1) {
-            const udp = try net.listenUdp(net.Address.loopback(0));
-            const port = net.boundPort(udp);
-            const tcp = net.listenTcp(net.Address.loopback(port)) catch {
-                net.close(udp);
-                if (tries < 8) continue;
-                return error.ListenFailed;
-            };
-            // Not blocking: a connection gone between `poll` and `accept` does not hold the loop.
-            net.setNonBlocking(tcp) catch {
-                net.close(tcp);
-                net.close(udp);
-                return error.ListenFailed;
-            };
-            s.udp = udp;
-            s.tcp = tcp;
-            s.port = port;
-            break;
-        }
+        const pair = try bindLoopbackPair();
+        // Not blocking: a connection gone between `poll` and `accept` does not hold the loop.
+        net.setNonBlocking(pair.tcp) catch {
+            net.close(pair.tcp);
+            net.close(pair.udp);
+            return error.ListenFailed;
+        };
+        s.udp = pair.udp;
+        s.tcp = pair.tcp;
+        s.port = pair.port;
         errdefer s.closeSockets();
         s.udp_thread = try std.Thread.spawn(.{}, udpLoop, .{s});
         if (builtin.is_test) {
@@ -1191,10 +1210,22 @@ const MockUpstream = struct {
     tcp_thread: ?std.Thread = null,
 
     fn start(m: *MockUpstream) !void {
-        m.udp = try net.listenUdp(net.Address.loopback(0));
-        m.port = net.boundPort(m.udp);
-        m.tcp = try net.listenTcp(net.Address.loopback(m.port));
+        const pair = try bindLoopbackPair();
+        m.udp = pair.udp;
+        m.tcp = pair.tcp;
+        m.port = pair.port;
+        errdefer {
+            net.close(m.udp);
+            net.close(m.tcp);
+            m.udp = -1;
+            m.tcp = -1;
+        }
         m.udp_thread = try std.Thread.spawn(.{}, udpLoop, .{m});
+        errdefer {
+            m.stopping.store(true, .release);
+            if (m.udp_thread) |t| t.join();
+            m.udp_thread = null;
+        }
         m.tcp_thread = try std.Thread.spawn(.{}, tcpLoop, .{m});
     }
 
@@ -1938,11 +1969,10 @@ test "an answer over TCP that says it is cut is refused, and none of its address
 
 test "the resolver stops at once, even while its upstream says nothing" {
     // An upstream that takes every query and never answers, over UDP and TCP.
-    const silent_udp = try net.listenUdp(net.Address.loopback(0));
-    defer net.close(silent_udp);
-    const port = net.boundPort(silent_udp);
-    const silent_tcp = try net.listenTcp(net.Address.loopback(port));
-    defer net.close(silent_tcp);
+    const silent = try bindLoopbackPair();
+    defer net.close(silent.udp);
+    defer net.close(silent.tcp);
+    const port = silent.port;
     var p = try TestPolicy.init(
         \\{"computer":"c1","mode":"open","roots":"r"}
     );
@@ -2017,4 +2047,27 @@ test "a resolver that cannot start its TCP loop ends its UDP loop and closes eve
     try testing.expectEqual(@as(net.Fd, -1), server.tcp);
     try testing.expectEqual([2]net.Fd{ -1, -1 }, server.cancel_pipe);
     try testing.expect(server.udp_thread == null);
+}
+
+test "binding a loopback pair gets matching UDP and TCP sockets on one port while other sockets are open" {
+    var tcp_held: [32]net.Fd = undefined;
+    var n_tcp: usize = 0;
+    defer for (tcp_held[0..n_tcp]) |fd| net.close(fd);
+    for (&tcp_held) |*slot| {
+        slot.* = try net.listenTcp(net.Address.loopback(0));
+        n_tcp += 1;
+    }
+    var udp_held: [32]net.Fd = undefined;
+    var n_udp: usize = 0;
+    defer for (udp_held[0..n_udp]) |fd| net.close(fd);
+    for (&udp_held) |*slot| {
+        slot.* = try net.listenUdp(net.Address.loopback(0));
+        n_udp += 1;
+    }
+    const pair = try bindLoopbackPair();
+    defer net.close(pair.udp);
+    defer net.close(pair.tcp);
+    try testing.expect(pair.port != 0);
+    try testing.expectEqual(pair.port, net.boundPort(pair.tcp));
+    try testing.expectEqual(pair.port, net.boundPort(pair.udp));
 }
