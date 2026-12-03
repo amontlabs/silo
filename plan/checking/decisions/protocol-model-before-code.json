@@ -4,5 +4,6 @@
   "replaces": [
     "engine-checks-in-zig"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "protocol-model-before-code-v2"
 }

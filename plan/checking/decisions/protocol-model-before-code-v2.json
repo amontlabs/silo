@@ -3,5 +3,6 @@
   "answer": "Every permanent check of the engine is written in Zig and runs the real code. Nothing in a second language is maintained beside `engine/` or run in CI. Before building any change that crosses process or machine boundaries, spans a multi-step crash-recovery or reconciliation loop, lets independent actors race on shared state, or adds a non-trivial temporal liveness property, an agent first writes a small TLA+ model and checks it with `tools/tla/tlc`. Its passing `.tla` and `.cfg` files are committed in a dated folder under `research/` as dated evidence, never under `engine/` and never edited after their date to track later code. Scratch files and any trial branch are still discarded. The entry's notes record the folder path, state table, counterexamples, planted faults and Zig check mapping. When a protocol later changes, a new dated trial writes a new dated folder under `research/` and re-checks every assumption copied from an earlier model against the current plan and code.",
   "replaces": [
     "protocol-model-before-code"
-  ]
+  ],
+  "verdict": "take"
 }
