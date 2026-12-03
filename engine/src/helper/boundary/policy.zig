@@ -109,6 +109,30 @@ pub fn decide(p: *const Config, ask: Ask) Decision {
     }
 }
 
+/// What a policy does with a lookup of a name (`name-lookups`).
+pub const Lookup = enum {
+    /// Answered `REFUSED`: a closed computer looks nothing up.
+    refuse,
+    /// Answered "no such name" by Silo, and asked of no other server.
+    not_found,
+    /// An open computer's: asked of Silo's upstream resolver as it came.
+    forward,
+    /// A limited computer's host on its lists: asked of Silo's upstream resolver in one form only,
+    /// its name lowercase and its type a standard one, so that nothing else a program chooses
+    /// leaves the Mac in it.
+    listed,
+};
+
+/// What `p` does with a lookup of `name`, lowercase and without its last dot. A limited computer
+/// looks up only the hosts it may reach, so a name not on its lists never leaves the Mac.
+pub fn lookupBy(p: *const Config, name: []const u8) Lookup {
+    return switch (p.mode) {
+        .closed => .refuse,
+        .open => .forward,
+        .limited => if (Config.inList(p.allow, name) or p.isRead(name)) .listed else .not_found,
+    };
+}
+
 /// A secret a connection holds the value of: its name, and a digest of what it swaps by, to
 /// tell whether a newer policy still gives the connection the same.
 pub const Held = struct {
@@ -338,6 +362,13 @@ pub const Registry = struct {
         r.lock();
         defer r.unlock();
         e.fds[slot] = -1;
+    }
+
+    /// What the policy in force does with a lookup of `name` (`lookupBy`).
+    pub fn lookup(r: *Registry, name: []const u8) Lookup {
+        r.lock();
+        defer r.unlock();
+        return lookupBy(r.policy, name);
     }
 
     /// The network setting of the policy in force.

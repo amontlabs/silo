@@ -760,18 +760,17 @@ test "fuzz: a random key written by one or two random writers is unreadable afte
 // --- Names that are addresses in another notation --------------------------------------------------
 
 test "held: a name in another notation of an address is checked as the address the boundary connects to" {
-    const net = proto.net;
-    // The boundary looks a name up once, checks that address and connects to it (Wave 3D's patch
-    // 7), so what matters is what this Mac's resolver makes of each notation.
-    // Each of these is, in some notation, an address on this Mac, a private network or the
-    // cloud's metadata. With the boundary's own check on the answer, none is ever an address
-    // to connect to. (`0177.0.0.1` is left out: this Mac's resolver reads it as 177.0.0.1, a
-    // public address.)
-    const names = [_][:0]const u8{ "127.1", "2130706433", "0x7f.1", "0x7f000001", "2852039166", "0251.0376.0251.0376", "10.1", "0.0.0.0", "0" };
+    const dns = proto.dns;
+    // The boundary looks a name up with its own resolver, checks that address and connects to it
+    // (Wave 3D's patch 7). Each of these is, in some notation, an address on this Mac, a private
+    // network or the cloud's metadata: none is ever looked up, so none is an address to connect
+    // to. The upstream is one nothing answers on: no name here may reach it.
+    const names = [_][]const u8{ "127.1", "2130706433", "0x7f.1", "0x7f000001", "2852039166", "0251.0376.0251.0376", "0177.0.0.1", "10.1", "0.0.0.0", "0" };
+    const up: dns.Upstream = .{ .address = proto.net.Address.loopback(1), .dial = .{ .test_unchecked = true }, .timeout_ms = 100, .tries = 1 };
     for (names) |name| {
-        switch (net.resolve(name, 443, net.isPublic)) {
+        switch (dns.resolveHost(up, name, 443)) {
             .found => return error.TestUnexpectedResult,
-            .not_found, .refused => {},
+            .not_found, .refused, .no_answer => {},
         }
     }
 }

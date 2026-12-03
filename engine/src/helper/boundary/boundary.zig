@@ -35,6 +35,8 @@ pub const unescape = @import("unescape.zig");
 pub const model = @import("model.zig");
 pub const policy = @import("policy.zig");
 pub const relay = @import("relay.zig");
+pub const egress = @import("egress.zig");
+pub const dns = @import("dns.zig");
 
 test {
     _ = forms;
@@ -60,6 +62,8 @@ test {
     _ = model;
     _ = policy;
     _ = relay;
+    _ = egress;
+    _ = dns;
     _ = @import("fuzz_test.zig");
     _ = @import("test/track5_ported_test.zig");
     _ = @import("test/wave3d_test.zig");
