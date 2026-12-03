@@ -1,28 +1,26 @@
-import { COL_CORE, COL_HALF, bracketSlots, paintBrackets } from './collimator';
-import { DEG, TAU, clamp, eIO, lerp, seg, smooth } from './math';
+import { DEG, TAU, clamp, eIO, lerp, seg } from './math';
 import { Flex } from './membrane';
 import type { Painter } from './paint';
 import { NP, evalSwarm, type SwarmSeeds } from './swarm';
 import { mix, type RGB } from './tokens';
 
 // =====================================================================================
-// The home page's scroll journey: what the hero's own sculpture becomes beside each card.
-// Every state is a closed-form function of (s, motionT): s runs from 1 (the first card) to
-// JOURNEY_LAST (the close); between two states the agents, boundaries and the control move
-// continuously from one to the next. The stage blends state 1 with the live poster for s < 1.
+// The home page's explorer: the states the hero's own sculpture takes beside each card.
+// Each state is a closed-form function of ambient time; the stage morphs from whatever is on
+// screen to the state a card asks for, pose to pose, and then holds it exactly.
 //   1 today: inside the environment        5 boundary and secrets
 //   2 silo: control moves outside          6 rewind and forks
 //   3 two peer computers                   7 isolated extensions
-//   4 the outside record                   8 the close: the Collimator
+//   4 the outside record
 // =====================================================================================
 
-export const JOURNEY_LAST = 8;
+export const JOURNEY_LAST = 7;
 
 /** Which example extension acts at a moment of ambient time: the page lights its line in step. */
 export const EXT_PERIOD = 3.6;
 export const extensionActAt = (motionT: number) => Math.floor(Math.max(0, motionT) / EXT_PERIOD) % 3;
 
-interface Mem {
+export interface Mem {
   x: number;
   y: number;
   R: number;
@@ -33,30 +31,25 @@ interface Mem {
   dbl: number;
   /** 0 ink, 1 indigo (an extension). */
   ind: number;
-  /** 0 a circle, 1 the octagonal hull of the mark. */
-  hull: number;
 }
-interface Ctrl {
+export interface Ctrl {
   x: number;
   y: number;
   r: number;
   a: number;
-  /** 0 a disc, 1 the diamond core of the mark. */
-  morph: number;
 }
 interface State {
   mems: Mem[];
   ctrl: Ctrl;
   field: number;
-  /** Slot each agent belongs to: 0 primary, 1 peer or fork, 2..4 extensions, -1 the mark. */
+  /** Slot each agent belongs to: 0 primary, 1 peer or fork, 2..4 extensions. */
   slot: (i: number) => number;
 }
 
-const M = (x: number, y: number, R: number, o: Partial<Mem> = {}): Mem => ({ x, y, R, a: 1, dash: 0, dbl: 1, ind: 0, hull: 0, ...o });
-const hidden = (g: Mem): Mem => ({ ...g, a: 0, R: g.R * 0.4 });
+const M = (x: number, y: number, R: number, o: Partial<Mem> = {}): Mem => ({ x, y, R, a: 1, dash: 0, dbl: 1, ind: 0, ...o });
+/** A boundary that is not there: folded into the centre of another. */
+export const hiddenMem = (g: Mem): Mem => ({ ...g, a: 0, R: g.R * 0.4 });
 
-const COL_S = 5.4;
-const MARK: { x: number; y: number } = { x: 960, y: 520 };
 const EXT_GEO = [M(1330, 300, 100, { ind: 1 }), M(1470, 560, 100, { ind: 1 }), M(1330, 820, 100, { ind: 1 })];
 
 const A1 = M(900, 540, 330, { dash: 1, dbl: 0 });
@@ -68,43 +61,36 @@ const A5 = M(600, 560, 280);
 const A6 = M(640, 610, 255);
 const B6 = M(1330, 650, 165);
 const A7 = M(700, 560, 270);
-const A8 = M(MARK.x, MARK.y, COL_HALF * COL_S, { hull: 1, a: 0, dbl: 0 });
 
-const extHidden = (g: Mem) => EXT_GEO.map(() => hidden(g));
+/** The primary boundary in the first two states, where the shift's items start and land. */
+export const JOURNEY_A1 = A1;
+export const JOURNEY_A2 = A2;
 
-const STATES: State[] = [
-  // 0 is never read: the stage draws the poster for s < 1.
-  { mems: [A1, hidden(A1), ...extHidden(A1)], ctrl: { x: A1.x, y: A1.y, r: 0, a: 0, morph: 0 }, field: 0.3, slot: () => 0 },
-  { mems: [A1, hidden(A1), ...extHidden(A1)], ctrl: { x: A1.x + 0.38 * A1.R, y: A1.y - 0.42 * A1.R, r: 0, a: 0, morph: 0 }, field: 0.3, slot: () => 0 },
-  { mems: [A2, hidden(A2), ...extHidden(A2)], ctrl: { x: A2.x + A2.R + 150, y: A2.y, r: 9, a: 1, morph: 0 }, field: 1, slot: () => 0 },
-  { mems: [A3, B3, ...extHidden(A3)], ctrl: { x: 960, y: 520, r: 9, a: 1, morph: 0 }, field: 1, slot: (i) => (i < NP / 2 ? 0 : 1) },
-  { mems: [A4, hidden(A4), ...extHidden(A4)], ctrl: { x: A4.x + A4.R + 80, y: A4.y, r: 9, a: 1, morph: 0 }, field: 1, slot: () => 0 },
-  { mems: [A5, hidden(A5), ...extHidden(A5)], ctrl: { x: A5.x + A5.R + 74, y: A5.y, r: 9, a: 1, morph: 0 }, field: 1, slot: () => 0 },
-  { mems: [A6, B6, ...extHidden(A6)], ctrl: { x: 0, y: 0, r: 9, a: 1, morph: 0 }, field: 1, slot: (i) => (i < 250 ? 0 : 1) },
-  {
-    mems: [A7, hidden(A7), ...EXT_GEO],
-    ctrl: { x: A7.x - A7.R - 74, y: A7.y, r: 9, a: 1, morph: 0 },
-    field: 1,
-    slot: (i) => (i < 300 ? 0 : 2 + Math.floor((i - 300) / 20)),
-  },
-  {
-    mems: [A8, hidden(A8), ...extHidden(A8)],
-    ctrl: { x: MARK.x, y: MARK.y, r: COL_CORE * COL_S * 0.7, a: 1, morph: 1 },
-    field: 0,
-    slot: () => -1,
-  },
-];
+const extHidden = (g: Mem) => EXT_GEO.map(() => hiddenMem(g));
 
 // The rewind's checkpoints sit on an outside arc of the computer; the control rests on ck-02.
 const CK_A = [-150, -122, -94, -66].map((d) => d * DEG);
 const CK_SEL = 1;
 const ckPoint = (g: Mem, k: number, extra = 26) => ({ x: g.x + Math.cos(CK_A[k]) * (g.R + extra), y: g.y + Math.sin(CK_A[k]) * (g.R + extra) });
-STATES[6].ctrl = { ...STATES[6].ctrl, ...ckPoint(A6, CK_SEL, 40) };
 
-/** Weight of state k at s: 1 near it, 0 from two thirds of a step away. */
-const near = (s: number, k: number) => smooth(clamp(1.6 - Math.abs(s - k) * 2.4));
+const STATES: State[] = [
+  // 0 is the hero poster, which the stage draws itself.
+  { mems: [A1, hiddenMem(A1), ...extHidden(A1)], ctrl: { x: A1.x, y: A1.y, r: 0, a: 0 }, field: 1, slot: () => 0 },
+  { mems: [A1, hiddenMem(A1), ...extHidden(A1)], ctrl: { x: A1.x + 0.38 * A1.R, y: A1.y - 0.42 * A1.R, r: 0, a: 0 }, field: 0.3, slot: () => 0 },
+  { mems: [A2, hiddenMem(A2), ...extHidden(A2)], ctrl: { x: A2.x + A2.R + 150, y: A2.y, r: 9, a: 1 }, field: 1, slot: () => 0 },
+  { mems: [A3, B3, ...extHidden(A3)], ctrl: { x: 960, y: 520, r: 9, a: 1 }, field: 1, slot: (i) => (i < NP / 2 ? 0 : 1) },
+  { mems: [A4, hiddenMem(A4), ...extHidden(A4)], ctrl: { x: A4.x + A4.R + 80, y: A4.y, r: 9, a: 1 }, field: 1, slot: () => 0 },
+  { mems: [A5, hiddenMem(A5), ...extHidden(A5)], ctrl: { x: A5.x + A5.R + 74, y: A5.y, r: 9, a: 1 }, field: 1, slot: () => 0 },
+  { mems: [A6, B6, ...extHidden(A6)], ctrl: { ...ckPoint(A6, CK_SEL, 40), r: 9, a: 1 }, field: 1, slot: (i) => (i < 250 ? 0 : 1) },
+  {
+    mems: [A7, hiddenMem(A7), ...EXT_GEO],
+    ctrl: { x: A7.x - A7.R - 74, y: A7.y, r: 9, a: 1 },
+    field: 1,
+    slot: (i) => (i < 300 ? 0 : 2 + Math.floor((i - 300) / 20)),
+  },
+];
 
-const lerpMem = (a: Mem, b: Mem, u: number): Mem => ({
+export const lerpMem = (a: Mem, b: Mem, u: number): Mem => ({
   x: lerp(a.x, b.x, u),
   y: lerp(a.y, b.y, u),
   R: lerp(a.R, b.R, u),
@@ -112,7 +98,6 @@ const lerpMem = (a: Mem, b: Mem, u: number): Mem => ({
   dash: lerp(a.dash, b.dash, u),
   dbl: lerp(a.dbl, b.dbl, u),
   ind: lerp(a.ind, b.ind, u),
-  hull: lerp(a.hull, b.hull, u),
 });
 
 export interface JourneyFrame {
@@ -122,16 +107,14 @@ export interface JourneyFrame {
   size: Float32Array;
   /** 0..1: how red each agent is (the fault before a rewind). */
   hot: Float32Array;
+  /** Primary, peer or fork, and the three extensions. */
   mems: Mem[];
   ctrl: Ctrl;
   field: number;
-  moats: Array<{ x: number; y: number; r: number; a: number }>;
 }
 
 export class Journey {
   readonly flex = new Flex();
-  private readonly bx = [new Float32Array(NP), new Float32Array(NP)];
-  private readonly by = [new Float32Array(NP), new Float32Array(NP)];
   private readonly sx = new Float32Array(NP);
   private readonly sy = new Float32Array(NP);
   private readonly frame: JourneyFrame = {
@@ -140,30 +123,51 @@ export class Journey {
     size: new Float32Array(NP),
     hot: new Float32Array(NP),
     mems: [],
-    ctrl: { x: 0, y: 0, r: 0, a: 0, morph: 0 },
+    ctrl: { x: 0, y: 0, r: 0, a: 0 },
     field: 0,
-    moats: [],
   };
-  private marks: { seeds: SwarmSeeds; tx: Float32Array; ty: Float32Array } | null = null;
-  private s = 1;
   private t = 0;
   /** Label size in stage pixels, so plaques stay legible however small the stage is drawn. */
   private L = 22;
   private compact = false;
   /** Under reduced motion every looping beat holds its clearest moment instead of moving. */
   private calm = false;
+  /** How far the shift's items have crossed the boundary (0 inside, 1 outside), and the primary they start in. */
+  private shiftV = 0;
+  private shiftG: Mem = A1;
+  /** An example extension the reader chose; otherwise each acts in turn. */
+  private extFocus: number | null = null;
 
-  /** Where the agents of state k are at time t, written into (ox, oy). */
-  private statePositions(k: number, t: number, seeds: SwarmSeeds, ox: Float32Array, oy: Float32Array) {
+  setExtFocus(k: number | null) {
+    this.extFocus = k === null ? null : clamp(Math.round(k), 0, 2);
+  }
+
+  /** The example extension acting now. */
+  activeExt() {
+    return this.extFocus ?? extensionActAt(this.t);
+  }
+
+  /** Sets the time, plaque size and motion for the frames and paints that follow. */
+  setView(t: number, scale: number, calm: boolean) {
+    this.t = t;
+    this.L = clamp(12.5 / Math.max(0.05, scale), 22, 66);
+    // Long plaques only where they fit: once a label must be drawn large to stay legible, keep the short ones.
+    this.compact = scale < 0.32 || this.L > 30;
+    this.calm = calm;
+  }
+
+  /**
+   * Sets how far the shift's items have crossed (0 inside, 1 outside) and the primary boundary they start
+   * in, and pushes the boundary where they pass through it.
+   */
+  setShift(v: number, primary: Mem) {
+    this.shiftV = clamp(v);
+    this.shiftG = primary;
+  }
+
+  /** Where the agents of state k are now, written into (ox, oy). */
+  private statePositions(k: number, seeds: SwarmSeeds, ox: Float32Array, oy: Float32Array) {
     const st = STATES[k];
-    if (k === JOURNEY_LAST) {
-      const { tx, ty } = this.bracketTargets(seeds);
-      for (let i = 0; i < NP; i++) {
-        ox[i] = MARK.x + tx[i] * COL_S;
-        oy[i] = MARK.y + ty[i] * COL_S;
-      }
-      return;
-    }
     const slots = new Set<number>();
     for (let i = 0; i < NP; i++) slots.add(st.slot(i));
     for (const sl of slots) {
@@ -174,7 +178,7 @@ export class Journey {
           cx: g.x,
           cy: g.y,
           R: g.R,
-          phi: t * (sl >= 2 ? 0.7 : 0.9),
+          phi: this.t * (sl >= 2 ? 0.7 : 0.9),
           phase: sl * 1.3,
           flow: 0.05,
           lim: 0.955,
@@ -194,92 +198,44 @@ export class Journey {
     }
   }
 
-  private bracketTargets(seeds: SwarmSeeds) {
-    if (!this.marks || this.marks.seeds !== seeds) {
-      const x = new Float32Array(NP);
-      const y = new Float32Array(NP);
-      this.flex.reset(0);
-      this.statePositions(7, 0, seeds, x, y);
-      const { tx, ty } = bracketSlots(x, y, NP);
-      this.marks = { seeds, tx, ty };
-    }
-    return this.marks;
-  }
-
-  /**
-   * The frame at s (clamped to [1, JOURNEY_LAST]) and ambient time t. scale is how many CSS pixels one
-   * stage pixel takes on screen, for the size of the plaques.
-   */
-  compose(sIn: number, t: number, seeds: SwarmSeeds, scale: number, calm = false): JourneyFrame {
-    const s = clamp(sIn, 1, JOURNEY_LAST);
-    this.s = s;
-    this.t = t;
-    this.L = clamp(12.5 / Math.max(0.05, scale), 22, 66);
-    // Long plaques only where they fit: once a label must be drawn large to stay legible, keep the short ones.
-    this.compact = scale < 0.32 || this.L > 30;
-    this.calm = calm;
+  /** State k (1..JOURNEY_LAST) exactly, at the time set by setView. */
+  compose(kIn: number, seeds: SwarmSeeds): JourneyFrame {
+    const k = clamp(Math.round(kIn), 1, JOURNEY_LAST);
     const f = this.frame;
-    const k0 = Math.min(JOURNEY_LAST - 1, Math.floor(s));
-    const u = eIO(s - k0);
-    const a = STATES[k0];
-    const b = STATES[k0 + 1];
+    const st = STATES[k];
 
     // the boundary's flex: items pushing through it in the shift, calls knocking at the gate
-    this.flex.reset(t);
-    for (const it of this.shiftItems()) {
-      const press = Math.sin(Math.PI * seg(it.c, 0.12, 0.7));
-      if (press > 0.01) this.flex.bulges.push({ a: Math.atan2(it.y - it.gy, it.x - it.gx), w: 0.22, amp: 14 * press });
+    this.flex.reset(this.t);
+    if (k <= 2) {
+      for (const it of this.shiftItems()) {
+        const press = Math.sin(Math.PI * seg(it.c, 0.12, 0.7));
+        if (press > 0.01) this.flex.bulges.push({ a: Math.atan2(it.y - it.gy, it.x - it.gx), w: 0.22, amp: 14 * press });
+      }
     }
-    const w5 = near(s, 5);
-    if (w5 > 0.02) {
+    if (k === 5) {
       for (let j = 0; j < 3; j++) {
         const c = this.cyc(3.4, j * 1.13, 0.26);
-        const knock = Math.sin(Math.PI * seg(c, 0.2, 0.32)) * w5;
+        const knock = Math.sin(Math.PI * seg(c, 0.2, 0.32));
         if (knock > 0) this.flex.bulges.push({ a: (j - 1) * 0.16, w: 0.14, amp: 9 * knock });
       }
     }
 
-    f.mems = a.mems.map((m, j) => lerpMem(m, b.mems[j], u));
-    f.field = lerp(a.field, b.field, u);
-    f.ctrl = this.controlAt(s, u, a.ctrl, b.ctrl);
-
-    this.statePositions(k0, t, seeds, this.bx[0], this.by[0]);
-    this.statePositions(k0 + 1, t, seeds, this.bx[1], this.by[1]);
-    const fuse = seg(s, 7.75, 8);
+    f.mems = st.mems.map((m) => ({ ...m }));
+    f.field = st.field;
+    f.ctrl = { ...st.ctrl };
+    this.statePositions(k, seeds, f.x, f.y);
     for (let i = 0; i < NP; i++) {
-      f.x[i] = lerp(this.bx[0][i], this.bx[1][i], u);
-      f.y[i] = lerp(this.by[0][i], this.by[1][i], u);
-      const small = (sl: number) => (sl >= 2 ? 0.8 : 1);
-      f.size[i] = lerp(small(a.slot(i)), small(b.slot(i)), u) * (1 - fuse);
+      f.size[i] = st.slot(i) >= 2 ? 0.8 : 1;
       f.hot[i] = 0;
     }
-    this.fault(f);
-
-    f.moats = f.mems.filter((m) => m.a > 0.05).map((m) => ({ x: m.x, y: m.y, r: m.R + 26, a: clamp(m.a) }));
+    if (k === 6) this.fault(f);
     return f;
-  }
-
-  /** The control: invisible in "today", carried out through the wall in the shift, then state to state. */
-  private controlAt(s: number, u: number, a: Ctrl, b: Ctrl): Ctrl {
-    if (s >= 1 && s < 2) {
-      const hk = this.shiftItems()[0];
-      return { x: hk.x, y: hk.y, r: 9 * seg(hk.c, 0.4, 1), a: seg(hk.c, 0.4, 0.9), morph: 0 };
-    }
-    return {
-      x: lerp(a.x, b.x, u),
-      y: lerp(a.y, b.y, u),
-      r: lerp(a.r, b.r, u),
-      a: lerp(a.a, b.a, u),
-      morph: lerp(a.morph, b.morph, u),
-    };
   }
 
   /** Before the rewind, agents near a fault turn red; the rewind clears them. */
   private fault(f: JourneyFrame) {
-    const w = near(this.s, 6);
-    if (w <= 0.02) return;
     const c = this.cyc(4.6, 0, 0.6);
-    const on = seg(c, 0.05, 0.22) * (1 - seg(c, 0.42, 0.58)) * w;
+    const on = seg(c, 0.05, 0.22) * (1 - seg(c, 0.42, 0.58));
     if (on <= 0.01) return;
     const g = f.mems[0];
     const fx = g.x + g.R * 0.25;
@@ -292,12 +248,9 @@ export class Journey {
 
   /** The four things the shift carries out: where they start inside and where they land outside. */
   private shiftItems() {
-    const s = this.s;
-    const v = clamp(s - 1);
-    // inside positions follow the primary computer as it moves from state 1 to 2
-    const g = s < 2 ? lerpMem(A1, A2, eIO(v)) : A2;
+    const g = this.shiftG;
     return SHIFT_ITEMS.map((it, k) => {
-      const c = s >= 2 ? 1 : eIO(seg(v, k * 0.13, k * 0.13 + 0.5));
+      const c = eIO(seg(this.shiftV, k * 0.1, k * 0.1 + 0.6));
       const ix = g.x + it.ix * g.R;
       const iy = g.y + it.iy * g.R;
       const out = it.out(A2);
@@ -308,39 +261,37 @@ export class Journey {
   // =====================================================================================
   // Drawing. Under the agents: lanes and links. Over them: plaques, holds and marks.
   // =====================================================================================
-  paintUnder(P: Painter, f: JourneyFrame, w: number) {
-    const s = this.s;
-    this.paintShiftUnder(P, w * shiftAlpha(s));
-    this.paintRecord(P, f, w * near(s, 4));
-    this.paintBoundaryLanes(P, f, w * near(s, 5));
-    this.paintExtensionLines(P, f, w * near(s, 7));
+  /** The plaques and links of state k at alpha a, around the boundaries now on screen (f.mems). */
+  paintUnder(P: Painter, f: JourneyFrame, k: number, a: number) {
+    if (a <= 0.004) return;
+    if (k === 1 || k === 2) this.paintShiftUnder(P, a);
+    else if (k === 4) this.paintRecord(P, f, a);
+    else if (k === 5) this.paintBoundaryLanes(P, f, a);
+    else if (k === 7) this.paintExtensionLines(P, f, a);
   }
 
-  paintOver(P: Painter, f: JourneyFrame, w: number) {
-    const s = this.s;
-    this.paintShiftOver(P, w * shiftAlpha(s));
-    this.paintComputers(P, f, w * near(s, 3));
-    this.paintBoundaryOver(P, f, w * near(s, 5));
-    this.paintRewind(P, f, w * near(s, 6));
-    this.paintExtensionActs(P, f, w * near(s, 7));
-    const fuse = eIO(seg(s, 7.7, 8)) * w;
-    if (fuse > 0) paintBrackets(P, MARK.x, MARK.y, COL_S, P.pal.ink, fuse);
+  paintOver(P: Painter, f: JourneyFrame, k: number, a: number) {
+    if (a <= 0.004) return;
+    if (k === 1 || k === 2) this.paintShiftOver(P, a);
+    else if (k === 3) this.paintComputers(P, f, a);
+    else if (k === 5) this.paintBoundaryOver(P, f, a);
+    else if (k === 6) this.paintRewind(P, f, a);
+    else if (k === 7) this.paintExtensionActs(P, f, a);
   }
 
   /** The boundaries: primary (with its flex), peer or fork, and the three extensions. */
-  paintMems(P: Painter, f: JourneyFrame, w: number) {
+  paintMems(P: Painter, mems: readonly Mem[]) {
     const c = P.ctx;
-    f.mems.forEach((m, j) => {
-      const a = m.a * (j === 0 ? 1 : w);
-      if (a <= 0.004 || m.R <= 1) return;
+    mems.forEach((m, j) => {
+      if (m.a <= 0.004 || m.R <= 1) return;
       const color = m.ind > 0.01 ? mix(P.pal.ink, P.pal.opinion, m.ind) : P.pal.ink;
-      P.stroke(color, a, P.BW);
+      P.stroke(color, m.a, P.BW);
       if (m.dash > 0.01) c.setLineDash([16, 16 * m.dash]);
-      P.ring(m.x, m.y, m.R, 0, TAU, j === 0 ? this.flex : null, 1, m.hull);
+      P.ring(m.x, m.y, m.R, 0, TAU, j === 0 ? this.flex : null, 1);
       c.stroke();
       c.setLineDash([]);
-      if (m.dbl > 0.01 && m.hull < 0.5) {
-        P.stroke(color, a * m.dbl * 0.4, P.HW);
+      if (m.dbl > 0.01) {
+        P.stroke(color, m.a * m.dbl * 0.4, P.HW);
         P.ring(m.x, m.y, m.R + 10, 0, TAU, j === 0 ? this.flex : null, 1);
         c.stroke();
       }
@@ -652,7 +603,7 @@ export class Journey {
 
   private paintExtensionLines(P: Painter, f: JourneyFrame, a: number) {
     if (a <= 0.004) return;
-    const active = extensionActAt(this.t);
+    const active = this.activeExt();
     this.actPoints(f).forEach(({ e, ang, x, y }, k) => {
       const from = { x: e.x - Math.cos(ang) * (e.R + 10), y: e.y - Math.sin(ang) * (e.R + 10) };
       P.stroke(P.pal.ink, a * (k === active ? 0.6 : 0.25), P.HW);
@@ -666,7 +617,7 @@ export class Journey {
     const pal = P.pal;
     const L = this.L;
     const names = ['auto-mode, inverted', 'claims vs. facts', 'deploy guard'];
-    const active = extensionActAt(this.t);
+    const active = this.activeExt();
     const c = this.calm ? 0.68 : (this.t % EXT_PERIOD) / EXT_PERIOD;
     const shown = seg(c, 0.3, 0.42) * (1 - seg(c, 0.9, 1)) * a;
     rail(P, f.ctrl.x, f.ctrl.y, a);
@@ -733,8 +684,6 @@ const SHIFT_ITEMS: ReadonlyArray<{ ix: number; iy: number; out: (g: Mem) => { x:
 
 /** In "today", the agents reach for what sits inside with them. */
 const REACH = SHIFT_ITEMS.map((it) => ({ x: it.ix, y: it.iy, w: 0.1 }));
-
-const shiftAlpha = (s: number) => seg(s, 0.45, 0.95) * (1 - seg(s, 2.3, 2.75));
 
 const cycle = (t: number, period: number, offset = 0) => ((((t + offset) % period) + period) % period) / period;
 

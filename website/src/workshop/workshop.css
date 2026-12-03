@@ -7,8 +7,7 @@
   --ws-radius: 3px;
 }
 
-/* The Workshop's content keeps the page's wide measure and fills the height, so the footer sits at the bottom. */
-main.workshop { display: flex; flex-direction: column; width: 100%; max-width: var(--wide); margin: 0 auto; }
+/* Fill remaining height in .page-shell so footer sits at the bottom. */
 #workshop-root, .ws { flex: 1 0 auto; display: flex; flex-direction: column; }
 .ws {
   padding: 0 var(--gutter) 28px;

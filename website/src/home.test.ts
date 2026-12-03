@@ -44,15 +44,16 @@ describe('the home page', () => {
     expect(doc.querySelector('meta[property="og:title"]')?.getAttribute('content')).toBe('Silo');
   });
 
-  it('is one journey: the hero stage and every card in one section, then the notice, with no promo strip', () => {
-    const blocks = [...doc.querySelectorAll('main > *')].map((node) => `${node.tagName}.${node.className.split(' ')[0]}`);
-    expect(blocks).toEqual(['SECTION.hero', 'DIV.notice']);
-    expect(doc.querySelector('.strip, .band, [data-instrument], .axis')).toBeNull();
-    // The cards live inside the stage, after its pinned frame and its controls, so the same canvas stays beside them.
-    const stage = doc.querySelector('[data-video-stage]')!;
-    expect([...stage.children].map((el) => el.className.split(' ')[0])).toEqual(['stage-pin', 'stage-dock', 'steps']);
-    expect(stage.querySelector('.stage-pin [data-stage-viewport]')).not.toBeNull();
-    expect(stage.querySelector('.stage-dock [data-stage-controls]')).not.toBeNull();
+  it('sits in the hairline frame: hero, explorer, spec strip, closing and notice, each a joint row', () => {
+    expect(doc.querySelector('body > .page-shell > header.site-header.joint')).not.toBeNull();
+    expect(doc.querySelector('body > .page-shell > footer.site-footer.joint')).not.toBeNull();
+    const blocks = [...doc.querySelectorAll('main > *')].map((node) => `${node.tagName}.${node.className}`);
+    expect(blocks).toEqual(['SECTION.hero joint', 'SECTION.explorer joint', 'P.spec-strip joint', 'SECTION.closing joint', 'DIV.notice joint']);
+    expect(doc.querySelector('.strip, .band, [data-instrument], .axis, .steps')).toBeNull();
+    // the hero's stage holds the canvas; the explorer's cell is where that same canvas docks
+    expect(doc.querySelector('[data-video-stage] [data-stage-viewport] [data-stage-canvas]')).not.toBeNull();
+    expect(doc.querySelectorAll('[data-stage-canvas]')).toHaveLength(1);
+    expect(doc.querySelector('[data-explorer-cell] [data-explorer-slot]')).not.toBeNull();
     expect([...doc.querySelectorAll('script[type="module"]')].map((node) => node.getAttribute('src'))).toEqual(['/src/home.ts']);
   });
 
@@ -72,37 +73,37 @@ describe('the home page', () => {
   it('keeps domain policy like spend budgets and package age in the extensions band, not the core rules card', () => {
     const rulesCardText = doc.querySelector('[data-step="5"]')?.textContent ?? '';
     expect(rulesCardText).not.toMatch(/spend|package age|\$25/i);
-    const extLead = doc.querySelector('[data-step="7"] .step-body')?.textContent ?? '';
+    const extLead = doc.querySelector('[data-step="7"] .card-body')?.textContent ?? '';
     expect(extLead).toMatch(/spend budgets/i);
     expect(extLead).toMatch(/package-age/i);
     expect(doc.querySelector('main')?.textContent ?? '').not.toMatch(/\bjbd2\b|boundary TLS/i);
   });
 
-  it('tells the story in eight short cards that each name one state of the sculpture, and ends on one action', () => {
-    expect([...doc.querySelectorAll('[data-journey-steps] > [data-step]')].map((el) => el.getAttribute('data-step'))).toEqual([
-      '1', '2', '3', '4', '5', '6', '7', '8',
+  it('explores seven compact cards in three groups, each one state of the sculpture, with prev, next and a way back up', () => {
+    expect(text('.explorer-group')).toEqual(['01 · the shift', '02 · primitives', '03 · extensions']);
+    expect([...doc.querySelectorAll('[data-explorer] .card')].map((el) => el.getAttribute('data-step'))).toEqual(['1', '2', '3', '4', '5', '6', '7']);
+    expect(text('.card-tag')).toEqual(['today · inside', 'silo · outside', 'computers', 'outside record', 'boundary', 'rewind & forks', 'extensions']);
+    expect(text('.card-title')).toEqual([
+      'Guessing live, or rules the agent can reach',
+      'Full access inside, deterministic primitives outside',
+      'Isolated macOS and Linux computers',
+      'Untamperable record from outside',
+      'Exact rules and off-computer secrets',
+      'Whole-computer rewind and instant forks',
+      'Isolated extensions',
     ]);
-    expect(text('.step-tag')).toEqual([
-      'today · inside the environment',
-      'silo · outside the computer',
-      'computers',
-      'outside record',
-      'boundary',
-      'rewind & forks',
-      'extensions',
-      'workshop',
-    ]);
-    // Each card is at most two sentences, so the page stays short.
-    for (const body of text('.step-body')) expect((body ?? '').split(/(?<=\.)\s/).length).toBeLessThanOrEqual(2);
-    // Every card but the last can be clicked to bring its state into view.
+    // Each card is at most two sentences, so the explorer stays compact.
+    for (const body of text('.card-body')) expect((body ?? '').split(/(?<=\.)\s/).length).toBeLessThanOrEqual(2);
     expect([...doc.querySelectorAll('[data-step-go]')].map((el) => el.getAttribute('data-step-go'))).toEqual(['1', '2', '3', '4', '5', '6', '7']);
-    expect(text('.step-examples b')).toEqual(['Auto-mode, inverted', 'Claims vs. facts', 'Deploy guard']);
-    expect(doc.querySelector('.step-examples')?.getAttribute('aria-label')).toBe('Example extensions built upon the primitives');
-    expect(text('[data-step="8"] .button span')).toEqual(['Open Workshop']);
+    expect(text('[data-ext-go] .ex-name')).toEqual(['Auto-mode, inverted', 'Claims vs. facts', 'Deploy guard']);
+    expect(doc.querySelector('.card-examples')?.getAttribute('aria-label')).toBe('Example extensions built upon the primitives');
+    expect(doc.querySelector('[data-explorer-prev]')?.getAttribute('aria-label')).toBe('Previous state');
+    expect(doc.querySelector('[data-explorer-next]')?.getAttribute('aria-label')).toBe('Next state');
+    expect(text('[data-explorer-top]')).toEqual(['Walkthrough']);
+    expect(text('.spec-label')).toEqual(['zero lock-in']);
+    expect(text('#deeper .button span')).toEqual(['Open Workshop']);
     expect(doc.querySelector('[data-jump-video]')).toBeNull();
-    // The journey draws one state per card, and the close is the mark.
-    expect(journey).toMatch(/export const JOURNEY_LAST = 8;/);
-    expect(journey).toMatch(/paintBrackets/);
+    expect(journey).toMatch(/export const JOURNEY_LAST = 7;/);
   });
 
   it('has the shared header and footer navigation', () => {

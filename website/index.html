@@ -78,8 +78,8 @@
       </defs>
     </svg>
     <a class="skip-link" href="#main">Skip to content</a>
-    <div class="site">
-      <header class="site-header">
+    <div class="page-shell">
+      <header class="site-header joint">
         <a class="brand" href="/" aria-label="Silo home"
           ><svg width="20" height="20" aria-hidden="true"><use href="#silo" /></svg
           ><span>Silo</span></a
@@ -102,7 +102,7 @@
         </div>
       </header>
       <main id="main">
-        <section class="hero journey" aria-labelledby="hero-title">
+        <section class="hero joint" aria-labelledby="hero-title">
           <div class="hero-copy">
             <h1 id="hero-title">Computers for agents, built on deterministic primitives.</h1>
             <p class="pitch">
@@ -111,261 +111,297 @@
           </div>
 
           <div class="stage is-idle" id="watch" data-video-stage data-active="overview">
-            <div class="stage-pin" data-stage-pin>
-              <figure class="stage-frame" id="stage-panel" role="tabpanel" aria-labelledby="tab-overview" aria-describedby="stage-caption">
-                <figcaption class="sr-only" id="stage-caption">
-                  Two interactive narrated walkthroughs introduce Silo: Product overview (2:41) and Technical overview (4:21).
-                </figcaption>
-                <div class="stage-viewport" data-stage-viewport>
-                  <div class="stage-canvas" data-stage-canvas aria-hidden="true"></div>
-                  <audio
-                    class="stage-audio"
-                    data-stage-audio
-                    src="/audio/silo-overview.m4a"
-                    preload="none"
-                  ></audio>
+            <figure class="stage-frame" id="stage-panel" role="tabpanel" aria-labelledby="tab-overview" aria-describedby="stage-caption">
+              <figcaption class="sr-only" id="stage-caption">
+                Two interactive narrated walkthroughs introduce Silo: Product overview (2:41) and Technical overview (4:21).
+              </figcaption>
+              <div class="stage-viewport" data-stage-viewport>
+                <div class="stage-canvas" data-stage-canvas aria-hidden="true"></div>
+                <audio
+                  class="stage-audio"
+                  data-stage-audio
+                  src="/audio/silo-overview.m4a"
+                  preload="none"
+                ></audio>
+                <button
+                  class="stage-play"
+                  type="button"
+                  data-video-play
+                  aria-label="Play Product overview, 2 minutes 41 seconds"
+                >
+                  <span class="stage-play-disc" aria-hidden="true">
+                    <svg class="stage-play-icon" viewBox="0 0 16 16"><use href="#play-mark" /></svg>
+                  </span>
+                  <span class="stage-play-copy">
+                    <span class="stage-play-title" data-video-play-title>Play product overview</span>
+                    <span class="stage-play-meta" data-video-play-meta>2:41 · narrated</span>
+                  </span>
+                </button>
+                <div class="stage-ended" data-video-ended hidden>
+                  <div class="stage-ended-actions">
+                    <button class="button primary" type="button" data-video-next>
+                      <span data-video-next-label>Watch technical overview (4:21)</span>
+                      <svg class="go" aria-hidden="true"><use href="#go" /></svg>
+                    </button>
+                    <a class="button primary" href="/workshop" data-video-workshop hidden>
+                      <span>Open Workshop</span>
+                      <svg class="go" aria-hidden="true"><use href="#go" /></svg>
+                    </a>
+                    <button class="button" type="button" data-video-replay>
+                      <svg class="stage-replay-icon" viewBox="0 0 16 16" aria-hidden="true"><use href="#replay-mark" /></svg>
+                      <span>Replay</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div class="stage-sub" data-stage-subtitle></div>
+            </figure>
+            <div class="stage-controls" data-stage-controls>
+              <div
+                class="stage-scrub"
+                data-stage-scrub
+                role="slider"
+                tabindex="0"
+                aria-label="Playback position"
+                aria-valuemin="0"
+                aria-valuemax="161"
+                aria-valuenow="0"
+                aria-valuetext="0:00 of 2:41"
+              >
+                <div class="stage-scrub-track">
+                  <div class="stage-scrub-buffer" aria-hidden="true"></div>
+                  <div class="stage-scrub-hover" data-stage-scrub-hover aria-hidden="true"></div>
+                  <div class="stage-scrub-fill" data-stage-scrub-fill></div>
+                  <div class="stage-ticks" data-stage-ticks aria-hidden="true"></div>
+                  <span class="stage-scrub-thumb" data-stage-scrub-thumb aria-hidden="true"></span>
+                </div>
+                <span class="stage-tip" data-stage-tip aria-hidden="true"></span>
+              </div>
+              <div class="stage-bar">
+                <div class="stage-bar-left">
                   <button
-                    class="stage-play"
+                    class="stage-btn stage-toggle"
                     type="button"
-                    data-video-play
-                    aria-label="Play Product overview, 2 minutes 41 seconds"
+                    data-stage-toggle
+                    aria-label="Play"
+                    title="Play (Space)"
                   >
-                    <span class="stage-play-disc" aria-hidden="true">
-                      <svg class="stage-play-icon" viewBox="0 0 16 16"><use href="#play-mark" /></svg>
-                    </span>
-                    <span class="stage-play-copy">
-                      <span class="stage-play-title" data-video-play-title>Play product overview</span>
-                      <span class="stage-play-meta" data-video-play-meta>2:41 · narrated</span>
-                    </span>
+                    <svg class="stage-btn-icon is-play" viewBox="0 0 16 16" aria-hidden="true"><use href="#play-mark" /></svg>
+                    <svg class="stage-btn-icon is-pause" viewBox="0 0 16 16" aria-hidden="true"><use href="#pause-mark" /></svg>
+                    <span class="stage-toggle-label" data-stage-toggle-label>Play</span>
                   </button>
-                  <div class="stage-ended" data-video-ended hidden>
-                    <div class="stage-ended-actions">
-                      <button class="button primary" type="button" data-video-next>
-                        <span data-video-next-label>Watch technical overview (4:21)</span>
-                        <svg class="go" aria-hidden="true"><use href="#go" /></svg>
-                      </button>
-                      <a class="button primary" href="/workshop" data-video-workshop hidden>
-                        <span>Open Workshop</span>
-                        <svg class="go" aria-hidden="true"><use href="#go" /></svg>
-                      </a>
-                      <button class="button" type="button" data-video-replay>
-                        <svg class="stage-replay-icon" viewBox="0 0 16 16" aria-hidden="true"><use href="#replay-mark" /></svg>
-                        <span>Replay</span>
-                      </button>
-                    </div>
-                  </div>
-                </div>
-                <div class="stage-sub" data-stage-subtitle></div>
-              </figure>
-            </div>
-            <div class="stage-dock" data-stage-dock>
-              <div class="stage-controls" data-stage-controls>
-                <div
-                  class="stage-scrub"
-                  data-stage-scrub
-                  role="slider"
-                  tabindex="0"
-                  aria-label="Playback position"
-                  aria-valuemin="0"
-                  aria-valuemax="161"
-                  aria-valuenow="0"
-                  aria-valuetext="0:00 of 2:41"
-                >
-                  <div class="stage-scrub-track">
-                    <div class="stage-scrub-buffer" aria-hidden="true"></div>
-                    <div class="stage-scrub-hover" data-stage-scrub-hover aria-hidden="true"></div>
-                    <div class="stage-scrub-fill" data-stage-scrub-fill></div>
-                    <div class="stage-ticks" data-stage-ticks aria-hidden="true"></div>
-                    <span class="stage-scrub-thumb" data-stage-scrub-thumb aria-hidden="true"></span>
-                  </div>
-                  <span class="stage-tip" data-stage-tip aria-hidden="true"></span>
-                </div>
-                <div class="stage-bar">
-                  <div class="stage-bar-left">
+                  <span class="stage-time" data-stage-time><span data-stage-time-now>2:41</span><span class="stage-time-total" data-stage-time-total></span></span>
+                  <div class="stage-chapter-wrap" data-stage-chapter-wrap>
                     <button
-                      class="stage-btn stage-toggle"
+                      class="stage-chapter-btn"
                       type="button"
-                      data-stage-toggle
-                      aria-label="Play"
-                      title="Play (Space)"
-                    >
-                      <svg class="stage-btn-icon is-play" viewBox="0 0 16 16" aria-hidden="true"><use href="#play-mark" /></svg>
-                      <svg class="stage-btn-icon is-pause" viewBox="0 0 16 16" aria-hidden="true"><use href="#pause-mark" /></svg>
-                      <span class="stage-toggle-label" data-stage-toggle-label>Play</span>
-                    </button>
-                    <span class="stage-time" data-stage-time><span data-stage-time-now>2:41</span><span class="stage-time-total" data-stage-time-total></span></span>
-                    <div class="stage-chapter-wrap" data-stage-chapter-wrap>
-                      <button
-                        class="stage-chapter-btn"
-                        type="button"
-                        data-stage-chapter-btn
-                        aria-haspopup="menu"
-                        aria-expanded="false"
-                        aria-controls="stage-chapter-menu"
-                      >
-                        <span class="stage-chapter" data-stage-chapter></span>
-                        <svg class="stage-caret" viewBox="0 0 12 12" aria-hidden="true"><use href="#chevron-down" /></svg>
-                      </button>
-                      <div class="stage-chapter-menu" id="stage-chapter-menu" role="menu" aria-label="Chapters" data-stage-chapter-menu hidden></div>
-                    </div>
-                  </div>
-                  <div class="stage-bar-right">
-                    <button
-                      class="stage-btn stage-btn-text"
-                      type="button"
-                      data-stage-transcript-btn
+                      data-stage-chapter-btn
+                      aria-haspopup="menu"
                       aria-expanded="false"
-                      aria-controls="stage-transcript"
-                      title="Toggle transcript"
-                    >Transcript</button>
-                    <button
-                      class="stage-btn stage-btn-text is-on"
-                      type="button"
-                      data-stage-cc
-                      aria-pressed="true"
-                      aria-label="CC subtitles"
-                      title="Toggle subtitles (C)"
-                    >CC</button>
-                    <button
-                      class="stage-btn stage-btn-text"
-                      type="button"
-                      data-stage-speed
-                      aria-label="Playback speed 1x"
-                      title="Playback speed"
-                    >1x</button>
-                    <button
-                      class="stage-btn"
-                      type="button"
-                      data-stage-mute
-                      aria-pressed="false"
-                      aria-label="Mute"
-                      title="Mute (M)"
+                      aria-controls="stage-chapter-menu"
                     >
-                      <svg class="stage-btn-icon is-vol-on" viewBox="0 0 16 16" aria-hidden="true"><use href="#vol-on" /></svg>
-                      <svg class="stage-btn-icon is-vol-off" viewBox="0 0 16 16" aria-hidden="true"><use href="#vol-off" /></svg>
+                      <span class="stage-chapter" data-stage-chapter></span>
+                      <svg class="stage-caret" viewBox="0 0 12 12" aria-hidden="true"><use href="#chevron-down" /></svg>
                     </button>
-                    <button
-                      class="stage-btn"
-                      type="button"
-                      data-stage-fullscreen
-                      aria-pressed="false"
-                      aria-label="Fullscreen"
-                      title="Fullscreen (F)"
-                    >
-                      <svg class="stage-btn-icon is-fs-enter" viewBox="0 0 16 16" aria-hidden="true"><use href="#fs-enter" /></svg>
-                      <svg class="stage-btn-icon is-fs-exit" viewBox="0 0 16 16" aria-hidden="true"><use href="#fs-exit" /></svg>
-                    </button>
+                    <div class="stage-chapter-menu" id="stage-chapter-menu" role="menu" aria-label="Chapters" data-stage-chapter-menu hidden></div>
                   </div>
                 </div>
-              </div>
-
-              <div class="reel-tabs" role="tablist" aria-label="Silo walkthroughs">
-                <button
-                  class="reel-tab is-active"
-                  type="button"
-                  role="tab"
-                  id="tab-overview"
-                  aria-selected="true"
-                  aria-controls="stage-panel"
-                  tabindex="0"
-                  data-video-tab="overview"
-                >
-                  <span class="reel-head">
-                    <span class="reel-num">01</span>
-                    <span class="reel-name">Product overview</span>
-                    <span class="reel-time">2:41</span>
-                  </span>
-                  <span class="reel-desc">Computers, boundary keys, outside record &amp; rewind</span>
-                </button>
-                <button
-                  class="reel-tab"
-                  type="button"
-                  role="tab"
-                  id="tab-architecture"
-                  aria-selected="false"
-                  aria-controls="stage-panel"
-                  tabindex="-1"
-                  data-video-tab="architecture"
-                >
-                  <span class="reel-head">
-                    <span class="reel-num">02</span>
-                    <span class="reel-name">Technical overview</span>
-                    <span class="reel-time">4:21</span>
-                  </span>
-                  <span class="reel-desc">Helpers, TLS, disk journal, Zig core &amp; verification</span>
-                </button>
-              </div>
-              <div class="stage-transcript" id="stage-transcript" data-stage-transcript hidden></div>
-              <noscript>
-                <div class="stage-noscript">
-                  <p>Enable JavaScript for the interactive visual walkthroughs, or listen directly:</p>
-                  <p>
-                    <a href="/audio/silo-overview.m4a">Product overview (2:41)</a>,
-                    <a href="/audio/silo-architecture.m4a">Technical overview (4:21)</a>.
-                  </p>
+                <div class="stage-bar-right">
+                  <button
+                    class="stage-btn stage-btn-text"
+                    type="button"
+                    data-stage-transcript-btn
+                    aria-expanded="false"
+                    aria-controls="stage-transcript"
+                    title="Toggle transcript"
+                  >Transcript</button>
+                  <button
+                    class="stage-btn stage-btn-text is-on"
+                    type="button"
+                    data-stage-cc
+                    aria-pressed="true"
+                    aria-label="CC subtitles"
+                    title="Toggle subtitles (C)"
+                  >CC</button>
+                  <button
+                    class="stage-btn stage-btn-text"
+                    type="button"
+                    data-stage-speed
+                    aria-label="Playback speed 1x"
+                    title="Playback speed"
+                  >1x</button>
+                  <button
+                    class="stage-btn"
+                    type="button"
+                    data-stage-mute
+                    aria-pressed="false"
+                    aria-label="Mute"
+                    title="Mute (M)"
+                  >
+                    <svg class="stage-btn-icon is-vol-on" viewBox="0 0 16 16" aria-hidden="true"><use href="#vol-on" /></svg>
+                    <svg class="stage-btn-icon is-vol-off" viewBox="0 0 16 16" aria-hidden="true"><use href="#vol-off" /></svg>
+                  </button>
+                  <button
+                    class="stage-btn"
+                    type="button"
+                    data-stage-fullscreen
+                    aria-pressed="false"
+                    aria-label="Fullscreen"
+                    title="Fullscreen (F)"
+                  >
+                    <svg class="stage-btn-icon is-fs-enter" viewBox="0 0 16 16" aria-hidden="true"><use href="#fs-enter" /></svg>
+                    <svg class="stage-btn-icon is-fs-exit" viewBox="0 0 16 16" aria-hidden="true"><use href="#fs-exit" /></svg>
+                  </button>
                 </div>
-              </noscript>
+              </div>
             </div>
-            <ol class="steps" role="list" aria-label="How Silo works" data-journey-steps>
-              <li class="step" data-step="1">
-                <p class="step-tag">today · inside the environment</p>
-                <h2 class="step-title"><button type="button" data-step-go="1">Guessing live, or rules the agent can reach</button></h2>
-                <p class="step-body">Classifiers block normal work and can be tricked. Hooks, logs and keys sit inside the system the agent controls.</p>
-              </li>
-              <li class="step" data-step="2">
-                <p class="step-tag is-silo">silo · outside the computer</p>
-                <h2 class="step-title"><button type="button" data-step-go="2">Full access inside, deterministic primitives outside</button></h2>
-                <p class="step-body">Agents work with sudo in isolated computers. Rules, the record, secrets and checkpoints stay outside, where nothing inside can reach them.</p>
-              </li>
-              <li class="step" data-step="3">
-                <p class="step-tag">computers</p>
-                <h2 class="step-title"><button type="button" data-step-go="3">Isolated macOS and Linux computers</button></h2>
-                <p class="step-body">Peer virtual machines on your machines, made from base images, plain-text recipes or checkpoints. Agents get sudo and their own screen.</p>
-              </li>
-              <li class="step" data-step="4">
-                <p class="step-tag">outside record</p>
-                <h2 class="step-title"><button type="button" data-step-go="4">A record nothing inside can edit</button></h2>
-                <p class="step-body">Disk writes and network calls, including every call to a model, land in an append-only, hash-chained record. Reports stay unverified, and opinions are kept apart.</p>
-              </li>
-              <li class="step" data-step="5">
-                <p class="step-tag">boundary</p>
-                <h2 class="step-title"><button type="button" data-step-go="5">Exact rules and off-computer secrets</button></h2>
-                <p class="step-body">Real keys never enter a computer: placeholders are swapped outside, only for allowed hosts. Reports and opinions can only trigger protective precautions.</p>
-              </li>
-              <li class="step" data-step="6">
-                <p class="step-tag">rewind &amp; forks</p>
-                <h2 class="step-title"><button type="button" data-step-go="6">Whole-computer rewind and instant forks</button></h2>
-                <p class="step-body">Copy-on-write checkpoints cover files, packages and local databases beyond Git. Rewind in one click, or fork with zero copied secrets.</p>
-              </li>
-              <li class="step" data-step="7">
-                <p class="step-tag">extensions</p>
-                <h2 class="step-title"><button type="button" data-step-go="7">Small composable core, isolated extensions</button></h2>
-                <p class="step-body">Build spend budgets, package-age rules or your own checks. Each extension runs in its own computer and can only read records, alert, hold, pause or deny.</p>
-                <ul class="step-examples" role="list" aria-label="Example extensions built upon the primitives">
-                  <li data-ext="0"><b>Auto-mode, inverted</b> checks a held call from your prompt alone</li>
-                  <li data-ext="1"><b>Claims vs. facts</b> compares an agent's summary with the record</li>
-                  <li data-ext="2"><b>Deploy guard</b> holds a deploy and dry-runs it in a fork</li>
-                </ul>
-              </li>
-              <li class="step step-close" data-step="8" id="deeper">
-                <p class="step-tag">workshop</p>
-                <h2 class="step-title">Built in the open</h2>
-                <p class="step-body">The architecture map, guarantees checked in code and open decisions are public in the Workshop.</p>
-                <a class="button primary" href="/workshop">
-                  <span>Open Workshop</span>
-                  <svg class="go" aria-hidden="true"><use href="#go" /></svg>
-                </a>
-              </li>
-            </ol>
+
+            <div class="reel-tabs" role="tablist" aria-label="Silo walkthroughs">
+              <button
+                class="reel-tab is-active"
+                type="button"
+                role="tab"
+                id="tab-overview"
+                aria-selected="true"
+                aria-controls="stage-panel"
+                tabindex="0"
+                data-video-tab="overview"
+              >
+                <span class="reel-head">
+                  <span class="reel-num">01</span>
+                  <span class="reel-name">Product overview</span>
+                  <span class="reel-time">2:41</span>
+                </span>
+                <span class="reel-desc">Computers, boundary keys, outside record &amp; rewind</span>
+              </button>
+              <button
+                class="reel-tab"
+                type="button"
+                role="tab"
+                id="tab-architecture"
+                aria-selected="false"
+                aria-controls="stage-panel"
+                tabindex="-1"
+                data-video-tab="architecture"
+              >
+                <span class="reel-head">
+                  <span class="reel-num">02</span>
+                  <span class="reel-name">Technical overview</span>
+                  <span class="reel-time">4:21</span>
+                </span>
+                <span class="reel-desc">Helpers, TLS, disk journal, Zig core &amp; verification</span>
+              </button>
+            </div>
+            <div class="stage-transcript" id="stage-transcript" data-stage-transcript hidden></div>
+            <noscript>
+              <div class="stage-noscript">
+                <p>Enable JavaScript for the interactive visual walkthroughs, or listen directly:</p>
+                <p>
+                  <a href="/audio/silo-overview.m4a">Product overview (2:41)</a>,
+                  <a href="/audio/silo-architecture.m4a">Technical overview (4:21)</a>.
+                </p>
+              </div>
+            </noscript>
           </div>
         </section>
 
-        <div class="notice" role="note">
+        <section class="explorer joint" id="explore" aria-labelledby="explore-title" data-explorer>
+          <h2 class="sr-only" id="explore-title">How Silo works</h2>
+          <div class="explorer-cards">
+            <p class="explorer-group">01 · the shift</p>
+            <ol class="cards" role="list">
+              <li class="card" data-step="1">
+                <p class="card-tag">today · inside</p>
+                <h3 class="card-title"><button type="button" data-step-go="1">Guessing live, or rules the agent can reach</button></h3>
+                <p class="card-body">Classifiers block normal work and can be tricked. Hooks, logs and keys sit inside the system the agent controls.</p>
+              </li>
+              <li class="card" data-step="2">
+                <p class="card-tag">silo · outside</p>
+                <h3 class="card-title"><button type="button" data-step-go="2">Full access inside, deterministic primitives outside</button></h3>
+                <p class="card-body">Agents work with sudo in isolated computers. Rules, the record, secrets and checkpoints stay outside, out of their reach.</p>
+              </li>
+            </ol>
+            <p class="explorer-group">02 · primitives</p>
+            <ol class="cards" role="list">
+              <li class="card" data-step="3">
+                <p class="card-tag">computers</p>
+                <h3 class="card-title"><button type="button" data-step-go="3">Isolated macOS and Linux computers</button></h3>
+                <p class="card-body">Peer virtual machines from base images, plain-text recipes or checkpoints. Agents get sudo and a screen of their own.</p>
+              </li>
+              <li class="card" data-step="4">
+                <p class="card-tag">outside record</p>
+                <h3 class="card-title"><button type="button" data-step-go="4">Untamperable record from outside</button></h3>
+                <p class="card-body">Disk writes and network calls, including every model call, land in a hash-chained record. Reports stay unverified and opinions apart.</p>
+              </li>
+              <li class="card" data-step="5">
+                <p class="card-tag">boundary</p>
+                <h3 class="card-title"><button type="button" data-step-go="5">Exact rules and off-computer secrets</button></h3>
+                <p class="card-body">Real keys never enter a computer: placeholders are swapped outside for allowed hosts. Reports and opinions can only trigger precautions.</p>
+              </li>
+              <li class="card" data-step="6">
+                <p class="card-tag">rewind &amp; forks</p>
+                <h3 class="card-title"><button type="button" data-step-go="6">Whole-computer rewind and instant forks</button></h3>
+                <p class="card-body">Checkpoints cover files, packages and local databases beyond Git. Rewind in one click, or fork with zero copied secrets.</p>
+              </li>
+            </ol>
+            <p class="explorer-group">03 · extensions</p>
+            <ol class="cards" role="list">
+              <li class="card" data-step="7">
+                <p class="card-tag">extensions</p>
+                <h3 class="card-title"><button type="button" data-step-go="7">Isolated extensions</button></h3>
+                <p class="card-body">Build spend budgets, package-age rules or your own checks. Each runs in its own computer and can only read, alert, hold, pause or deny.</p>
+                <ul class="card-examples" role="list" aria-label="Example extensions built upon the primitives">
+                  <li><button type="button" data-ext-go="0"><span class="ex-num">01</span><span class="ex-name">Auto-mode, inverted</span></button></li>
+                  <li><button type="button" data-ext-go="1"><span class="ex-num">02</span><span class="ex-name">Claims vs. facts</span></button></li>
+                  <li><button type="button" data-ext-go="2"><span class="ex-num">03</span><span class="ex-name">Deploy guard</span></button></li>
+                </ul>
+              </li>
+            </ol>
+          </div>
+          <div class="explorer-stage" data-explorer-cell>
+            <div class="explorer-bar">
+              <p class="explorer-state" data-explorer-label aria-live="polite">01 / 07 · today · inside</p>
+              <div class="explorer-nav">
+                <button type="button" class="explorer-btn" data-explorer-prev aria-label="Previous state" title="Previous state"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M7.5 2.5 4 6l3.5 3.5" /></svg></button>
+                <button type="button" class="explorer-btn" data-explorer-next aria-label="Next state" title="Next state"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M4.5 2.5 8 6 4.5 9.5" /></svg></button>
+                <button type="button" class="explorer-btn explorer-top" data-explorer-top aria-label="Back to the walkthrough" title="Back to the walkthrough"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 7.5 6 4l3.5 3.5" /></svg><span>Walkthrough</span></button>
+              </div>
+            </div>
+            <div class="explorer-slot">
+              <div class="explorer-canvas" data-explorer-slot></div>
+              <p class="explorer-empty">The walkthrough is playing above.</p>
+            </div>
+            <div class="explorer-key" aria-label="What the marks mean">
+              <span><i class="key-control"></i>Silo's control</span>
+              <span><i class="key-hold"></i>Waits for you</span>
+              <span><i class="key-opinion"></i>Opinion</span>
+              <span><i class="key-deny"></i>Denied</span>
+            </div>
+          </div>
+        </section>
+
+        <p class="spec-strip joint"><span class="spec-label">zero lock-in</span><span>Standard disk images, JSON-lines records, signed PR receipts, and 1Password, Vault, Doppler or Infisical secrets.</span></p>
+
+        <section class="closing joint" id="deeper" aria-labelledby="deeper-title">
+          <div class="closing-copy">
+            <h2 class="closing-title" id="deeper-title">Built in the open</h2>
+            <p class="closing-body">The architecture map, guarantees checked in code and open decisions are public in the Workshop.</p>
+          </div>
+          <div class="closing-actions">
+            <a class="button primary" href="/workshop">
+              <span>Open Workshop</span>
+              <svg class="go" aria-hidden="true"><use href="#go" /></svg>
+            </a>
+            <svg class="closing-mark" viewBox="8 8 48 48" aria-hidden="true"><use href="#silo" /></svg>
+          </div>
+        </section>
+
+        <div class="notice joint" role="note">
           <p class="notice-label">in heavy development</p>
           <p>Expect rough edges, breaking changes, no security guarantees and no data migration between versions. Don't keep anything in Silo that isn't backed up.</p>
         </div>
       </main>
-      <footer class="site-footer">
+      <footer class="site-footer joint">
         <nav aria-label="Footer navigation">
           <a href="/workshop">Workshop</a>
           <a href="https://github.com/amontlabs/silo">GitHub<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>

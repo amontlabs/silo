@@ -1,8 +1,7 @@
 import type { StageCanvasController, StageCanvasOptions, StagePointer, ThemeMode } from '../types';
 import { SwarmPointerState, paintPointerField, reactSwarmToPointer } from './interactive';
 import { angDiff, clamp, eIO, eO, lerp, seg, TAU, type Pt } from './math';
-import { COL_CORE, paintCore } from './collimator';
-import { Journey } from './journey';
+import { JOURNEY_A1, JOURNEY_A2, JOURNEY_LAST, Journey, hiddenMem, lerpMem, type Ctrl, type JourneyFrame, type Mem } from './journey';
 import { Flex } from './membrane';
 import { Painter, STAGE_H, STAGE_W, buildField } from './paint';
 import { NP, assignByX, type SwarmSeeds } from './swarm';
@@ -439,11 +438,42 @@ export function createSculptureStage(
   let transition: ActiveTransition | null = null;
   let lastMorphedPose: SculpturePose | null = null;
 
-  // The home page's scroll journey over the idle poster: 0 is the poster itself.
+  // The home page's explorer over the idle poster: 0 is the poster, 1..7 the state beside each card.
+  // A new target morphs pose to pose from whatever is on screen, then the state holds exactly.
+  interface JourneySnap {
+    x: Float32Array;
+    y: Float32Array;
+    size: Float32Array;
+    hot: Float32Array;
+    mems: Mem[];
+    ctrl: Ctrl;
+    field: number;
+  }
+  interface JourneyMorph {
+    from: JourneySnap;
+    fromState: number;
+    /** Alpha the outgoing state's plaques had when this morph began. */
+    fromA: number;
+    toState: number;
+    startSec: number;
+    dur: number;
+  }
   const journey = new Journey();
-  let journeyS = 0;
+  let journeyTarget = 0;
   let journeyScale = 0.5;
-
+  let journeyMorph: JourneyMorph | null = null;
+  let journeyDrawn = false;
+  const newSnap = (): JourneySnap => ({
+    x: new Float32Array(NP),
+    y: new Float32Array(NP),
+    size: new Float32Array(NP),
+    hot: new Float32Array(NP),
+    mems: [],
+    ctrl: { x: 0, y: 0, r: 0, a: 0 },
+    field: 1,
+  });
+  const shown = newSnap();
+  const live = newSnap();
   const resetPointer = () => {
     rawPtr = null;
     wasRawInside = false;
@@ -1211,74 +1241,163 @@ export function createSculptureStage(
     return true;
   };
 
-  /**
-   * The idle poster carried through the scroll journey: the same agents, boundary and control as the
-   * live poster, blended into the journey's states as s grows from 0 and back again as it returns.
-   */
+  const memFromSnap = (m: MemSnap | { x: number; y: number; R: number }, alpha = 1): Mem => ({
+    x: m.x,
+    y: m.y,
+    R: m.R,
+    a: 'alpha' in m ? m.alpha : alpha,
+    dash: 0,
+    dbl: 0,
+    ind: 0,
+  });
+
+  /** The poster as a journey pose: its agents, its boundary and its control. */
+  const posterSnap = (motionT: number, out: JourneySnap) => {
+    if (!film.evalPosterPose) return null;
+    const meta = film.evalPosterPose(motionT, out.x, out.y);
+    out.size.fill(1);
+    out.hot.fill(0);
+    const m = memFromSnap(meta.mem);
+    out.mems = [m, hiddenMem(m), hiddenMem(m), hiddenMem(m), hiddenMem(m)];
+    out.ctrl = { x: meta.amber.x, y: meta.amber.y, r: meta.amber.r, a: 1 };
+    out.field = 1;
+    return meta;
+  };
+
+  /** What is on screen now, as a journey pose: the last journey frame, a morph in flight, a film, or the poster. */
+  const snapshotNow = (): JourneySnap => {
+    const snap = newSnap();
+    if (journeyDrawn) {
+      snap.x.set(shown.x);
+      snap.y.set(shown.y);
+      snap.size.set(shown.size);
+      snap.hot.set(shown.hot);
+      snap.mems = shown.mems.map((m) => ({ ...m }));
+      snap.ctrl = { ...shown.ctrl };
+      snap.field = shown.field;
+      return snap;
+    }
+    const pose = transition ? (lastMorphedPose ?? transition.fromPose) : last && !last.poster && film.capturePose ? film.capturePose() : null;
+    if (pose?.swarm) {
+      snap.x.set(pose.swarm.x);
+      snap.y.set(pose.swarm.y);
+      snap.size.set(pose.swarm.size);
+      const m = pose.mem ? memFromSnap(pose.mem) : memFromSnap({ x: 720, y: 452, R: 278 }, 0);
+      snap.mems = [m, hiddenMem(m), hiddenMem(m), hiddenMem(m), hiddenMem(m)];
+      snap.ctrl = pose.amber ? { x: pose.amber.x, y: pose.amber.y, r: pose.amber.r, a: pose.amber.alpha } : { x: m.x, y: m.y, r: 0, a: 0 };
+      snap.field = pose.fieldAlpha;
+      return snap;
+    }
+    posterSnap(last?.motionT ?? 0, snap);
+    return snap;
+  };
+
+  const journeyIn = (m: JourneyMorph | null, u: number) => (m ? seg(u, 0.42, 1) : 1);
+
+  /** The poster's own primitives and name, drawn for the poster state at alpha a around the current geometry. */
+  const paintPosterLayer = (motionT: number, f: JourneyFrame, a: number, dir: 'in' | 'out', labelText: string, labelYOff: number) => {
+    if (a <= 0.004 || !film.drawPosterChrome) return;
+    const g = f.mems[0];
+    film.drawPosterChrome(painter, motionT, { progress: a, dir, geo: { x: g.x, y: g.y, R: g.R }, amber: f.ctrl, controlFocus: 0 });
+    painter.text(labelText, g.x, g.y - g.R + labelYOff, { align: 'center', color: pal.muted, alpha: a });
+  };
+
+  /** One frame of the explorer: the target state, or the morph from what was on screen towards it. */
   const drawJourney = (motionT: number): boolean => {
     if (!film.evalPosterPose || !film.drawPosterChrome) return false;
-    // Lines and points keep their on-screen weight however far the page has scaled the stage down.
+    // Lines and points keep their on-screen weight however small the stage is drawn.
     painter.begin(pal, k, journeyScale);
-    const meta = film.evalPosterPose(motionT, toX, toY);
-    const s = journeyS;
-    const w = eIO(clamp(s));
-    const f = journey.compose(s, motionT, meta.seeds, journeyScale, reduced);
+    journey.setView(motionT, journeyScale, reduced);
+    const m = journeyMorph;
+    const u = m ? (m.dur <= 0 ? 1 : clamp((nowSec() - m.startSec) / m.dur)) : 1;
+    const e = eIO(u);
+    const meta = posterSnap(motionT, live)!;
 
-    for (let i = 0; i < NP; i++) {
-      curX[i] = lerp(toX[i], f.x[i], w);
-      curY[i] = lerp(toY[i], f.y[i], w);
-      curSize[i] = lerp(1, f.size[i], w);
+    // the target, live
+    const crossing = Boolean(m && ((m.fromState === 1 && m.toState === 2) || (m.fromState === 2 && m.toState === 1)));
+    const target = journeyTarget;
+    let tf: JourneyFrame;
+    if (target === 0) {
+      tf = live;
+    } else {
+      // the shift's items sit inside in state 1 and outside in state 2; crossing between the two, they move with the morph
+      const v = crossing && m ? (m.toState === 2 ? e : 1 - e) : target === 2 ? 1 : 0;
+      const prim = m && crossing ? lerpMem(m.from.mems[0], m.toState === 2 ? JOURNEY_A2 : JOURNEY_A1, e) : target === 2 ? JOURNEY_A2 : JOURNEY_A1;
+      journey.setShift(v, prim);
+      tf = journey.compose(target, meta.seeds);
     }
-    const jm = f.mems[0];
-    const geo = { x: lerp(meta.mem.x, jm.x, w), y: lerp(meta.mem.y, jm.y, w), R: lerp(meta.mem.R, jm.R, w) };
-    const ctrl = {
-      x: lerp(meta.amber.x, f.ctrl.x, w),
-      y: lerp(meta.amber.y, f.ctrl.y, w),
-      r: lerp(meta.amber.r, f.ctrl.r, w),
-      a: lerp(1, f.ctrl.a, w),
-    };
 
-    const moats = [{ x: geo.x, y: geo.y, r: lerp(meta.primaryMoatR, jm.R + 26, w), a: lerp(1, clamp(jm.a), w) }];
-    for (let j = 1; j < f.moats.length; j++) moats.push({ ...f.moats[j], a: f.moats[j].a * w });
-    paintFieldWithMoats(painter, field, lerp(1, f.field, w), moats);
+    // the frame on screen: from the snapshot towards the live target
+    const cur = shown;
+    for (let i = 0; i < NP; i++) {
+      cur.x[i] = m ? lerp(m.from.x[i], tf.x[i], e) : tf.x[i];
+      cur.y[i] = m ? lerp(m.from.y[i], tf.y[i], e) : tf.y[i];
+      cur.size[i] = m ? lerp(m.from.size[i], tf.size[i], e) : tf.size[i];
+      cur.hot[i] = tf.hot[i] * (m ? e : 1);
+    }
+    cur.mems = tf.mems.map((tm, j) => (m && m.from.mems[j] ? lerpMem(m.from.mems[j], tm, e) : { ...tm }));
+    cur.ctrl = m
+      ? {
+          x: lerp(m.from.ctrl.x, tf.ctrl.x, e),
+          y: lerp(m.from.ctrl.y, tf.ctrl.y, e),
+          r: lerp(m.from.ctrl.r, tf.ctrl.r, e),
+          a: lerp(m.from.ctrl.a, tf.ctrl.a, e),
+        }
+      : { ...tf.ctrl };
+    cur.field = m ? lerp(m.from.field, tf.field, e) : tf.field;
+    const f: JourneyFrame = cur;
 
-    // the poster's own primitives leave as the first card arrives
-    const outP = 1 - eO(seg(s, 0, 0.55));
-    if (outP > 0.004) film.drawPosterChrome(painter, motionT, { progress: outP, dir: 'out', geo, amber: ctrl, controlFocus: 0 });
+    const moats = f.mems
+      .filter((mm) => mm.a > 0.05)
+      .map((mm, j) => ({ x: mm.x, y: mm.y, r: j === 0 && target === 0 ? lerp(mm.R + 26, meta.primaryMoatR, e) : mm.R + 26, a: clamp(mm.a) }));
+    paintFieldWithMoats(painter, field, cur.field, moats);
 
-    journey.paintUnder(painter, f, w);
-    paintSwarmDots(painter, curX, curY, meta.seeds.sn, curSize, 1, 0);
+    // plaques: the outgoing state's leave first, the target's arrive once the shapes have nearly settled
+    const inA = journeyIn(m, u);
+    const outA = m ? m.fromA * (1 - seg(u, 0, 0.32)) : 0;
+    const labelText = meta.label.text;
+    const labelYOff = meta.label.yOff;
+    if (crossing) journey.paintUnder(painter, f, 2, 1);
+    else {
+      if (m && m.fromState > 0) journey.paintUnder(painter, f, m.fromState, outA);
+      if (target > 0) journey.paintUnder(painter, f, target, inA);
+    }
+    if (m && m.fromState === 0) paintPosterLayer(motionT, f, outA, 'out', labelText, labelYOff);
+    if (target === 0) paintPosterLayer(motionT, f, inA, 'in', labelText, labelYOff);
+
+    paintSwarmDots(painter, cur.x, cur.y, meta.seeds.sn, cur.size, 1, 0);
     // agents caught in a fault, before the rewind
     const c = painter.ctx;
     c.beginPath();
     let hot = 0;
     for (let i = 0; i < NP; i++) {
-      if (f.hot[i] < 0.05 || curSize[i] < 0.05) continue;
-      const r = painter.PR * meta.seeds.sn[i] * curSize[i] * 1.15;
-      c.moveTo(curX[i] + r, curY[i]);
-      c.arc(curX[i], curY[i], r, 0, TAU);
-      hot = Math.max(hot, f.hot[i]);
+      if (cur.hot[i] < 0.05 || cur.size[i] < 0.05) continue;
+      const r = painter.PR * meta.seeds.sn[i] * cur.size[i] * 1.15;
+      c.moveTo(cur.x[i] + r, cur.y[i]);
+      c.arc(cur.x[i], cur.y[i], r, 0, TAU);
+      hot = Math.max(hot, cur.hot[i]);
     }
     if (hot > 0) {
-      c.globalAlpha = clamp(hot * w);
+      c.globalAlpha = clamp(hot);
       c.fillStyle = css(pal.bad);
       c.fill();
       c.globalAlpha = 1;
     }
 
-    // the primary boundary: the poster's ring becoming the journey's
-    f.mems[0] = { ...jm, x: geo.x, y: geo.y, R: geo.R, a: lerp(1, jm.a, w), dash: jm.dash * w, dbl: jm.dbl * w, hull: jm.hull * w };
-    journey.paintMems(painter, f, w);
-    const lblA = 1 - seg(s, 0, 0.4);
-    if (lblA > 0.004) {
-      painter.text(meta.label.text, geo.x, geo.y - geo.R + meta.label.yOff, { align: 'center', color: pal.muted, alpha: lblA });
+    journey.paintMems(painter, f.mems);
+    if (crossing) journey.paintOver(painter, f, 2, 1);
+    else {
+      if (m && m.fromState > 0) journey.paintOver(painter, f, m.fromState, outA);
+      if (target > 0) journey.paintOver(painter, f, target, inA);
     }
-    journey.paintOver(painter, f, w);
 
-    if (ctrl.a > 0.004 && ctrl.r > 0.05) {
-      paintCore(painter, ctrl.x, ctrl.y, ctrl.r, COL_CORE * 5.4, f.ctrl.morph * w, pal.accent, ctrl.a);
+    if (f.ctrl.a > 0.004 && f.ctrl.r > 0.05) {
+      painter.fill(pal.accent, f.ctrl.a);
+      painter.disc(f.ctrl.x, f.ctrl.y, f.ctrl.r);
+      painter.ctx.globalAlpha = 1;
     }
-    lastMorphedPose = null;
+    journeyDrawn = true;
+    if (m && u >= 1) journeyMorph = null;
     return true;
   };
 
@@ -1321,9 +1440,11 @@ export function createSculptureStage(
     }
 
     if (last.poster) {
-      if (journeyS > 0.0005 && !options.exportMode && drawJourney(last.motionT)) return;
+      if (!options.exportMode && (journeyTarget > 0 || journeyMorph) && drawJourney(last.motionT)) return;
+      journeyDrawn = false;
       film.drawPoster(painter, last.motionT, field, stepPointer(last.motionT), pointerState);
     } else {
+      journeyDrawn = false;
       film.draw(painter, last.t, field, last.motionT);
     }
   };
@@ -1596,12 +1717,31 @@ export function createSculptureStage(
       }
       paint();
     },
-    setJourney(s: number, scale: number) {
-      const next = Number.isFinite(s) ? Math.max(0, s) : 0;
-      const nextScale = Number.isFinite(scale) && scale > 0 ? scale : viewScale;
-      if (next === journeyS && nextScale === journeyScale) return;
-      journeyS = next;
-      journeyScale = nextScale;
+    setJourney(target: number, scale: number) {
+      if (Number.isFinite(scale) && scale > 0) journeyScale = scale;
+      const next = Number.isFinite(target) ? clamp(Math.round(target), 0, JOURNEY_LAST) : 0;
+      if (next === journeyTarget) return;
+      const m = journeyMorph;
+      const u = m ? (m.dur <= 0 ? 1 : clamp((nowSec() - m.startSec) / m.dur)) : 1;
+      const from = snapshotNow();
+      // a film morph in flight hands over to this one, from where it is
+      if (transition) {
+        transition = null;
+        lastMorphedPose = null;
+      }
+      journeyMorph = {
+        from,
+        fromState: journeyTarget,
+        fromA: journeyIn(m, u),
+        toState: next,
+        startSec: nowSec(),
+        dur: options.exportMode || reduced ? 0 : 0.48,
+      };
+      journeyTarget = next;
+      resetPointer();
+    },
+    setJourneyExtension(k: number | null) {
+      journey.setExtFocus(k);
     },
     setViewScale(scale: number) {
       const next = Number.isFinite(scale) && scale > 0 ? scale : 1;
