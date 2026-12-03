@@ -90,9 +90,15 @@ pub fn knownHostsLine(out: []u8, computer: u64, key: *const Key) ?[]const u8 {
 /// `timeout_ms` in all.
 pub fn peekHostKey(sock: [:0]const u8, timeout_ms: u32, out: *Key) Error!void {
     const now = sys.tryAwakeNs() catch return error.TimedOut;
-    var c: Conn = .{ .fd = io.socket.connect(sock) catch return error.Unreachable, .until = now + @as(u64, timeout_ms) * std.time.ns_per_ms };
+    // One time for all of it: the connection itself, which a listener that takes none would
+    // keep waiting, every write and every read.
+    const started = io.socket.connectStarted(sock) catch return error.Unreachable;
+    var c: Conn = .{ .fd = started.fd, .until = now + @as(u64, timeout_ms) * std.time.ns_per_ms };
     defer sys.close(c.fd);
-    io.socket.setNonBlocking(c.fd) catch return error.Unreachable;
+    if (started.pending) {
+        try c.wait(io.socket.poll_out);
+        if (!io.socket.connectEnded(c.fd)) return error.Unreachable;
+    }
     try c.sendAll(client_version ++ "\r\n");
     try c.readVersion();
     const server_init = try c.readMessage(msg_kexinit);
@@ -179,12 +185,16 @@ const Conn = struct {
     start: usize = 0,
     end: usize = 0,
 
+    /// Waits until the socket is ready for `events`, or has ended, within the peek's time.
     fn wait(c: *Conn, events: i16) Error!void {
-        const now = sys.tryAwakeNs() catch return error.TimedOut;
-        if (now >= c.until) return error.TimedOut;
-        const ms: i32 = @intCast(@min((c.until - now) / std.time.ns_per_ms + 1, 1000));
-        var fds = [_]io.socket.PollFd{.{ .fd = c.fd, .events = events, .revents = 0 }};
-        _ = io.socket.pollMany(&fds, ms) catch return error.Unreachable;
+        while (true) {
+            const now = sys.tryAwakeNs() catch return error.TimedOut;
+            if (now >= c.until) return error.TimedOut;
+            const ms: i32 = @intCast(@min((c.until - now) / std.time.ns_per_ms + 1, 1000));
+            var fds = [_]io.socket.PollFd{.{ .fd = c.fd, .events = events, .revents = 0 }};
+            _ = io.socket.pollMany(&fds, ms) catch return error.Unreachable;
+            if (fds[0].revents != 0) return;
+        }
     }
 
     fn sendAll(c: *Conn, bytes: []const u8) Error!void {
@@ -257,8 +267,10 @@ const Conn = struct {
             try c.fill(4 + len);
             const pkt = c.buf[c.start + 4 ..][0..len];
             c.start += 4 + len;
+            // RFC 4253, 6: at least 4 bytes of padding, and the length, the padding's length, the
+            // payload and the padding a multiple of 8.
             const pad = pkt[0];
-            if (pad >= len - 1) return error.Protocol;
+            if (pad < 4 or pad >= len - 1 or (4 + len) % 8 != 0) return error.Protocol;
             const payload = pkt[1 .. len - pad];
             switch (payload[0]) {
                 msg_ignore, msg_debug => continue,
@@ -286,6 +298,9 @@ const Script = struct {
     key: []const u8 = &test_key,
     /// A packet length the server claims for its KEXINIT instead of the real one.
     forged_len: ?u32 = null,
+    /// The padding of the server's KEXINIT instead of the one that aligns it with 4 or more, and
+    /// whether the packet is still made a multiple of 8, with bytes after the KEXINIT's fields.
+    pad: ?struct { len: usize, aligned: bool } = null,
     /// Sends nothing after its banner.
     stall: bool = false,
     /// A known_hosts another pin writes while the exchange runs, before the server's reply.
@@ -297,6 +312,10 @@ const test_key: Key = key_prefix.* ++ @as([32]u8, @splat(0x5a));
 fn packetOf(gpa: std.mem.Allocator, payload: []const u8) ![]u8 {
     var pad: usize = 8 - (5 + payload.len) % 8;
     if (pad < 4) pad += 8;
+    return packetPadded(gpa, payload, pad);
+}
+
+fn packetPadded(gpa: std.mem.Allocator, payload: []const u8, pad: usize) ![]u8 {
     const len = 1 + payload.len + pad;
     const pkt = try gpa.alloc(u8, 4 + len);
     @memset(pkt, 0);
@@ -363,7 +382,11 @@ const Server = struct {
             try kexinit.appendSlice(gpa, l);
         }
         try kexinit.appendNTimes(gpa, 0, 5);
-        const kpkt = try packetOf(gpa, kexinit.items);
+        if (s.script.pad) |p| {
+            const want: usize = if (p.aligned) 0 else 1;
+            while ((5 + kexinit.items.len + p.len) % 8 != want) try kexinit.append(gpa, 0);
+        }
+        const kpkt = if (s.script.pad) |p| try packetPadded(gpa, kexinit.items, p.len) else try packetOf(gpa, kexinit.items);
         defer gpa.free(kpkt);
         if (s.script.forged_len) |l| std.mem.writeInt(u32, kpkt[0..4], l, .big);
         try io.socket.sendAll(fd, kpkt);
@@ -474,6 +497,9 @@ test "a server that offers no ed25519 key, sends another type, a malformed or an
         .{ .banner = "SSH-1.5-old\r\n" },
         .{ .forged_len = packet_max + 1 },
         .{ .forged_len = 3 },
+        // RFC 4253, 6: padding under 4 bytes, and a packet not a multiple of 8.
+        .{ .pad = .{ .len = 2, .aligned = true } },
+        .{ .pad = .{ .len = 4, .aligned = false } },
     };
     for (scripts) |sc| {
         var r: Pinned = undefined;
@@ -481,6 +507,13 @@ test "a server that offers no ed25519 key, sends another type, a malformed or an
         defer r.dir.remove();
         try testing.expectEqual(@as(?[]const u8, null), r.text());
     }
+}
+
+test "a server's KEXINIT with more padding than it needs is read" {
+    var r: Pinned = undefined;
+    try pinWith(&r, .{ .pad = .{ .len = 12, .aligned = true } });
+    defer r.dir.remove();
+    try testing.expect(r.text() != null);
 }
 
 test "a known_hosts already there is never replaced, and no connection is made for it" {
@@ -513,4 +546,31 @@ test "a known_hosts another pin writes while the exchange runs is kept, never re
     try pinWith(&r, .{ .pinned_meanwhile = "silo-42 ssh-ed25519 FIRST\n" });
     defer r.dir.remove();
     try testing.expectEqualStrings("silo-42 ssh-ed25519 FIRST\n", r.text() orelse return error.TestUnexpectedResult);
+}
+
+test "a listener whose queue is full holds the peek no longer than its time in all" {
+    var d: Dir = .{};
+    try d.make();
+    defer d.remove();
+    var b: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&b, "{s}/ssh.sock", .{d.path});
+    const listener = try io.socket.listen(path);
+    defer sys.close(listener);
+    // Connections nobody takes, until the queue refuses or holds the next one.
+    var held: [256]Fd = undefined;
+    var n: usize = 0;
+    defer for (held[0..n]) |fd| sys.close(fd);
+    while (n < held.len) {
+        const s = io.socket.connectStarted(path) catch break;
+        held[n] = s.fd;
+        n += 1;
+        if (s.pending) break;
+    }
+    const start = try sys.tryAwakeNs();
+    var key: Key = undefined;
+    if (peekHostKey(path, 300, &key)) |_| return error.TestUnexpectedResult else |err| switch (err) {
+        error.Unreachable, error.TimedOut => {},
+        error.Protocol, error.NoCommonAlgorithm, error.BadKey => return error.TestUnexpectedResult,
+    }
+    try testing.expect((try sys.tryAwakeNs()) - start < 1300 * std.time.ns_per_ms);
 }
