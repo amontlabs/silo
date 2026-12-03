@@ -4,7 +4,9 @@
 //! in `poll`, with a limit, so no connection holds a thread for ever.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const tls = @import("tls.zig");
+const egress = @import("egress.zig");
 const c = std.c;
 
 pub const Fd = c.fd_t;
@@ -268,11 +270,38 @@ pub fn accept(listener: Fd) ?Fd {
     }
 }
 
-pub fn connectTcp(address: Address, timeout_ms: i32) Error!Fd {
+/// Why a connection the boundary opens was not opened.
+pub const DialError = Error || error{
+    /// The address is one no connection reaches (`egress.isDeniedIp`).
+    Denied,
+    /// The default route leaves by a tunnel, or there is none: nothing is sent.
+    NoEgress,
+};
+
+/// How a connection is opened.
+pub const Dial = struct {
+    /// Tests only: reach a fixture on this Mac's loopback, with neither the deny list nor the
+    /// binding to the default route. Outside tests it is ignored, and both always hold.
+    test_unchecked: bool = false,
+
+    pub fn checked(d: Dial) bool {
+        return !(builtin.is_test and d.test_unchecked);
+    }
+};
+
+/// Opens a TCP connection to `address` on a computer's behalf: refused when the address is one
+/// no connection reaches, and bound to the default route's interface, which must be no tunnel.
+pub fn connectTcp(address: Address, timeout_ms: i32) DialError!Fd {
+    return connectTcpWith(address, timeout_ms, .{});
+}
+
+pub fn connectTcpWith(address: Address, timeout_ms: i32, dial: Dial) DialError!Fd {
+    if (dial.checked() and egress.isDeniedIp(address)) return error.Denied;
     var sa = address.sockaddr();
     const fd = c.socket(sa.family, c.SOCK.STREAM, 0);
     if (fd < 0) return error.Closed;
     errdefer close(fd);
+    if (dial.checked()) egress.bindToDefault(fd, address.ip6 != null) catch return error.NoEgress;
     prepare(fd);
     const rc = c.connect(fd, @ptrCast(&sa.storage), sa.len);
     if (rc != 0) {
@@ -286,6 +315,130 @@ pub fn connectTcp(address: Address, timeout_ms: i32) Error!Fd {
         if (c.getsockopt(fd, c.SOL.SOCKET, c.SO.ERROR, &err, &len) != 0 or err != 0) return error.Closed;
     }
     return fd;
+}
+
+/// A UDP socket for `address`'s family, held to the same rules as `connectTcpWith`, not blocking.
+pub fn udpSocket(address: Address, dial: Dial) DialError!Fd {
+    if (dial.checked() and egress.isDeniedIp(address)) return error.Denied;
+    const sa = address.sockaddr();
+    const fd = c.socket(sa.family, c.SOCK.DGRAM, 0);
+    if (fd < 0) return error.Closed;
+    errdefer close(fd);
+    if (dial.checked()) egress.bindToDefault(fd, address.ip6 != null) catch return error.NoEgress;
+    setNonBlocking(fd);
+    return fd;
+}
+
+/// Binds a UDP socket to `address`, for a server on this Mac.
+pub fn listenUdp(address: Address) !Fd {
+    var sa = address.sockaddr();
+    const fd = c.socket(sa.family, c.SOCK.DGRAM, 0);
+    if (fd < 0) return error.ListenFailed;
+    errdefer close(fd);
+    if (c.bind(fd, @ptrCast(&sa.storage), sa.len) != 0) return error.ListenFailed;
+    return fd;
+}
+
+/// Sends one datagram to `address`.
+pub fn sendTo(fd: Fd, bytes: []const u8, address: Address) Error!void {
+    var sa = address.sockaddr();
+    while (true) {
+        const rc = c.sendto(fd, bytes.ptr, bytes.len, 0, @ptrCast(&sa.storage), sa.len);
+        if (rc >= 0) return;
+        switch (c.errno(rc)) {
+            .INTR => {},
+            else => return error.Closed,
+        }
+    }
+}
+
+/// Receives one datagram, waiting at most `timeout_ms`, and who sent it.
+pub fn recvFrom(fd: Fd, buf: []u8, timeout_ms: i32) Error!struct { n: usize, from: Address } {
+    while (true) {
+        try wait(fd, true, timeout_ms);
+        var storage = std.mem.zeroes(c.sockaddr.storage);
+        var len: c.socklen_t = @sizeOf(c.sockaddr.storage);
+        const rc = c.recvfrom(fd, buf.ptr, buf.len, 0, @ptrCast(&storage), &len);
+        if (rc < 0) {
+            switch (c.errno(rc)) {
+                .INTR, .AGAIN => continue,
+                else => return error.Closed,
+            }
+        }
+        const from: Address = switch (storage.family) {
+            c.AF.INET => a: {
+                const sa: *const c.sockaddr.in = @ptrCast(@alignCast(&storage));
+                break :a .{ .ip = sa.addr, .port = std.mem.bigToNative(u16, sa.port) };
+            },
+            c.AF.INET6 => a: {
+                const sa: *const c.sockaddr.in6 = @ptrCast(@alignCast(&storage));
+                break :a .{ .ip6 = sa.addr, .port = std.mem.bigToNative(u16, sa.port) };
+            },
+            else => continue,
+        };
+        return .{ .n = @intCast(rc), .from = from };
+    }
+}
+
+/// The longest path a Unix socket's address holds, without its terminating zero: 103 on macOS.
+pub const unix_path_max = @sizeOf(@FieldType(c.sockaddr.un, "path")) - 1;
+
+pub const UnixListenError = error{ PathTooLong, InUse, NotASocket, ListenFailed };
+
+/// Listens on a Unix socket at `path`, which only this user may connect to (0600). A socket left
+/// there by a server that is gone is taken over; one that still answers, or anything that is no
+/// socket, is left alone and refused.
+pub fn listenUnix(path: []const u8) UnixListenError!Fd {
+    if (path.len == 0 or path.len > unix_path_max) return error.PathTooLong;
+    if (std.mem.findScalar(u8, path, 0) != null) return error.PathTooLong;
+    var sa = std.mem.zeroes(c.sockaddr.un);
+    sa.family = c.AF.UNIX;
+    if (@hasField(c.sockaddr.un, "len")) sa.len = @sizeOf(c.sockaddr.un);
+    @memcpy(sa.path[0..path.len], path);
+    const path_z: [*:0]const u8 = @ptrCast(&sa.path);
+    try removeStale(&sa, path_z);
+    const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    if (fd < 0) return error.ListenFailed;
+    errdefer close(fd);
+    if (c.bind(fd, @ptrCast(&sa), @sizeOf(c.sockaddr.un)) != 0) {
+        return if (c.errno(-1) == .ADDRINUSE) error.InUse else error.ListenFailed;
+    }
+    // Before `listen`: until then no connection is taken, so none comes in with wider rights.
+    if (c.chmod(path_z, 0o600) != 0) {
+        _ = c.unlink(path_z);
+        return error.ListenFailed;
+    }
+    if (c.listen(fd, 512) != 0) {
+        _ = c.unlink(path_z);
+        return error.ListenFailed;
+    }
+    return fd;
+}
+
+/// Removes a Unix socket at `sa`'s path that no server answers on any more.
+fn removeStale(sa: *const c.sockaddr.un, path_z: [*:0]const u8) UnixListenError!void {
+    const probe = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    if (probe < 0) return error.ListenFailed;
+    defer close(probe);
+    if (c.connect(probe, @ptrCast(sa), @sizeOf(c.sockaddr.un)) == 0) return error.InUse;
+    switch (c.errno(-1)) {
+        .NOENT => return,
+        .CONNREFUSED => {},
+        .NOTSOCK => return error.NotASocket,
+        else => return error.ListenFailed,
+    }
+    // Refused: a socket with no server, or a file that is no socket. Opening tells them apart:
+    // a socket cannot be opened.
+    const fd = c.open(path_z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true });
+    if (fd >= 0) {
+        close(fd);
+        return error.NotASocket;
+    }
+    switch (c.errno(fd)) {
+        .OPNOTSUPP, .NXIO => {},
+        else => return error.NotASocket,
+    }
+    if (c.unlink(path_z) != 0) return error.ListenFailed;
 }
 
 /// What a name resolved to.
