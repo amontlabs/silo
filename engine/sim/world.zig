@@ -264,7 +264,7 @@ pub fn World(comptime core_fault: core.Planted) type {
         dead: std.ArrayList(Helper) = .empty,
         /// What the drivers answered of each computer's policy changes, by computer: the
         /// numbers applied, failed and read whole, as a helper told them.
-        policies: std.AutoHashMapUnmanaged(u64, core.ComputerMark) = .empty,
+        policies: std.AutoHashMapUnmanaged(u64, laws.ToldPolicy) = .empty,
         /// The generation of the helper that runs in each computer, as its drivers launched
         /// it: a start's, or a restore's swap of a computer that ran. Gone once it exits, or is
         /// stopped or dropped.
@@ -331,6 +331,8 @@ pub fn World(comptime core_fault: core.Planted) type {
             w.digests.deinit(gpa);
             w.asked.deinit(gpa);
             w.dead.deinit(gpa);
+            var it = w.policies.valueIterator();
+            while (it.next()) |p| p.failed.deinit(gpa);
             w.policies.deinit(gpa);
             w.live.deinit(gpa);
             w.asked_again.deinit(gpa);
@@ -440,6 +442,8 @@ pub fn World(comptime core_fault: core.Planted) type {
             w.delivered.clearRetainingCapacity();
             w.catalog.clear();
             w.dead.clearRetainingCapacity();
+            var it = w.policies.valueIterator();
+            while (it.next()) |p| p.failed.deinit(w.gpa);
             w.policies.clearRetainingCapacity();
             w.live.clearRetainingCapacity();
             w.cov.newHistory();
@@ -994,14 +998,15 @@ pub fn World(comptime core_fault: core.Planted) type {
         fn tellPolicy(w: *Self, told: ?PolicyAnswer) !void {
             const a = told orelse return;
             const entry = try w.policies.getOrPut(w.gpa, ids.raw(a.computer));
-            if (!entry.found_existing) entry.value_ptr.* = .init(a.computer);
-            const mark = entry.value_ptr;
+            if (!entry.found_existing) entry.value_ptr.* = .{};
+            const record = entry.value_ptr;
             if (a.whole) {
-                mark.readWhole(a.epoch);
+                record.whole = @max(record.whole, a.epoch);
+                record.done_max = @max(record.done_max, a.epoch);
             } else if (a.ok) {
-                mark.done_max = @max(mark.done_max, a.epoch);
+                record.done_max = @max(record.done_max, a.epoch);
             } else if (laws.rowOf(&w.state.operations, a.op) == null) {
-                mark.fail(a.epoch);
+                try record.failed.append(w.gpa, a.epoch);
             }
         }
 

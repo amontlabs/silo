@@ -816,6 +816,8 @@ fn checkMarks(state: *const State) InvariantError!void {
         if (c.id != m.id) return error.MarkMismatch;
         if (m.done_max > c.policy_epoch) return error.EpochAhead;
         if (m.whole > c.policy_epoch) return error.EpochAhead;
+        // No helper generation is ahead of the last one given out.
+        if (c.helper_gen > m.last_helper_gen) return error.EpochAhead;
         for (m.failed.constSlice(), 0..) |f, i| {
             if (f <= m.whole or f > c.policy_epoch) return error.EpochAhead;
             if (i > 0 and m.failed.items[i - 1] >= f) return error.EpochAhead;
@@ -1271,7 +1273,11 @@ pub fn fixture(state: *State) void {
 
     state.failed_checkpoints.appendAssumeCapacity(ids.make(ids.CheckpointId, 2));
     for ([_]ids.ComputerId{ base, starting, stopped }) |id| {
-        state.computer_marks.appendAssumeCapacity(.init(id));
+        var mark: state_mod.ComputerMark = .init(id);
+        for (state.computers.constSlice()) |*c| {
+            if (c.id == id) mark.last_helper_gen = c.helper_gen;
+        }
+        state.computer_marks.appendAssumeCapacity(mark);
     }
     // The secret attached to the base computer, and the one being attached to the stopped one.
     state.holders.appendAssumeCapacity(.{ .secret = github, .computer = base });

@@ -315,6 +315,20 @@ pub fn outcomeOf(result: core.effects.DriverResult) moves.Outcome {
 }
 
 /// What the core tells of how an operation ended, for what its driver said.
+/// How `op` ends once its driver answered `result` and it does not go on: as the answer says, but
+/// a bind one of whose tries gave up, whose last try failed, ends as one that gave up.
+fn endedAs(op: *const Operation, result: core.effects.DriverResult) api.OperationOutcome {
+    if (endedMoved(op, outcomeOf(result)) != outcomeOf(result)) return .{ .failed = .outcome_unknown };
+    return finishedAs(result);
+}
+
+fn endedMoved(op: *const Operation, moved: moves.Outcome) moves.Outcome {
+    return switch (op.work) {
+        .bind_callback => |*w| if (w.maybe_bound and moved == .failed) .gave_up else moved,
+        else => moved,
+    };
+}
+
 pub fn finishedAs(result: core.effects.DriverResult) api.OperationOutcome {
     return switch (result.outcome) {
         .ok => .done,
@@ -858,9 +872,10 @@ fn nextStep(t: *const Transition, was: *const Operation) Operation {
     switch (next.work) {
         .restore => |*w| if (ok) {
             w.save.taken = true;
-            // The swap launches a helper of its own in a computer that ran.
+            // The swap launches a helper of its own in a computer that ran, of the next
+            // generation never given out.
             if (w.before == .running or w.before == .paused) {
-                if (rowOf(&t.before.computers, w.computer)) |c| w.helper_gen = c.helper_gen + 1;
+                if (markOfBefore(t.before, w.computer)) |m| w.helper_gen = m.last_helper_gen + 1;
             }
         },
         .control => |*w| if (w.save) |*save| if (ok) {
@@ -874,8 +889,9 @@ fn nextStep(t: *const Transition, was: *const Operation) Operation {
             waits(&w.retry, t.before.awake_ns);
             if (result.outcome == .gave_up) w.maybe_bound = true;
         },
+        .close_port => |*w| waits(&w.retry, t.before.awake_ns),
         .setup, .fork, .allow_host, .attach_secret => {},
-        .create_checkpoint, .open_link, .open_port, .close_port => {},
+        .create_checkpoint, .open_link, .open_port => {},
     }
     return next;
 }
@@ -919,9 +935,18 @@ pub fn goesOn(before: *const Before, op: *const Operation, outcome: moves.Outcom
         .detach_secret => |w| failed and mayRunIn(before, w.change.computer),
         .delete_secret => failed,
         .bind_callback => |*w| failed and w.retry.tries < limits.retries_max and !w.port_finished and bindWanted(before, w),
+        // A close while a stop or a restore holds the computer, whose helper may outlive it.
+        .close_port => |w| failed and !w.port_finished and closeKept(before, &w),
         .setup, .fork, .allow_host, .attach_secret => false,
-        .create_checkpoint, .open_link, .open_port, .close_port => false,
+        .create_checkpoint, .open_link, .open_port => false,
     };
+}
+
+/// Whether a close of a port in the helper of `w.helper_gen` is asked again: that helper is
+/// still the computer's, and may outlive the stop or restore that holds it, not listening.
+fn closeKept(before: *const Before, w: *const @FieldType(core.Work, "close_port")) bool {
+    const row = rowOf(&before.computers, w.computer) orelse return false;
+    return row.helper_gen == w.helper_gen and !moves.listens(row.state) and mayRun(row.state);
 }
 
 /// Whether going on, `op` puts its next effect out at once: a save taken does, an effect asked
@@ -1005,7 +1030,7 @@ fn operationsStartAndFinishOnce(t: *const Transition, its_case: *bool) ?[]const 
                 if (!same.eql(?ids.ComputerId, &e.computer, &about)) return "an operation finished names another computer than the one it was about";
                 if (rowOf(&t.after.operations, e.op) != null) return "an operation that finished is still under way";
                 const result = resultOf(t) orelse return "an operation finished that no driver's result names";
-                const expected = finishedAs(result);
+                const expected = endedAs(op, result);
                 if (!same.eql(api.OperationOutcome, &e.outcome, &expected)) return "an operation did not end as its driver said";
             },
             .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped => {},
@@ -1900,10 +1925,10 @@ fn staleAnswerIgnored(t: *const Transition, its_case: *bool) ?[]const u8 {
         },
         .register, .request, .driver, .clock => false,
     };
-    if (exit and swapReplaces(t.before, computer, helper_gen)) {
-        if (t.out.events != null) return "the exit of the helper a swap replaces was told";
+    if (exit and swapLaunches(t.before, computer, helper_gen)) {
+        if (t.out.events != null) return "the exit of the helper a swap launches was told";
         for (t.after.computer_marks.constSlice()) |*m| {
-            if (m.id == computer and !m.replaced_exited) return "the exit of the helper a swap replaces was not kept";
+            if (m.id == computer and !m.swap_exited) return "the exit of the helper a swap launches was not kept";
         }
         return null;
     }
@@ -3148,7 +3173,10 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
             switch (control.control) {
                 // A start launches the helper of the next generation, handed the secrets.
                 .start => {
-                    helper_gen += 1;
+                    var mark = markOfBefore(before, was.id) orelse return null;
+                    helper_gen = mark.last_helper_gen + 1;
+                    mark.last_helper_gen = helper_gen;
+                    c.mark = mark;
                     c.helper_gen = helper_gen;
                     c.holders_restored = was.id;
                 },
@@ -3300,7 +3328,8 @@ fn acceptedAs(before: *const Before, call: *const input.Call, c: *Change) ?api.A
         .ports_close => |a| {
             const port = rowOf(&before.ports, a.port) orelse return null;
             c.port_state = .{ .port = a.port, .state = .closing, .computer = port.computer };
-            c.started = .{ .close_port = .{ .port = a.port, .computer = port.computer, .port_finished = false } };
+            const owner = rowOf(&before.computers, port.computer) orelse return null;
+            c.started = .{ .close_port = .{ .port = a.port, .computer = port.computer, .port_finished = false, .helper_gen = owner.helper_gen } };
             return .{ .op = op };
         },
     }
@@ -3357,13 +3386,19 @@ fn answeredPolicy(before: *const Before, c: *Change, op: *const Operation, compu
     if (reached > acked) c.acked_epoch = reached;
 }
 
-/// Whether a restore's swap of `computer` is out, replacing its helper of generation `gen`.
-fn swapReplaces(before: *const Before, computer: ids.ComputerId, gen: u32) bool {
+/// Whether a restore's swap of `computer` is out, launching its helper of generation `gen`.
+fn swapLaunches(before: *const Before, computer: ids.ComputerId, gen: u32) bool {
     for (before.operations.constSlice()) |*op| switch (op.work) {
-        .restore => |w| if (w.computer == computer and w.save.taken and (w.before == .running or w.before == .paused)) return w.helper_gen == gen + 1,
+        .restore => |w| if (w.computer == computer and w.save.taken and (w.before == .running or w.before == .paused)) return w.helper_gen == gen,
         else => {},
     };
     return false;
+}
+
+/// Whether `w`, a restore that ended this way, had a swap that ran, or may have, in a computer
+/// that ran.
+fn swapRan(w: *const @FieldType(core.Work, "restore"), outcome: moves.Outcome) bool {
+    return w.save.taken and outcome != .failed and (w.before == .running or w.before == .paused);
 }
 
 /// Whether the helper `op`'s computer is under once `op` ends this way exited while `op` held
@@ -3372,7 +3407,7 @@ fn exitedAtEnd(before: *const Before, op: *const Operation, outcome: moves.Outco
     const held = op.holds() orelse return false;
     const m = markOfBefore(before, held) orelse return false;
     switch (op.work) {
-        .restore => |w| if (outcome == .failed and w.save.taken and (w.before == .running or w.before == .paused)) return m.replaced_exited,
+        .restore => |*w| if (swapRan(w, outcome)) return m.swap_exited,
         else => {},
     }
     return m.helper_exited;
@@ -3397,7 +3432,7 @@ fn portUnwanted(before: *const Before, c: *Change, port: ids.PortId, computer: i
     const its_helper = if (rowOf(&before.computers, computer)) |row| row.helper_gen == helper_gen and mayRun(row.state) else false;
     if (bound and !port_finished and its_helper) {
         c.port_state = .{ .port = port, .state = .closing, .computer = computer };
-        c.started = .{ .close_port = .{ .port = port, .computer = computer, .port_finished = false } };
+        c.started = .{ .close_port = .{ .port = port, .computer = computer, .port_finished = false, .helper_gen = helper_gen } };
     } else {
         c.port_closed = .{ .port = port, .computer = computer };
     }
@@ -3428,18 +3463,13 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                 c.computer = w.computer;
                 c.checkpoint = w.save.checkpoint;
                 c.checkpoint_taken = true;
-                // A computer that ran comes back from the swap under a helper of its own; the
-                // exit of the one it replaces no longer counts.
+                // A computer that ran comes back from the swap under a helper of its own, of a
+                // generation never given out; it takes it once the swap ran.
                 if (w.before == .running or w.before == .paused) {
-                    const was = rowOf(&before.computers, w.computer) orelse return null;
-                    w.helper_gen = was.helper_gen + 1;
-                    c.helper_gen = w.helper_gen;
                     var mark = markOfBefore(before, w.computer) orelse return null;
-                    if (mark.helper_exited) {
-                        mark.replaced_exited = true;
-                        mark.helper_exited = false;
-                        c.mark = mark;
-                    }
+                    w.helper_gen = mark.last_helper_gen + 1;
+                    mark.last_helper_gen = w.helper_gen;
+                    c.mark = mark;
                 }
             },
             .control => |*w| if (w.save) |*save| {
@@ -3457,21 +3487,22 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                 waits(&w.retry, before.awake_ns);
                 if (outcome == .gave_up) w.maybe_bound = true;
             },
+            .close_port => |*w| waits(&w.retry, before.awake_ns),
             .setup, .fork, .allow_host, .attach_secret => {},
-            .create_checkpoint, .open_link, .open_port, .close_port => {},
+            .create_checkpoint, .open_link, .open_port => {},
         }
         c.went_on = next;
         return c;
     }
-    var c: Change = .{ .ended = .{ .op = op.id, .outcome = finishedAs(result), .computer = op.computer() } };
+    var c: Change = .{ .ended = .{ .op = op.id, .outcome = endedAs(op, result), .computer = op.computer() } };
     // A helper that exited while the operation held its computer: stopped once it ends, when it
     // would be shown with a helper.
     const exited = exitedAtEnd(before, op, moved);
     if (op.holds()) |held| if (markOfBefore(before, held)) |m| {
-        if (m.helper_exited or m.replaced_exited) {
+        if (m.helper_exited or m.swap_exited) {
             var cleared = m;
             cleared.helper_exited = false;
-            cleared.replaced_exited = false;
+            cleared.swap_exited = false;
             c.mark = cleared;
         }
     };
@@ -3496,8 +3527,10 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                     c.computer = w.computer;
                     c.state = state;
                     c.hold = .released;
-                    if (state == .stopped) c.holders_gone = w.computer;
-                    if (exited and state == .stopped) c.run_ended = .{ .computer = w.computer, .ports = true };
+                    if (state == .stopped) {
+                        c.holders_gone = w.computer;
+                        c.run_ended = .{ .computer = w.computer, .ports = true };
+                    }
                     // A start's helper read the whole policy it was launched with.
                     if (w.control == .start and done) {
                         var mark = c.mark orelse (markOfBefore(before, w.computer) orelse return null);
@@ -3531,12 +3564,14 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
             c.computer = w.computer;
             c.hold = .released;
             const to: api.ComputerState = if (moved == .gave_up and w.save.taken) .not_observed else w.before;
-            // A swap that failed leaves the computer under the helper it ran under.
-            if (moved == .failed and w.save.taken and (w.before == .running or w.before == .paused)) c.helper_gen = w.helper_gen - 1;
+            // A swap that ran, or may have, leaves the computer under the helper it launched.
+            if (swapRan(&w, moved)) c.helper_gen = w.helper_gen;
             c.state = land(exited, to);
-            if (exited and c.state.? == .stopped) c.run_ended = .{ .computer = w.computer, .ports = true };
-            // A computer left stopped holds no secret's value.
-            if (c.state.? == .stopped) c.holders_gone = w.computer;
+            // A computer left stopped holds no secret's value, and nothing of its run.
+            if (c.state.? == .stopped) {
+                c.holders_gone = w.computer;
+                c.run_ended = .{ .computer = w.computer, .ports = true };
+            }
             if (showsAHelper(c.state.?)) c.holders_restored = w.computer;
             if (!w.save.taken) c.checkpoint_failed = w.save.checkpoint;
             if (done) c.checkpoint = w.checkpoint;
@@ -3593,7 +3628,9 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
                 c.started = .{ .open_link = w.link };
             } else {
                 if (link) |l| c.link = .{ .link = l.id, .outcome = .expired, .computer = l.computer };
-                portUnwanted(before, &c, w.port.port, w.port.computer, w.helper_gen, w.port_finished, outcome);
+                // A bind one of whose tries gave up ends as one that gave up, its port maybe bound.
+                const as_ended: core.effects.DriverOutcome = if (endedMoved(op, moved) == .gave_up) .gave_up else outcome;
+                portUnwanted(before, &c, w.port.port, w.port.computer, w.helper_gen, w.port_finished, as_ended);
             }
         },
         .open_port => |*w| {
@@ -3605,7 +3642,7 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
         // A port that already forwarded its one response closes all the same, and so does one
         // whose computer no longer listens.
         .close_port => |w| {
-            const listening = if (rowOf(&before.computers, w.computer)) |row| moves.listens(row.state) else false;
+            const listening = if (rowOf(&before.computers, w.computer)) |row| row.helper_gen == w.helper_gen and moves.listens(row.state) else false;
             if (done or w.port_finished or !listening) {
                 c.port_closed = .{ .port = w.port, .computer = w.computer };
             } else {
@@ -3814,19 +3851,40 @@ pub fn checkpointWorkSettled(state: *const State) ?[]const u8 {
     return null;
 }
 
-/// `policy_converges`, once every driver answered done: no policy change is under way, and each
-/// computer's confirmed policy number is as high as what its drivers answered allows, `told`:
-/// the highest applied below the first change that failed since a helper last read its policy
-/// whole, and that one at least.
-pub fn policyConverged(state: *const State, told: *const std.AutoHashMapUnmanaged(u64, core.ComputerMark)) ?[]const u8 {
+/// What a computer's drivers answered of its policy, as the world keeps it, apart from the
+/// core: the highest change applied, the highest a helper read whole when it started, and every
+/// change that failed above that one.
+pub const ToldPolicy = struct {
+    done_max: u64 = 0,
+    whole: u64 = 0,
+    failed: std.ArrayList(u64) = .empty,
+
+    /// The highest policy number the answers allow to be confirmed: the highest applied below
+    /// the first change that failed above the one read whole, and that one at least.
+    pub fn confirmed(p: *const ToldPolicy) u64 {
+        var limit: u64 = std.math.maxInt(u64);
+        for (p.failed.items) |f| {
+            if (f > p.whole) limit = @min(limit, f - 1);
+        }
+        return @max(@min(p.done_max, limit), p.whole);
+    }
+};
+
+/// `policy_converges`, once every driver answered done: no policy change is under way, and no
+/// computer's confirmed policy number is above what its drivers answered allows, `told`, nor
+/// below it, unless the core let go of failures it could not keep, and then confirms less.
+pub fn policyConverged(state: *const State, told: *const std.AutoHashMapUnmanaged(u64, ToldPolicy)) ?[]const u8 {
     for (state.operations.constSlice()) |*op| switch (op.work) {
         .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret => return "a policy change is still under way after every driver answered",
         .setup, .fork, .control, .restore, .delete_secret, .create_checkpoint => {},
         .open_link, .bind_callback, .open_port, .close_port => {},
     };
     for (state.computers.constSlice()) |*c| {
-        const mark = told.get(ids.raw(c.id)) orelse continue;
-        if (c.acked_epoch < mark.confirmed(null)) return "a computer's confirmed policy number is short of what its drivers answered after every driver answered";
+        const p = told.getPtr(ids.raw(c.id)) orelse continue;
+        const allowed = p.confirmed();
+        if (c.acked_epoch > allowed) return "a computer's confirmed policy number is above what its drivers answered after every driver answered";
+        const mark = rowOf(&state.computer_marks, c.id) orelse return "a computer has no mark";
+        if (mark.failed_beyond == null and c.acked_epoch < allowed) return "a computer's confirmed policy number is short of what its drivers answered after every driver answered";
     }
     return null;
 }
@@ -4993,7 +5051,7 @@ test "a law is counted only for a transition that is one of its cases" {
     try testing.expectEqual(@as(u64, 1), ran.get(.refused_call_changes_only_its_session));
 }
 
-test "policy_converges reads a confirmed number short of what the drivers answered, nothing under way" {
+test "policy_converges reads a confirmed number short of, or above, what the drivers answered" {
     var b = try Bench.init(testing.allocator);
     defer b.deinit();
     const computer = try setUp(&b, try api.ComputerName.init("main"));
@@ -5002,13 +5060,15 @@ test "policy_converges reads a confirmed number short of what the drivers answer
     _ = try b.call(.{ .network_allow_host = .{ .computer = computer, .host = try api.Host.init("pypi.org") } });
     try b.drive(.ok);
     // What the drivers answered: change 1 applied.
-    var told: std.AutoHashMapUnmanaged(u64, core.ComputerMark) = .empty;
+    var told: std.AutoHashMapUnmanaged(u64, ToldPolicy) = .empty;
     defer told.deinit(testing.allocator);
-    var mark: core.ComputerMark = .init(computer);
-    mark.done_max = 1;
-    try told.put(testing.allocator, ids.raw(computer), mark);
+    try told.put(testing.allocator, ids.raw(computer), .{ .done_max = 1 });
     try testing.expect(policyConverged(b.state, &told) == null);
     // Planted: the core confirms less than its helper applied.
     b.state.computers.items[0].acked_epoch = 0;
     try expectDetail("a computer's confirmed policy number is short of what its drivers answered after every driver answered", policyConverged(b.state, &told));
+    // Planted: the core confirms a change its helper failed to apply.
+    b.state.computers.items[0].acked_epoch = 1;
+    told.getPtr(ids.raw(computer)).?.done_max = 0;
+    try expectDetail("a computer's confirmed policy number is above what its drivers answered after every driver answered", policyConverged(b.state, &told));
 }

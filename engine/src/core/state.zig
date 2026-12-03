@@ -54,8 +54,9 @@ pub const Restoring = struct {
     checkpoint: ids.CheckpointId,
     before: api.ComputerState,
     save: Save,
-    /// The generation of the helper the computer runs under: the one it ran under until the
-    /// save is taken, then, when it ran or was paused, the new one the swap launches.
+    /// The generation of the helper the computer runs under until the swap runs; once the save is
+    /// taken, of a computer that ran or was paused, the new one the swap launches. The computer
+    /// takes it only once the swap ran.
     helper_gen: u32,
 };
 
@@ -100,12 +101,22 @@ pub const ComputerMark = struct {
     /// every one it holds.
     failed_beyond: ?EpochRange,
     helper_exited: bool,
-    /// While a restore's swap is out: whether the helper it replaces, of the generation before
-    /// the computer's, exited. A swap that fails leaves the computer under that helper.
-    replaced_exited: bool,
+    /// While a restore's swap is out: whether the helper it launches exited. A swap that runs
+    /// leaves the computer under that helper.
+    swap_exited: bool,
+    /// The last helper generation given out for the computer: never given again, even by a swap
+    /// that failed, so what a helper says is always of one generation alone.
+    last_helper_gen: u32,
 
     pub fn init(id: ids.ComputerId) ComputerMark {
-        return .{ .id = id, .done_max = 0, .whole = 0, .failed = .{}, .failed_beyond = null, .helper_exited = false, .replaced_exited = false };
+        return .{ .id = id, .done_max = 0, .whole = 0, .failed = .{}, .failed_beyond = null, .helper_exited = false, .swap_exited = false, .last_helper_gen = 0 };
+    }
+
+    /// Gives out the next helper generation.
+    pub fn nextHelperGen(m: *ComputerMark) error{Overflow}!u32 {
+        if (m.last_helper_gen == std.math.maxInt(u32)) return error.Overflow;
+        m.last_helper_gen += 1;
+        return m.last_helper_gen;
     }
 
     /// The helper failed to apply change `epoch`. A change a helper already read whole, at or
@@ -115,6 +126,11 @@ pub const ComputerMark = struct {
         for (m.failed.constSlice()) |f| {
             if (f == epoch) return;
         }
+        // At or above the failures let go: it joins them, so every one kept stays below them.
+        if (m.failed_beyond) |b| if (epoch >= b.low) {
+            m.letGo(epoch);
+            return;
+        };
         var kept = epoch;
         if (m.failed.isFull()) {
             const highest = m.failed.items[m.failed.len - 1];
@@ -186,6 +202,10 @@ pub const ClosingPort = struct {
     port: ids.PortId,
     computer: ids.ComputerId,
     port_finished: bool,
+    /// The generation of the helper the port is in: a close that fails while a stop or a restore
+    /// holds the computer is asked again while that helper may still be the computer's.
+    helper_gen: u32,
+    retry: effects.Retry = .{},
 };
 
 /// What an operation under way does, with what it needs to end. Its effect, its kind and its
@@ -287,7 +307,7 @@ pub const Operation = struct {
     }
 
     /// How often this operation's effect was asked again, when its work is one asked again: a
-    /// narrowing, a deletion, a bind.
+    /// narrowing, a deletion, a bind, a close.
     pub fn retry(self: *Operation) ?*effects.Retry {
         return switch (self.work) {
             .set_mode => |*w| &w.retry,
@@ -295,8 +315,9 @@ pub const Operation = struct {
             .detach_secret => |*w| &w.retry,
             .delete_secret => |*w| &w.retry,
             .bind_callback => |*w| &w.retry,
+            .close_port => |*w| &w.retry,
             .setup, .fork, .control, .restore, .allow_host, .attach_secret, .create_checkpoint => null,
-            .open_link, .open_port, .close_port => null,
+            .open_link, .open_port => null,
         };
     }
 

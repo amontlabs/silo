@@ -658,7 +658,7 @@ fn control(ctx: *Ctx, id: ids.ComputerId, control_kind: moves.Control) Error!api
         // Each start launches the helper of the next generation: what an older one says of the
         // computer is no longer heard.
         .start => {
-            c.helper_gen = checked.add(u32, c.helper_gen, 1) catch |err| switch (err) {
+            c.helper_gen = markOf(state, id).nextHelperGen() catch |err| switch (err) {
                 error.Overflow => return error.CountersExhausted,
             };
             try emitEpochs(ctx, c);
@@ -1146,7 +1146,7 @@ fn closePort(ctx: *Ctx, id: ids.PortId) Error!api.Reply {
     p.state = .closing;
     const computer = p.computer;
     try emit(ctx, .{ .port_state = .{ .port = id, .state = .closing, .computer = computer } });
-    const op = try startOperation(ctx, .{ .close_port = .{ .port = id, .computer = computer, .port_finished = false } });
+    const op = try startOperation(ctx, .{ .close_port = .{ .port = id, .computer = computer, .port_finished = false, .helper_gen = rowOf(&state.computers, computer).helper_gen } });
     return accept(.{ .op = op });
 }
 
@@ -1176,12 +1176,26 @@ fn driverResult(ctx: *Ctx, r: effects.DriverResult) Error!void {
         };
         // An operation of more than one step goes on with its next effect, in the same row.
         if (try advance(ctx, i, outcome)) return;
-        const finished: api.OperationOutcome = switch (r.outcome) {
+        var finished: api.OperationOutcome = switch (r.outcome) {
             .ok => .done,
             .failed => |f| .{ .failed = f.code() },
             .gave_up => .{ .failed = .outcome_unknown },
         };
-        try endOperation(ctx, i, outcome, finished);
+        // A bind one of whose tries gave up may have bound its port, whatever its last try
+        // says: it ends as one that gave up, its port closed.
+        var ending = outcome;
+        switch (state.operations.items[i].work) {
+            .bind_callback => |*w| if (w.maybe_bound) switch (outcome) {
+                .failed => {
+                    ending = .gave_up;
+                    finished = .{ .failed = .outcome_unknown };
+                },
+                .done, .gave_up => {},
+            },
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => {},
+            .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port => {},
+        }
+        try endOperation(ctx, i, ending, finished);
     } else {
         // A result for an effect no longer under way changes nothing: a driver may answer
         // twice, or answer an engine that has since started again.
@@ -1208,7 +1222,7 @@ fn endOperation(ctx: *Ctx, index: usize, outcome: moves.Outcome, finished: api.O
         ctx.exited = false;
         // What a swap kept of the helper it replaced ends with it.
         if (op.holds()) |id| if (state_mod.indexOf(&state.computer_marks, id)) |m| {
-            state.computer_marks.items[m].replaced_exited = false;
+            state.computer_marks.items[m].swap_exited = false;
         };
         try emit(ctx, .{ .operation_finished = .{ .op = op.id, .outcome = finished, .computer = op.computer() } });
         // Started once the operation before it is told finished, so a client never holds more
@@ -1273,6 +1287,13 @@ fn retried(state: *const State, op: *const Operation) bool {
         .revoke_host => |*w| if (!mayRun(state, w.change.computer)) return false,
         .detach_secret => |w| if (!mayRun(state, w.change.computer)) return false,
         .delete_secret => {},
+        // A close while a stop or a restore holds the computer, whose helper may outlive it: the
+        // port is still there should the helper stay.
+        .close_port => |*w| {
+            if (w.port_finished) return false;
+            const c = state.computers.items[state_mod.indexOf(&state.computers, w.computer) orelse return false];
+            if (c.helper_gen != w.helper_gen or moves.listens(c.state) or !mayRun(state, w.computer)) return false;
+        },
         // `RetryBind`: another program may hold the port for a while; it is tried again while the
         // link waits for it, its time has not passed and the run that asked goes on.
         .bind_callback => |*w| {
@@ -1280,7 +1301,7 @@ fn retried(state: *const State, op: *const Operation) bool {
             if (!bindStillWanted(state, w)) return false;
         },
         .setup, .fork, .control, .restore, .allow_host, .attach_secret, .create_checkpoint => return false,
-        .open_link, .open_port, .close_port => return false,
+        .open_link, .open_port => return false,
     }
     return true;
 }
@@ -1311,23 +1332,12 @@ fn advance(ctx: *Ctx, index: usize, outcome: moves.Outcome) Error!bool {
             .done => {
                 w.save.taken = true;
                 try reachCheckpoint(ctx, w.computer, w.save.checkpoint, .{ .taken = null });
-                // A computer that ran comes back from the swap under a helper of its own: what
-                // the one it replaces says of the computer is no longer heard
-                // (`StaleAnswerIgnored`). Until the swap is asked, the helper it ran under is
-                // still the one heard, so a save that fails leaves it as it was.
+                // A computer that ran comes back from the swap under a helper of its own, of a
+                // generation never given before. The computer takes it once the swap ran: until
+                // then the helper it ran under is the one heard (`StaleAnswerIgnored`).
                 switch (w.before) {
-                    .running, .paused => {
-                        const c = rowOf(&state.computers, w.computer);
-                        c.helper_gen = checked.add(u32, c.helper_gen, 1) catch |err| switch (err) {
-                            error.Overflow => return error.CountersExhausted,
-                        };
-                        w.helper_gen = c.helper_gen;
-                        // An exit seen so far is of the helper the swap replaces: it counts
-                        // again only if the swap fails.
-                        const mark = markOf(state, w.computer);
-                        mark.replaced_exited = mark.helper_exited;
-                        mark.helper_exited = false;
-                        try emitEpochs(ctx, c);
+                    .running, .paused => w.helper_gen = markOf(state, w.computer).nextHelperGen() catch |err| switch (err) {
+                        error.Overflow => return error.CountersExhausted,
                     },
                     // A restore starts only from a state `observedAndSettled` takes: these leave
                     // the helper as it is.
@@ -1347,7 +1357,7 @@ fn advance(ctx: *Ctx, index: usize, outcome: moves.Outcome) Error!bool {
                 .failed, .gave_up => return false,
             }
         },
-        .set_mode, .revoke_host, .detach_secret, .delete_secret, .bind_callback => {
+        .set_mode, .revoke_host, .detach_secret, .delete_secret, .bind_callback, .close_port => {
             switch (outcome) {
                 .done => return false,
                 .failed, .gave_up => if (!retried(state, op)) return false,
@@ -1371,7 +1381,7 @@ fn advance(ctx: *Ctx, index: usize, outcome: moves.Outcome) Error!bool {
             return true;
         },
         .setup, .fork, .allow_host, .attach_secret => return false,
-        .create_checkpoint, .open_link, .open_port, .close_port => return false,
+        .create_checkpoint, .open_link, .open_port => return false,
     }
     // The row's effect is replaced: the answer to the step before no longer finds it.
     op.effect = try nextId(ids.EffectId, &state.next.effect);
@@ -1479,9 +1489,13 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
                         },
                         .stop, .pause, .@"resume", .drop => {},
                     }
-                    // A computer stopped, or a start that failed, holds no secret's value.
+                    // A computer stopped, or a start that failed, holds no secret's value, and
+                    // no port a close that failed while it stopped kept.
                     switch (s) {
-                        .stopped => dropHolders(state, w.computer),
+                        .stopped => {
+                            dropHolders(state, w.computer);
+                            try endRun(ctx, w.computer);
+                        },
                         .setting_up, .starting, .running, .stopping, .pausing, .paused, .resuming, .dropping, .restoring, .not_observed => {},
                     }
                 },
@@ -1490,6 +1504,10 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
         },
         .restore => |w| {
             if (!w.save.taken) checkpointFailed(state, w.save.checkpoint);
+            // A swap that ran, or may have, leaves the computer under the helper it launched:
+            // that one's exit is the one that counts.
+            const swapped = swapRan(&w, outcome);
+            if (swapped) ctx.exited = markOf(state, w.computer).swap_exited;
             switch (outcome) {
                 .done => {
                     // The swap took place once the save was taken; the computer goes back to
@@ -1497,12 +1515,7 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
                     try setComputerState(ctx, w.computer, landing(ctx, w.before));
                     try reachCheckpoint(ctx, w.computer, w.checkpoint, .gone_back);
                 },
-                .failed => {
-                    // A swap that failed did not run: the computer is under the helper it ran
-                    // under before, its exit while the swap was out kept.
-                    if (swapReplaced(&w, outcome)) ctx.exited = markOf(state, w.computer).replaced_exited;
-                    try setComputerState(ctx, w.computer, landing(ctx, w.before));
-                },
+                .failed => try setComputerState(ctx, w.computer, landing(ctx, w.before)),
                 // A swap that gave up may or may not have run, and a restart may have
                 // followed: where the computer is is not known.
                 .gave_up => try setComputerState(ctx, w.computer, landing(ctx, if (w.save.taken) .not_observed else w.before)),
@@ -1512,13 +1525,15 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
             // secrets; one left stopped holds none.
             switch (rowOf(&state.computers, w.computer).state) {
                 .running, .paused, .not_observed => holdAttached(state, w.computer),
-                .stopped => dropHolders(state, w.computer),
+                .stopped => {
+                    dropHolders(state, w.computer);
+                    try endRun(ctx, w.computer);
+                },
                 .setting_up, .starting, .stopping, .pausing, .resuming, .dropping, .restoring => {},
             }
-            // The helper it ran under is heard again.
-            if (swapReplaced(&w, outcome)) {
+            if (swapped) {
                 const c = rowOf(&state.computers, w.computer);
-                c.helper_gen = w.helper_gen - 1;
+                c.helper_gen = w.helper_gen;
                 try emitEpochs(ctx, c);
             }
         },
@@ -1626,11 +1641,16 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
         .close_port => |w| switch (outcome) {
             .done => try removePort(ctx, w.port),
             // A port that already forwarded its one response closes all the same, and so does
-            // one whose computer no longer listens.
-            .failed, .gave_up => if (w.port_finished or !moves.listens(rowOf(&state.computers, w.computer).state))
-                try removePort(ctx, w.port)
-            else
-                try setPortState(ctx, w.port, .open),
+            // one whose helper is gone or no longer listens; one that still listens stays open.
+            // While a stop or a restore holds the computer and its helper may outlive it, the
+            // close is asked again (`retried`) rather than ending here.
+            .failed, .gave_up => {
+                const c = rowOf(&state.computers, w.computer);
+                if (w.port_finished or c.helper_gen != w.helper_gen or !moves.listens(c.state))
+                    try removePort(ctx, w.port)
+                else
+                    try setPortState(ctx, w.port, .open);
+            },
         },
     }
     return null;
@@ -1652,7 +1672,7 @@ fn portUnwanted(ctx: *Ctx, port: ids.PortId, helper_gen: u32, port_finished: boo
     const c = rowOf(&state.computers, computer);
     if (bound and !port_finished and c.helper_gen == helper_gen and mayRun(state, computer)) {
         try setPortState(ctx, port, .closing);
-        return .{ .close_port = .{ .port = port, .computer = computer, .port_finished = false } };
+        return .{ .close_port = .{ .port = port, .computer = computer, .port_finished = false, .helper_gen = helper_gen } };
     }
     try removePort(ctx, port);
     return null;
@@ -1725,11 +1745,11 @@ fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
             // An older helper's exit says nothing of the one launched since
             // (`StaleAnswerIgnored`).
             if (e.helper_gen != c.helper_gen) {
-                // The helper a restore's swap replaces: its exit counts if the swap fails.
-                if (swapReplaces(state, e.computer, e.helper_gen)) {
+                // The helper a restore's swap launches: its exit counts once the swap ran.
+                if (swapLaunches(state, e.computer, e.helper_gen)) {
                     const mark = markOf(state, e.computer);
-                    if (mark.replaced_exited) return;
-                    mark.replaced_exited = true;
+                    if (mark.swap_exited) return;
+                    mark.swap_exited = true;
                     ctx.out.changed = true;
                 }
                 return;
@@ -1757,13 +1777,13 @@ fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
     }
 }
 
-/// Whether `w`, a restore that ended this way, had its swap fail in a computer that ran: the
-/// swap did not run, and the computer is under the helper it ran under before.
-fn swapReplaced(w: *const state_mod.Restoring, outcome: moves.Outcome) bool {
+/// Whether `w`, a restore that ended this way, had a swap that ran, or may have, in a computer
+/// that ran: the computer is then under the helper the swap launched.
+fn swapRan(w: *const state_mod.Restoring, outcome: moves.Outcome) bool {
     if (!w.save.taken) return false;
     switch (outcome) {
-        .failed => {},
-        .done, .gave_up => return false,
+        .done, .gave_up => {},
+        .failed => return false,
     }
     return switch (w.before) {
         .running, .paused => true,
@@ -1771,11 +1791,11 @@ fn swapReplaced(w: *const state_mod.Restoring, outcome: moves.Outcome) bool {
     };
 }
 
-/// Whether a restore's swap of `computer` is out, replacing its helper of generation `gen`.
-fn swapReplaces(state: *const State, computer: ids.ComputerId, gen: u32) bool {
+/// Whether a restore's swap of `computer` is out, launching its helper of generation `gen`.
+fn swapLaunches(state: *const State, computer: ids.ComputerId, gen: u32) bool {
     for (state.operations.constSlice()) |*op| switch (op.work) {
         .restore => |w| if (w.computer == computer and w.save.taken) switch (w.before) {
-            .running, .paused => return w.helper_gen == gen + 1,
+            .running, .paused => return w.helper_gen == gen,
             .stopped, .setting_up, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => return false,
         },
         .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret => {},
@@ -1877,7 +1897,7 @@ fn clock(ctx: *Ctx, c: input.Clock) Error!void {
         const id = port.id;
         const computer = port.computer;
         try setPortState(ctx, id, .closing);
-        _ = try startOperation(ctx, .{ .close_port = .{ .port = id, .computer = computer, .port_finished = false } });
+        _ = try startOperation(ctx, .{ .close_port = .{ .port = id, .computer = computer, .port_finished = false, .helper_gen = rowOf(&state.computers, computer).helper_gen } });
     }
 }
 

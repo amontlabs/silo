@@ -1538,9 +1538,10 @@ test "a helper that exits while an operation holds its computer leaves it stoppe
             const effect = h.lastEffect();
             // The helper that exits is the one the computer is under once the operation ends: a
             // swap that fails did not run, and leaves the one it would have replaced.
-            const swap_fails = case == .restoring and answer == .failed;
-            try h.run(if (swap_fails)
-                .{ .observation = .{ .computer_exited = .{ .computer = m.base, .helper_gen = 1 } } }
+            // A swap that runs, or may have, leaves the computer under the helper it launched.
+            const swap_runs = case == .restoring and answer != .failed;
+            try h.run(if (swap_runs)
+                .{ .observation = .{ .computer_exited = .{ .computer = m.base, .helper_gen = 2 } } }
             else
                 exitOf(&h, m.base));
             try h.finish(effect, answer);
@@ -1562,10 +1563,11 @@ test "an exit of the helper a restore replaced does not stop the computer the re
     // The restore launches a helper of its own with its swap, asked once its save is taken.
     try testing.expectEqual(@as(u32, 1), h.state.computers.items[0].helper_gen);
     try h.driverOk();
-    try testing.expectEqual(@as(u32, 2), h.state.computers.items[0].helper_gen);
     const swap = h.lastEffect();
+    try testing.expectEqual(@as(u32, 2), swap.effect.restore_checkpoint.helper_gen);
     try h.run(old_exit);
     try h.finish(swap, .ok);
+    try testing.expectEqual(@as(u32, 2), h.state.computers.items[0].helper_gen);
     try testing.expectEqual(api.ComputerState.running, stateOf(&h, m.base));
     try h.run(old_exit);
     try testing.expectEqual(api.ComputerState.running, stateOf(&h, m.base));
@@ -1977,5 +1979,159 @@ test "a bind waiting to be asked again once its link is gone ends, and is not as
         .bind_callback => return error.TestUnexpectedResult,
         else => {},
     };
+    try h.follow();
+}
+
+test "failures past those a mark keeps, a start between them, then more: the state holds and reads back" {
+    const Case = struct { fails: u64, whole: u64, then: u64 };
+    for ([_]Case{ .{ .fails = 6, .whole = 2, .then = 7 }, .{ .fails = 5, .whole = 4, .then = 6 } }) |case| {
+        var h = try Harness.init();
+        defer h.deinit();
+        const m = try withComputer(&h);
+        // Policy numbers up to the last failure are given out.
+        h.state.computers.items[0].policy_epoch = case.then;
+        const mark = &h.state.computer_marks.items[0];
+        var e: u64 = 1;
+        while (e <= case.fails) : (e += 1) mark.fail(e);
+        mark.readWhole(case.whole);
+        mark.fail(case.then);
+        try h.state.check();
+        const saved = try testing.allocator.alloc(u8, codec.state_size_max);
+        defer testing.allocator.free(saved);
+        const bytes = try codec.encodeState(h.state, 1, saved);
+        const back = try testing.allocator.create(State);
+        defer testing.allocator.destroy(back);
+        _ = try codec.decodeState(bytes, back);
+        // No failure above the one read whole is forgotten: the lowest still counts.
+        try testing.expectEqual(@as(?u64, case.whole + 1), back.computer_marks.items[0].lowestFailed());
+        _ = m;
+    }
+}
+
+test "a bind that once gave up and then failed until its tries end closes its port, its outcome unknown" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    try h.run(try asked(m.base, "https://accounts.example.com/auth?redirect_uri=http://localhost:8085/cb"));
+    const bind_op = (try acceptedOf(try h.call(m.session, m.next, .{ .links = .{ .approve = .{ .link = h.state.links.items[0].id } } }))).link_callback.op;
+    try h.finish(h.lastEffect(), .gave_up);
+    var ended: ?api.OperationOutcome = null;
+    var steps: usize = 0;
+    var close = false;
+    while (ended == null and steps < 64) : (steps += 1) {
+        try tickToDeadline(&h);
+        // A bind is asked again while its link waits; once its time passed it ends on the tick.
+        if (h.out.effects.len > 0) switch (h.lastEffect().effect) {
+            .open_port => try h.finish(h.lastEffect(), .{ .failed = .port_busy }),
+            else => {},
+        };
+        for (h.out.effects.constSlice()) |*row| switch (row.effect) {
+            .close_port => close = true,
+            else => {},
+        };
+        var seq = h.state.ring.last;
+        while (seq > 0) : (seq -= 1) {
+            const record = h.state.ring.get(seq) orelse break;
+            switch (record.event) {
+                .operation_finished => |f| if (f.op == bind_op) {
+                    ended = f.outcome;
+                    break;
+                },
+                else => {},
+            }
+        }
+    }
+    try testing.expectEqualDeep(api.OperationOutcome{ .failed = .outcome_unknown }, ended orelse return error.TestUnexpectedResult);
+    try testing.expect(close);
+    try h.follow();
+}
+
+test "a generation a failed swap gave out is never given again, and the computer keeps its own until a swap runs" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const save = try restoreRunning(&h, m);
+    try h.finish(save, .ok);
+    const swap = h.lastEffect();
+    try testing.expectEqual(@as(u32, 2), swap.effect.restore_checkpoint.helper_gen);
+    // While the swap is out the computer is under the helper it ran under.
+    try testing.expectEqual(@as(u32, 1), h.state.computers.items[0].helper_gen);
+    try h.finish(swap, .{ .failed = .failed });
+    try testing.expectEqual(@as(u32, 1), h.state.computers.items[0].helper_gen);
+    // The next restore's swap launches generation 3, never 2 again.
+    _ = try acceptedOf(try h.call(m.session, m.next + 2, .{ .checkpoints = .{ .restore = .{ .computer = m.base, .checkpoint = ids.make(ids.CheckpointId, 1) } } }));
+    try h.driverOk();
+    try testing.expectEqual(@as(u32, 3), h.lastEffect().effect.restore_checkpoint.helper_gen);
+    try h.driverOk();
+    try testing.expectEqual(@as(u32, 3), h.state.computers.items[0].helper_gen);
+    // No helper_gen told ever went back.
+    var last: u32 = 0;
+    for (1..h.state.ring.last + 1) |seq| {
+        const record = h.state.ring.get(seq) orelse continue;
+        switch (record.event) {
+            .computer_epochs => |e| {
+                try testing.expect(e.helper_gen >= last);
+                last = e.helper_gen;
+            },
+            else => {},
+        }
+    }
+    try h.follow();
+}
+
+test "a callback port the old helper bound while a swap that then fails is out is closed" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    try h.run(try asked(m.base, "https://accounts.example.com/auth?redirect_uri=http://localhost:8085/cb"));
+    _ = try acceptedOf(try h.call(m.session, m.next, .{ .links = .{ .approve = .{ .link = h.state.links.items[0].id } } }));
+    const bind = h.lastEffect();
+    _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } }));
+    try h.driverOk();
+    _ = try acceptedOf(try h.call(m.session, m.next + 2, .{ .checkpoints = .{ .restore = .{ .computer = m.base, .checkpoint = ids.make(ids.CheckpointId, 1) } } }));
+    try h.driverOk();
+    const swap = h.lastEffect();
+    try h.finish(bind, .ok);
+    var close: ?core.EffectRow = null;
+    for (h.out.effects.constSlice()) |row| switch (row.effect) {
+        .close_port => close = row,
+        else => {},
+    };
+    _ = close orelse return error.TestUnexpectedResult;
+    try h.finish(swap, .{ .failed = .failed });
+    try testing.expectEqual(api.ComputerState.running, stateOf(&h, m.base));
+    try h.follow();
+}
+
+test "a close that fails while a stop that then fails holds the computer keeps the port, and is asked again" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const s = m.session;
+    try h.run(try asked(m.base, "https://accounts.example.com/auth?redirect_uri=http://localhost:8085/cb"));
+    _ = try acceptedOf(try h.call(s, m.next, .{ .links = .{ .approve = .{ .link = h.state.links.items[0].id } } }));
+    const bind = h.lastEffect();
+    _ = try acceptedOf(try h.call(s, m.next + 1, .{ .computers = .{ .stop = .{ .computer = m.base } } }));
+    const stop = h.lastEffect();
+    try h.finish(bind, .ok);
+    var close: ?core.EffectRow = null;
+    for (h.out.effects.constSlice()) |row| switch (row.effect) {
+        .close_port => close = row,
+        else => {},
+    };
+    try h.finish(close orelse return error.TestUnexpectedResult, .{ .failed = .failed });
+    // The helper may outlive the stop: the port is kept, and its close asked again.
+    try testing.expectEqual(@as(u16, 1), h.state.ports.len);
+    try h.finish(stop, .{ .failed = .failed });
+    try testing.expectEqual(api.ComputerState.running, stateOf(&h, m.base));
+    try testing.expectEqual(@as(u16, 1), h.state.ports.len);
+    try tickToDeadline(&h);
+    var again: ?core.EffectRow = null;
+    for (h.out.effects.constSlice()) |row| switch (row.effect) {
+        .close_port => again = row,
+        else => {},
+    };
+    try h.finish(again orelse return error.TestUnexpectedResult, .ok);
+    try testing.expectEqual(@as(u16, 0), h.state.ports.len);
     try h.follow();
 }
