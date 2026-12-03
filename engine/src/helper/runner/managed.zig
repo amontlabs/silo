@@ -58,9 +58,10 @@ pub const Net = net_mod.Net;
 
 /// The report ring's size.
 pub const ring_bytes: usize = 2 * 1024 * 1024;
-/// The guest's root disk as its kernel names it in a raw write (`new_encode_dev`): virtio-blk's
-/// major is given out at boot, 254 or 253, minor 0.
-pub const root_devs = [_]u32{ 254 << 8, 253 << 8 };
+/// The guest's root disk as its kernel names it (`new_encode_dev`): virtio-blk's major is given
+/// out at boot, 253 or 254, minor 0. The first is the device the disk source names its facts by;
+/// the bridge names a file report on either by it. Linux 6.12 on Silo's image gives 253.
+pub const root_devs = [_]u32{ 253 << 8, 254 << 8 };
 /// How long a waited pause or resume may take.
 pub const pause_timeout_ms: u32 = 5000;
 /// Login tokens a fork's scrub overwrites, by the prefix each program gives them: the storage's
@@ -338,10 +339,12 @@ pub const Runner = struct {
         r.noteOpinions();
     }
 
-    /// Appends the opinions the matcher decided since the last time; under `bridge_mutex`.
+    /// Decides what the matcher can and appends the opinions decided since the last time; under
+    /// `bridge_mutex`. A fact the matcher cannot decide yet waits for a later call.
     fn noteOpinions(r: *Runner) void {
         const o = if (r.opinions) |*x| x else return;
         const m = r.matcher orelse return;
+        _ = m.decide() catch {};
         o.catchUp(m);
     }
 
@@ -526,7 +529,12 @@ pub const Runner = struct {
         if (r.link) |l| l.destroy();
         r.link = null;
         if (r.opinions) |*o| {
-            if (r.matcher) |m| o.catchUp(m);
+            // The computer stopped for good: every fact that can be is decided, and written.
+            if (r.matcher) |m| {
+                m.finish() catch {};
+                _ = m.decide() catch {};
+                o.catchUp(m);
+            }
             o.close();
         }
         r.opinions = null;

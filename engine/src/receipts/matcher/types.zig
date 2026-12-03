@@ -22,22 +22,22 @@ pub const Tid = u32;
 pub const RunId = u32;
 
 pub const limits = struct {
-    pub const reports = 4096;
-    pub const facts = 2048;
-    pub const commits = 2048;
-    pub const processes = 1024;
+    pub const reports = 16384;
+    pub const facts = 8192;
+    pub const commits = 4096;
+    pub const processes = 4096;
     pub const launches = 64;
     pub const touches = 64;
     pub const counts = 64;
     pub const gaps = 256;
     pub const moments = 128;
     pub const marks = 256;
-    pub const name_steps = 1024;
-    pub const known_names = 256;
+    pub const name_steps = 4096;
+    pub const known_names = 1024;
     pub const names_per_file = 4;
     pub const ranges_per_fact = 4;
     pub const text = 192;
-    pub const name = 64;
+    pub const name = 255;
     /// The longest walk up a process's creators.
     pub const walk = processes;
 };

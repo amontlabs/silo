@@ -297,7 +297,7 @@ fn renameText(out: []u8, new: []const u8, old: []const u8, old_dir: u64) usize {
 }
 
 test "a rename's text is read exactly, and one written otherwise is lost, never guessed" {
-    var buf: [256]u8 = undefined;
+    var buf: [2 * types.limits.name + 16]u8 = undefined;
     const n = renameText(&buf, "b", "a", 0x00ff_0000_0000_0001);
     const ok = rm.renameOf(buf[0..n], true) orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("b", ok.new.slice());
@@ -976,4 +976,24 @@ test "a transaction the observer gave up is delivered as a gap, and a restore at
     try testing.expect(r.m.counts.diskGapUpTo(0, 4));
     try testing.expectEqual(@as(types.Tid, 4), (try r.m.counts.infoConst(0)).delivered);
     _ = try r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, 4);
+}
+
+test "a file report under the root disk's other device number is held against the disk's facts" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    // virtio-blk's major is given out at boot: the kernel names the root disk 0x0fe0_0001 here,
+    // the disk source names its files by 7.
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 1, .ino = 11, .gen = 1, .dev = 0x0fe0_0001, .tid = 5 });
+    // A file on another disk keeps its own device.
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 1, .ino = 11, .gen = 1, .dev = 99, .tid = 5 });
+    r.b.onDiskEvent(ev(5, fileFact(.change, 11, 4)));
+    r.b.onDiskEvent(.{ .commit = 5 });
+    r.drain();
+    r.b.flushFacts();
+    const reps = r.reports();
+    const facts = r.m.factsSlice();
+    try testing.expectEqual(@as(usize, 1), facts.len);
+    try testing.expect(reps[0].body.write.file.eql(facts[0].body.file.fact.file.?));
+    try testing.expectEqual(@as(u32, 99), reps[1].body.write.file.dev);
 }

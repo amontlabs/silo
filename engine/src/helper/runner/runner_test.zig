@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const io = @import("io");
 const daemon = @import("helper_daemon");
 const storage = @import("storage");
+const matcher = @import("matcher");
 const signin = @import("signin");
 const managed = @import("managed.zig");
 const prep = @import("prep.zig");
@@ -43,6 +44,9 @@ const Fake = struct {
     var vcpus: u8 = 0;
     var ram_mib: u32 = 0;
     var ring_bytes: usize = 0;
+    /// The report rings the machine gives, laid out as the guest's kernel lays them out, or none.
+    /// `reset` leaves it: a test that sets it clears it.
+    var ring: ?[]align(8) u8 = null;
     var cmdline_buf: [512]u8 = undefined;
     var cmdline_len: usize = 0;
     var disk_buf: [1024]u8 = undefined;
@@ -261,10 +265,10 @@ const Fake = struct {
         return new();
     }
     fn ring_addr(_: krun.KrunVmm) callconv(.c) u64 {
-        return 0;
+        return if (ring) |b| @intFromPtr(b.ptr) else 0;
     }
     fn ring_len(_: krun.KrunVmm) callconv(.c) u64 {
-        return 0;
+        return if (ring) |b| b.len else 0;
     }
     /// The machine runs until the helper asks the guest to power off, then its loop returns,
     /// as a stand-in for libkrun's ending of the process.
@@ -1597,4 +1601,52 @@ test "a fork of a running computer is scrubbed of every login token a fork of a 
         for (managed.login_token_prefixes) |p| found = found or std.mem.eql(u8, p, prefix);
         try testing.expect(found);
     }
+}
+
+/// Report rings as the guest's kernel lays them out at boot, with nothing in them yet.
+fn emptyRings() ![]align(8) u8 {
+    const ring_drain = daemon.ring_drain;
+    const n = 64;
+    const buf = try gpa.alignedAlloc(u8, .@"8", ring_drain.data_off_min + 2 * n * ring_drain.rec_size);
+    @memset(buf, 0);
+    std.mem.writeInt(u64, buf[0..8], ring_drain.magic, .little);
+    std.mem.writeInt(u32, buf[8..12], ring_drain.version, .little);
+    std.mem.writeInt(u32, buf[12..16], ring_drain.rec_size, .little);
+    std.mem.writeInt(u32, buf[16..20], ring_drain.rings, .little);
+    std.mem.writeInt(u64, buf[56..64], ring_drain.data_off_min, .little);
+    std.mem.writeInt(u64, buf[64..72], ring_drain.data_off_min + n * ring_drain.rec_size, .little);
+    std.mem.writeInt(u64, buf[72..80], n, .little);
+    std.mem.writeInt(u64, buf[80..88], n, .little);
+    return buf;
+}
+
+test "a commit the disk source gives gets its opinion written to opinions.jsonl" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    const rings = try emptyRings();
+    defer gpa.free(rings);
+    Fake.ring = rings;
+    defer Fake.ring = null;
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    // The observer reads a file changed in transaction 1, which no kernel report accounts for.
+    const obs = run.r.obs orelse return error.TestUnexpectedResult;
+    var f: matcher.types.FileFact = .{ .op = .change, .file = .{ .dev = managed.root_devs[0], .ino = 20, .gen = 1 } };
+    f.ranges[0] = .{ .start = 40, .len = 1 };
+    f.range_count = 1;
+    obs.sink.emit(obs.sink.ctx, .{ .fact = .{ .commit = 1, .fact = f, .checksum_unchecked = false } });
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
+    // The rings are drained every 20 ms: the opinion is written while the computer runs.
+    var pb: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&pb, "{s}/opinions.jsonl", .{w.dir()});
+    var waited: u32 = 0;
+    while ((try sys.stat(path)).size == 0 and waited < 200) : (waited += 1) sys.sleepMs(10);
+    const fd = try sys.open(path, .read);
+    defer sys.close(fd);
+    var text: [4096]u8 = undefined;
+    const n = try sys.readFull(fd, &text);
+    try testing.expect(std.mem.indexOf(u8, text[0..n], "\"classifier\":\"matcher\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text[0..n], "\"fact_index\":0") != null);
+    try run.stop();
 }
