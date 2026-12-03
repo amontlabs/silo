@@ -31,6 +31,7 @@
 const std = @import("std");
 const matcher = @import("matcher");
 const ext4 = @import("ext4.zig");
+const meta_csum = @import("csum.zig");
 const jbd2 = @import("jbd2.zig");
 
 const types = matcher.types;
@@ -392,6 +393,33 @@ fn floorOf(comptime T: type, comptime key: []const u8, items: []const T, b: u64)
     return if (lo == 0) null else lo - 1;
 }
 
+/// The bytes of the ext4 superblock (`struct ext4_super_block`) a running kernel rewrites in place
+/// (`ext4_setup_super()`, `ext4_update_super()`, `ext4_commit_super()`), as byte ranges.
+const super_runtime = [_][2]usize{
+    // s_free_blocks_count_lo, s_free_inodes_count
+    .{ 0x0C, 0x14 },
+    // s_mtime, s_wtime, s_mnt_count, s_max_mnt_count (set at mount when 0)
+    .{ 0x2C, 0x38 },
+    // s_state
+    .{ 0x3A, 0x3C },
+    // s_last_mounted
+    .{ 0x88, 0xC8 },
+    // s_last_orphan
+    .{ 0xE8, 0xEC },
+    // s_free_blocks_count_hi
+    .{ 0x158, 0x15C },
+    // s_kbytes_written
+    .{ 0x178, 0x180 },
+    // s_error_count, s_first_error_*, s_last_error_*
+    .{ 0x194, 0x200 },
+    // s_wtime_hi, s_mtime_hi
+    .{ 0x274, 0x276 },
+    // s_first_error_time_hi, s_last_error_time_hi, s_first_error_errcode, s_last_error_errcode
+    .{ 0x278, 0x27C },
+    // s_checksum
+    .{ 0x3FC, 0x400 },
+};
+
 pub const Observer = struct {
     gpa: std.mem.Allocator,
     sink: Sink,
@@ -399,6 +427,8 @@ pub const Observer = struct {
     geo: ext4.Geo,
     /// The first 1024 bytes of block 0, before the superblock, as they were at the start.
     boot: [1024]u8,
+    /// The superblock as it was at the start: what the kernel's own writes of it are held to.
+    super_base: [1024]u8,
     reader: ext4.Reader,
     sup: ?jbd2.Super,
     /// The filesystem block of each journal position, `sup.maxlen` of them.
@@ -460,6 +490,7 @@ pub const Observer = struct {
             .dev = dev,
             .geo = geo,
             .boot = b0[0..1024].*,
+            .super_base = b0[1024..2048].*,
             .reader = reader,
             .sup = null,
             .jmap = &.{},
@@ -945,35 +976,29 @@ pub const Observer = struct {
     }
 
     /// Whether `data`, written in place at `b`, is the kernel's own write of the primary
-    /// superblock: `ext4_commit_super()` writes it outside the journal at mount, at unmount and
-    /// on errors, changing times, counts, the recovery and orphan flags, and its checksum. It is
-    /// taken when block 0 holds the superblock, the boot sector before it is as it was, and
-    /// everything the observer reads the filesystem by is unchanged; anything else is a gap.
+    /// superblock: `ext4_commit_super()` writes it outside the journal at mount, at unmount and on
+    /// errors. It is taken when block 0 holds the superblock, the boot sector before it is as it
+    /// was, its checksum holds when the filesystem keeps checksums, and every byte that differs
+    /// from the superblock at the start is one of `super_runtime`, or the recovery or orphan
+    /// file's bit of the features. Anything else is a gap.
     fn superWrite(self: *const Observer, b: u64, data: *const Block) bool {
         if (b != 0 or self.geo.first_data != 0) return false;
         if (!std.mem.eql(u8, data[0..1024], &self.boot)) return false;
         const sb = data[1024..2048];
-        const g = &self.geo;
-        if (ext4.le16(sb, 56) != 0xEF53 or ext4.le32(sb, 24) != 2) return false;
-        const incompat = ext4.le32(sb, 0x60);
-        const compat = ext4.le32(sb, 0x5C);
-        const ro = ext4.le32(sb, 0x64);
+        const base = &self.super_base;
+        if (meta_csum.metadataCsum(base) and !meta_csum.superOk(sb)) return false;
         const recover: u32 = ext4.incompat_recover;
-        const orphan_present: u32 = ext4.ro_orphan_present;
-        if (incompat & ~recover != g.feature_incompat & ~recover) return false;
-        if (ro & ~orphan_present != g.feature_ro & ~orphan_present) return false;
-        if (compat & (ext4.compat_fast_commit | ext4.compat_sparse_super2) != 0) return false;
-        if (compat & (ext4.compat_has_journal | ext4.compat_orphan_file) != g.feature_compat & (ext4.compat_has_journal | ext4.compat_orphan_file)) return false;
-        const is64 = incompat & ext4.incompat_64bit != 0;
-        const blocks_count = @as(u64, ext4.le32(sb, 4)) | if (is64) @as(u64, ext4.le32(sb, 0x150)) << 32 else 0;
-        const inode_size: u32 = if (ext4.le32(sb, 76) >= 1) ext4.le16(sb, 88) else 128;
-        const desc_size: u32 = if (is64) ext4.le16(sb, 0xFE) else 32;
-        const journal_ino: u32 = if (compat & ext4.compat_has_journal != 0) ext4.le32(sb, 0xE0) else 0;
-        const orphan_ino: u32 = if (compat & ext4.compat_orphan_file != 0) ext4.le32(sb, 0x280) else 0;
-        return blocks_count == g.blocks_count and ext4.le32(sb, 0) == g.inodes_count and
-            ext4.le32(sb, 32) == g.bpg and ext4.le32(sb, 40) == g.ipg and inode_size == g.inode_size and
-            ext4.le32(sb, 20) == g.first_data and journal_ino == g.journal_ino and
-            desc_size == g.desc_size and orphan_ino == g.orphan_ino;
+        if ((ext4.le32(sb, 0x60) ^ ext4.le32(base, 0x60)) & ~recover != 0) return false;
+        const orphan_bit: u32 = if (ext4.le32(base, 0x5C) & ext4.compat_orphan_file != 0) ext4.ro_orphan_present else 0;
+        if ((ext4.le32(sb, 0x64) ^ ext4.le32(base, 0x64)) & ~orphan_bit != 0) return false;
+        for (sb, base, 0..) |now, was, i| {
+            if (now == was) continue;
+            if (i >= 0x60 and i < 0x68) continue;
+            for (super_runtime) |range| {
+                if (i >= range[0] and i < range[1]) break;
+            } else return false;
+        }
+        return true;
     }
 
     fn isMetadata(self: *Observer, b: u64) bool {
@@ -1323,7 +1348,6 @@ pub const Observer = struct {
 
 const testing = std.testing;
 const image = @import("image.zig");
-const meta_csum = @import("csum.zig");
 
 const Recorder = struct {
     events: std.ArrayList(Event) = .empty,
@@ -1996,33 +2020,74 @@ fn ubuntuRig() !*Rig {
 }
 
 test "the kernel's write of the superblock at mount is no gap, and one that changes the geometry or the boot sector is" {
-    const Change = enum { none, blocks_count, journal_inum, boot_sector, inode_size };
-    for ([_]Change{ .none, .blocks_count, .journal_inum, .boot_sector, .inode_size }) |change| {
+    const Change = enum {
+        none,
+        runtime,
+        blocks_count,
+        journal_inum,
+        boot_sector,
+        inode_size,
+        uuid,
+        checksum_seed,
+        bad_checksum,
+        orphan_file_inum,
+        compat,
+        incompat_other,
+        mkfs_time_hi,
+    };
+    for (std.enums.values(Change)) |change| {
         const r = try ubuntuRig();
         defer r.deinit();
         var obs = try r.observer(.{});
         defer obs.deinit();
-        // `ext4_commit_super()` at mount: times, the mount count, recovery and the orphan file
-        // in use, and the checksum, written in place outside the journal.
+        // `ext4_commit_super()` at mount: times, the mount count, the state, recovery and the
+        // orphan file in use, the bytes written, and the checksum, written in place outside the
+        // journal.
         var b0 = r.disk[0..block_size].*;
         const sb = b0[1024..2048];
         std.mem.writeInt(u32, sb[0x2C..0x30], 1_800_000_000, .little);
         std.mem.writeInt(u32, sb[0x30..0x34], 1_800_000_001, .little);
         std.mem.writeInt(u16, sb[0x34..0x36], 7, .little);
+        std.mem.writeInt(u16, sb[0x3A..0x3C], 0, .little);
         std.mem.writeInt(u32, sb[0x60..0x64], ext4.le32(sb, 0x60) | ext4.incompat_recover, .little);
         std.mem.writeInt(u32, sb[0x64..0x68], ext4.le32(sb, 0x64) | ext4.ro_orphan_present, .little);
         std.mem.writeInt(u64, sb[0x178..0x180], 12345, .little);
         switch (change) {
-            .none => {},
+            .none, .bad_checksum => {},
+            // What a running kernel writes too: free counts, the last mount point, the last
+            // orphan, an error's record, and the times' high bytes.
+            .runtime => {
+                std.mem.writeInt(u32, sb[0x0C..0x10], 17, .little);
+                std.mem.writeInt(u32, sb[0x10..0x14], 18, .little);
+                @memcpy(sb[0x88..][0..1], "/");
+                std.mem.writeInt(u32, sb[0xE8..0xEC], 13, .little);
+                std.mem.writeInt(u32, sb[0x194..0x198], 1, .little);
+                @memcpy(sb[0x1A8..][0..15], "ext4_find_entry");
+                sb[0x274] = 1;
+                sb[0x275] = 1;
+                sb[0x27B] = 5;
+            },
             .blocks_count => std.mem.writeInt(u32, sb[4..8], ext4.le32(sb, 4) + 1, .little),
             .journal_inum => std.mem.writeInt(u32, sb[0xE0..0xE4], 9, .little),
             .boot_sector => b0[100] ^= 0xFF,
             .inode_size => std.mem.writeInt(u16, sb[88..90], 128, .little),
+            .uuid => sb[0x68] ^= 1,
+            .checksum_seed => std.mem.writeInt(u32, sb[0x270..0x274], 0xdead_beef, .little),
+            .orphan_file_inum => std.mem.writeInt(u32, sb[0x280..0x284], 13, .little),
+            .compat => std.mem.writeInt(u32, sb[0x5C..0x60], ext4.le32(sb, 0x5C) | 0x8, .little),
+            .incompat_other => std.mem.writeInt(u32, sb[0x60..0x64], ext4.le32(sb, 0x60) | ext4.incompat_csum_seed, .little),
+            .mkfs_time_hi => sb[0x276] = 1,
         }
-        meta_csum.sealSuper(sb);
+        if (change != .bad_checksum) meta_csum.sealSuper(sb);
         obs.written(0, &b0);
-        const want: usize = if (change == .none) 0 else 1;
-        try testing.expectEqual(want, r.gapsOf(.metadata_outside_journal));
+        const want: usize = switch (change) {
+            .none, .runtime => 0,
+            else => 1,
+        };
+        if (r.gapsOf(.metadata_outside_journal) != want) {
+            std.debug.print("change {t}\n", .{change});
+            return error.TestUnexpectedResult;
+        }
     }
 }
 
