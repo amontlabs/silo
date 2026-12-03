@@ -36,3 +36,12 @@ An agent's part, 30 November 2026. Following polarzero's clarification, core rec
 unopinionated checkpoint-span records and diffs (including ancestor-to-fork), while
 `said-compared-with-done` ships as the promptable multi-aspect Audit extension adding an `Audit`
 lens on top of any receipt.
+
+## Update, 3 December 2026
+
+An agent's part, 3 December 2026, from
+[`research/2026-12-03-guillotine-transaction-guard/README.md`](../../../research/2026-12-03-guillotine-transaction-guard/README.md).
+polarzero noted that `evmts/guillotine` (`v0.1.1` Beta, Zig `0.17.1`) is ready for beta and fits
+`transaction-guard` as a first-class extension to test and showcase the full extension surface
+(request body inspection, hold with explanation, and receipt comparison) using a native Zig binary
+inside the extension computer rather than a Node process.

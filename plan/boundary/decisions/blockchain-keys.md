@@ -29,3 +29,14 @@ The options:
 - The key stays in main. It costs the comparison and the hold.
 
 Recommended: a wallet computer. The second option stays open as a later ruling of polarzero's.
+
+## Off-chain HTTP payment signatures (3 December 2026)
+
+An agent's part, 3 December 2026, from
+[`research/2026-12-03-guillotine-transaction-guard/README.md`](../../../research/2026-12-03-guillotine-transaction-guard/README.md).
+Earlier research (`research/2026-11-24-record-and-spend/details/keys-and-routes.md`) left HTTP 402
+payment flows (`x402`) out of reach because it assumed the wallet key lived inside `main`. Keeping
+the key in a wallet computer closes that gap too: an EVM x402 payment signs a typed-data
+authorization (`eth_signTypedData_v4`, such as EIP-3009) across the wallet channel before sending it
+in a `PAYMENT-SIGNATURE` header, so boundary rules and `transaction-guard` see and can hold it
+before the key signs.
