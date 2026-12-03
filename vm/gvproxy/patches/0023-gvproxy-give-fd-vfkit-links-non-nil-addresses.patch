@@ -1,0 +1,205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Silo <silo@localhost>
+Date: Thu, 3 Dec 2026 10:24:26 +0100
+Subject: [PATCH 23/23] gvproxy: give fd:// vfkit links non-nil addresses
+
+An fd://N link is one end of an unnamed socketpair. On macOS net.FileConn
+gives it an empty local address, and no remote address at all once the other
+end is closed or before the parent has connected it. The switch logs both
+addresses of every link it accepts, so gvproxy -listen-vfkit fd://N stopped at
+startup with a nil pointer dereference in Switch.Accept.
+
+vfkitConnFromFD now returns a conn whose addresses are never nil or empty:
+the descriptor's own when it has one, unixgram fd://N otherwise. The switch
+also prints "unknown" for a link whose address is nil, whatever the embedder
+hands it. Tests: a real socketpair link, its peer open and closed, accepted by
+a virtual network; and a switch given a conn with no addresses.
+---
+ cmd/gvproxy/vfkit_fd_unix.go      | 21 ++++++++-
+ cmd/gvproxy/vfkit_fd_unix_test.go | 76 +++++++++++++++++++++++++++++++
+ pkg/tap/switch.go                 | 13 +++++-
+ pkg/tap/switch_test.go            | 24 ++++++++++
+ 4 files changed, 131 insertions(+), 3 deletions(-)
+ create mode 100644 cmd/gvproxy/vfkit_fd_unix_test.go
+
+diff --git a/cmd/gvproxy/vfkit_fd_unix.go b/cmd/gvproxy/vfkit_fd_unix.go
+index ebdcd286..70df6a14 100644
+--- a/cmd/gvproxy/vfkit_fd_unix.go
++++ b/cmd/gvproxy/vfkit_fd_unix.go
+@@ -35,5 +35,24 @@ func vfkitConnFromFD(addr string) (net.Conn, error) {
+ 	if err != nil {
+ 		return nil, fmt.Errorf("vfkit fd: %w", err)
+ 	}
+-	return conn, nil
++	return &vfkitFDConn{Conn: conn, addr: &net.UnixAddr{Name: addr, Net: "unixgram"}}, nil
++}
++
++// vfkitFDConn names the ends of a link that has no name. A descriptor from socketpair(2) is
++// unnamed, and on macOS its remote address is also missing once the other end is closed or before
++// it is connected: net.Conn then returns no address at all. The switch prints both addresses of
++// every link it accepts, so a missing one stopped gvproxy with a nil dereference.
++type vfkitFDConn struct {
++	net.Conn
++	addr net.Addr
++}
++
++func (c *vfkitFDConn) LocalAddr() net.Addr  { return namedOr(c.Conn.LocalAddr(), c.addr) }
++func (c *vfkitFDConn) RemoteAddr() net.Addr { return namedOr(c.Conn.RemoteAddr(), c.addr) }
++
++func namedOr(a, fallback net.Addr) net.Addr {
++	if a == nil || a.String() == "" {
++		return fallback
++	}
++	return a
+ }
+diff --git a/cmd/gvproxy/vfkit_fd_unix_test.go b/cmd/gvproxy/vfkit_fd_unix_test.go
+new file mode 100644
+index 00000000..e8fd2244
+--- /dev/null
++++ b/cmd/gvproxy/vfkit_fd_unix_test.go
+@@ -0,0 +1,76 @@
++//go:build !windows
++
++package main
++
++import (
++	"context"
++	"flag"
++	"fmt"
++	"os"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork"
++	"github.com/stretchr/testify/require"
++)
++
++// The link of an fd://N address is one end of an unnamed socketpair. net.FileConn gives it no
++// remote address once the other end is closed (the parent has not handed its end over yet, or
++// has restarted), and the switch logs both addresses the moment it accepts the link: a nil
++// address panicked gvproxy at startup.
++func TestVfkitFDLinkHasAddresses(t *testing.T) {
++	for _, peerOpen := range []bool{true, false} {
++		t.Run(fmt.Sprintf("peer open %v", peerOpen), func(t *testing.T) {
++			fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_DGRAM, 0)
++			require.NoError(t, err)
++			peer := os.NewFile(uintptr(fds[1]), "peer")
++			defer peer.Close()
++			if !peerOpen {
++				require.NoError(t, peer.Close())
++			}
++
++			// vfkitConnFromFD takes the descriptor; closing the conn closes it.
++			addr := fmt.Sprintf("fd://%d", fds[0])
++			conn, err := vfkitConnFromFD(addr)
++			require.NoError(t, err)
++			defer conn.Close()
++			require.NotNil(t, conn.LocalAddr())
++			require.NotNil(t, conn.RemoteAddr())
++			require.NotEmpty(t, conn.LocalAddr().String())
++			require.NotEmpty(t, conn.RemoteAddr().String())
++
++			var args GvproxyArgs
++			_, err = GvproxyArgParse(flag.NewFlagSet("gvproxy", flag.ContinueOnError), &args,
++				[]string{"-closed", "-listen-vfkit", addr, "-mtu", "65520", "-ssh-port", "-1", "-tcp-time-wait", "1s"})
++			require.NoError(t, err)
++			var config GvproxyConfig
++			_, err = GvproxyConfigure(&config, &args, "testing")
++			require.NoError(t, err)
++			vn, err := virtualnetwork.New(&config.Stack)
++			require.NoError(t, err)
++			defer vn.Close()
++
++			ctx, cancel := context.WithCancel(context.Background())
++			defer cancel()
++			done := make(chan error, 1)
++			go func() { done <- vn.AcceptVfkit(ctx, conn) }()
++
++			// A live link stays accepted until it is closed.
++			if peerOpen {
++				select {
++				case err := <-done:
++					t.Fatalf("AcceptVfkit returned at startup: %v", err)
++				case <-time.After(500 * time.Millisecond):
++				}
++			}
++			cancel()
++			require.NoError(t, conn.Close())
++			select {
++			case <-done:
++			case <-time.After(5 * time.Second):
++				t.Fatal("AcceptVfkit did not return once its link was closed")
++			}
++		})
++	}
++}
+diff --git a/pkg/tap/switch.go b/pkg/tap/switch.go
+index a1eafc29..b1b25810 100644
+--- a/pkg/tap/switch.go
++++ b/pkg/tap/switch.go
+@@ -88,7 +88,7 @@ func (e *Switch) DeliverNetworkPacket(_ tcpip.NetworkProtocolNumber, pkt *stack.
+ 
+ func (e *Switch) Accept(ctx context.Context, rawConn net.Conn, protocol types.Protocol) error {
+ 	conn := protocolConn{Conn: rawConn, protocolImpl: protocolImplementation(protocol)}
+-	log.Debugf("new connection from %s to %s", conn.RemoteAddr().String(), conn.LocalAddr().String())
++	log.Debugf("new connection from %s to %s", addrString(conn.RemoteAddr()), addrString(conn.LocalAddr()))
+ 	id, failed := e.connect(conn)
+ 	if failed {
+ 		log.Error("connection failed")
+@@ -98,13 +98,22 @@ func (e *Switch) Accept(ctx context.Context, rawConn net.Conn, protocol types.Pr
+ 
+ 	defer e.disconnect(id, conn)
+ 	if err := e.rx(ctx, id, conn); err != nil {
+-		err := fmt.Errorf("cannot receive packets from %s, disconnecting: %w", conn.RemoteAddr().String(), err)
++		err := fmt.Errorf("cannot receive packets from %s, disconnecting: %w", addrString(conn.RemoteAddr()), err)
+ 		log.Error(err)
+ 		return err
+ 	}
+ 	return nil
+ }
+ 
++// addrString names a link's end for the logs. A link handed over as a descriptor can have no
++// address, and the logs must not stop the switch for it.
++func addrString(a net.Addr) string {
++	if a == nil {
++		return "unknown"
++	}
++	return a.String()
++}
++
+ func (e *Switch) connect(conn protocolConn) (int, bool) {
+ 	e.connLock.Lock()
+ 	defer e.connLock.Unlock()
+diff --git a/pkg/tap/switch_test.go b/pkg/tap/switch_test.go
+index 041e0a96..93287f4a 100644
+--- a/pkg/tap/switch_test.go
++++ b/pkg/tap/switch_test.go
+@@ -148,3 +148,27 @@ func TestSwitchDropsIPv4Fragments(t *testing.T) {
+ 		}
+ 	}
+ }
++
++// A link with no addresses (a descriptor handed over by the embedder) is accepted like any other.
++type noAddrConn struct{ net.Conn }
++
++func (noAddrConn) LocalAddr() net.Addr  { return nil }
++func (noAddrConn) RemoteAddr() net.Addr { return nil }
++
++func TestSwitchAcceptsLinkWithoutAddresses(t *testing.T) {
++	sw := NewSwitch(false)
++	sw.Connect(&fakeGateway{delivered: make(chan tcpip.NetworkProtocolNumber, 1)})
++
++	guest, host := net.Pipe()
++	acceptDone := make(chan error, 1)
++	go func() {
++		acceptDone <- sw.Accept(context.Background(), noAddrConn{host}, types.QemuProtocol)
++	}()
++	time.Sleep(100 * time.Millisecond)
++	require.NoError(t, guest.Close())
++	select {
++	case <-acceptDone:
++	case <-time.After(5 * time.Second):
++		t.Fatal("Accept did not return once the link was closed")
++	}
++}

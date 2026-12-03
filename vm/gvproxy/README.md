@@ -9,7 +9,7 @@ computer's virtual network, its DNS server and the connections it opens on the M
 - `gvisor-tap-vsock` at `3711fba6d1383bfb3be5d600ae17ea9cd3ffd31b`,
 - merged with the head of PR 750, `4f8f102b33d7d18cdb713deee3e415e462b65dd7` (an observer of the
   DNS server's upstream answers),
-- then `patches/0001` to `0022` with `git am`, in order.
+- then `patches/0001` to `0023` with `git am`, in order.
 
 `./verify-patches.sh --test` does exactly that in a temporary clone, builds gvproxy for macOS and
 Linux, and runs the tests of every package the series touches and of `egress/`. `--keep DIR`
@@ -41,9 +41,10 @@ leaves the patched tree in `DIR` for a build: `go build ./cmd/gvproxy`.
 | 0020 | NAT64, 6to4, `198.18.0.0/15` and `192.0.0.0/24` are refused in every mode; deny list gaps closed |
 | 0021 | A dropped ping's packet goes back to the buffer pool |
 | 0022 | `-sealed` drops IPv4 fragments and takes its link only as `fd://N` |
+| 0023 | An `fd://N` link always has addresses: the switch no longer stops on a socketpair end with none |
 
 0001 to 0014 are the series of `research/2026-11-30-vsock-soak-and-patches`, unchanged. 0015
-to 0022 fix what `research/2026-12-01-vm-kernel-patches-exploit-audit` and
+to 0023 fix what `research/2026-12-01-vm-kernel-patches-exploit-audit` and
 `research/2026-12-01-vm-kernel-wave2-counter-audit` found.
 
 ## What `-sealed` does
