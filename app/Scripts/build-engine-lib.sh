@@ -9,6 +9,9 @@
 # names, so the linker finds no newer object, and installed apart from engine/zig-out, which the
 # engine's own check builds for this Mac's version.
 #
+# silo-helper runs a computer through Hypervisor.framework, which runs only a program signed with
+# the hypervisor entitlement: it is signed ad hoc with engine/entitlements/silo-helper.plist.
+#
 # SwiftPM does not count the archive among a link's inputs, so a newer archive would not be
 # linked again: when this build changes it, the app's linked programs are removed, and the next
 # swift build links them again.
@@ -46,12 +49,14 @@ if [[ -f "$archive" ]]; then before="$(shasum -a 256 "$archive")"; fi
 
 (cd "$engine" && "$zig" build -Dtarget="$arch-macos.$macos_min" -Doptimize="$optimize" --prefix "$out")
 
-for made in lib/libsilo_client.a include/silo_client.h bin/silo-engine; do
+for made in lib/libsilo_client.a include/silo_client.h bin/silo-engine bin/silo-helper; do
   if [[ ! -f "$out/$made" ]]; then
     echo "build-engine-lib.sh: zig build made no app/.zig-out/$made" >&2
     exit 1
   fi
 done
+
+codesign --force --sign - --entitlements "$engine/entitlements/silo-helper.plist" "$out/bin/silo-helper"
 
 if [[ "$(shasum -a 256 "$archive")" != "$before" ]]; then
   for config in debug release; do
