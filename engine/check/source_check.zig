@@ -2082,9 +2082,8 @@ fn modulesOf(gpa: std.mem.Allocator, tree: *const Ast, out: *std.ArrayList(Modul
             const s = tree.fullStructInit(&sbuf, element) orelse continue;
             const parseBool = struct {
                 fn f(t: *const Ast, n: Ast.Node.Index) ?bool {
-                    const u = unwrapGrouped(t, n);
-                    if (t.nodeTag(u) != .identifier) return null;
-                    const s_val = t.tokenSlice(t.nodeMainToken(u));
+                    if (t.nodeTag(n) != .identifier) return null;
+                    const s_val = t.tokenSlice(t.nodeMainToken(n));
                     if (std.mem.eql(u8, s_val, "true")) return true;
                     if (std.mem.eql(u8, s_val, "false")) return false;
                     return null;
@@ -2263,6 +2262,80 @@ fn unwrapGrouped(tree: *const Ast, expr: Ast.Node.Index) Ast.Node.Index {
     return n;
 }
 
+/// Whether `expr` directly names a container that holds `limits_profile`: `@import("engine").api`
+/// (or `.api` field access) outside the protocol, and `@This()`, `@import("build_options")`, or
+/// `@import("...api.zig")` inside the protocol.
+fn isProfileOwnerExpr(gpa: std.mem.Allocator, tree: *const Ast, expr: Ast.Node.Index, protocol_mode: bool) error{OutOfMemory}!bool {
+    const n = unwrapGrouped(tree, expr);
+    var pbuf: [2]Ast.Node.Index = undefined;
+    if (tree.builtinCallParams(&pbuf, n)) |params| {
+        const builtin = tree.tokenSlice(tree.nodeMainToken(n));
+        if (protocol_mode and std.mem.eql(u8, builtin, "@This")) return true;
+        if (protocol_mode and std.mem.eql(u8, builtin, "@import") and params.len == 1 and tree.nodeTag(params[0]) == .string_literal) {
+            const target = std.zig.string_literal.parseAlloc(gpa, tree.tokenSlice(tree.nodeMainToken(params[0]))) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidLiteral => return false,
+            };
+            defer gpa.free(target);
+            if (std.mem.eql(u8, target, "build_options") or std.mem.endsWith(u8, target, "api.zig")) return true;
+        }
+        return false;
+    }
+    if (!protocol_mode and tree.nodeTag(n) == .field_access) {
+        const field = tree.nodeData(n).node_and_token[1];
+        const field_name = try identName(gpa, tree.tokenSlice(field));
+        defer gpa.free(field_name);
+        if (std.mem.eql(u8, field_name, "api")) return true;
+    }
+    return false;
+}
+
+/// Collects every `const`/`var` identifier transitively bound to a profile-owner container in `tree`.
+fn collectProfileOwnerAliases(gpa: std.mem.Allocator, tree: *const Ast, protocol_mode: bool, out: *std.StringHashMapUnmanaged(void)) error{OutOfMemory}!void {
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (0..tree.nodes.len) |i| {
+            const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+            if (node == .root) continue;
+            const vd = tree.fullVarDecl(node) orelse continue;
+            const init = vd.ast.init_node.unwrap() orelse continue;
+            const u = unwrapGrouped(tree, init);
+            var matches = try isProfileOwnerExpr(gpa, tree, u, protocol_mode);
+            if (!matches and tree.nodeTag(u) == .identifier) {
+                const rhs_name = try identName(gpa, tree.tokenSlice(tree.nodeMainToken(u)));
+                defer gpa.free(rhs_name);
+                if (out.contains(rhs_name)) matches = true;
+            }
+            if (!matches) continue;
+            const lhs_name = try identName(gpa, tree.tokenSlice(vd.ast.mut_token + 1));
+            const gop = try out.getOrPut(gpa, lhs_name);
+            if (gop.found_existing) {
+                gpa.free(lhs_name);
+            } else {
+                changed = true;
+            }
+        }
+    }
+}
+
+fn freeStringSet(gpa: std.mem.Allocator, set: *std.StringHashMapUnmanaged(void)) void {
+    var it = set.keyIterator();
+    while (it.next()) |k| gpa.free(k.*);
+    set.deinit(gpa);
+}
+
+fn isProfileOwnerLhs(gpa: std.mem.Allocator, tree: *const Ast, lhs: Ast.Node.Index, protocol_mode: bool, aliases: *const std.StringHashMapUnmanaged(void)) error{OutOfMemory}!bool {
+    const u = unwrapGrouped(tree, lhs);
+    if (try isProfileOwnerExpr(gpa, tree, u, protocol_mode)) return true;
+    if (tree.nodeTag(u) == .identifier) {
+        const name = try identName(gpa, tree.tokenSlice(tree.nodeMainToken(u)));
+        defer gpa.free(name);
+        if (aliases.contains(name)) return true;
+    }
+    return false;
+}
+
 /// Checks that `src/protocol/` and `src/core/ids.zig` never depend on the build's limits profile
 /// or the rest of `src/core/`, except for `src/protocol/api.zig`'s single re-export
 /// `pub const limits_profile = @import("build_options").limits_profile;`.
@@ -2283,6 +2356,9 @@ fn checkProtocolIndependence(gpa: std.mem.Allocator, files: *const Files, say: b
         const is_api = std.mem.eql(u8, path, "src/protocol/api.zig");
         var tree = try Ast.parse(gpa, source, .{ .mode = .zig });
         defer tree.deinit(gpa);
+        var owner_aliases: std.StringHashMapUnmanaged(void) = .empty;
+        defer freeStringSet(gpa, &owner_aliases);
+        try collectProfileOwnerAliases(gpa, &tree, true, &owner_aliases);
         var reexport_first: ?Ast.TokenIndex = null;
         var reexport_last: ?Ast.TokenIndex = null;
         if (is_api) {
@@ -2369,20 +2445,25 @@ fn checkProtocolIndependence(gpa: std.mem.Allocator, files: *const Files, say: b
                 }
             } else if (std.mem.eql(u8, builtin, "@field")) {
                 if (params.len == 2) {
-                    const arg = unwrapGrouped(&tree, params[1]);
-                    if (tree.nodeTag(arg) == .string_literal) {
-                        const fname = std.zig.string_literal.parseAlloc(gpa, tree.tokenSlice(tree.nodeMainToken(arg))) catch |err| switch (err) {
-                            error.OutOfMemory => return error.OutOfMemory,
-                            error.InvalidLiteral => continue,
-                        };
-                        defer gpa.free(fname);
-                        if (std.mem.eql(u8, fname, "limits_profile")) {
-                            problems += 1;
-                            if (say) std.debug.print("{s}: protocol reads limits_profile through @field\n", .{path});
-                        }
-                    } else if (tree.nodeTag(arg) != .identifier) {
+                    if (try isProfileOwnerLhs(gpa, &tree, params[0], true, &owner_aliases)) {
                         problems += 1;
-                        if (say) std.debug.print("{s}: protocol uses computed @field name\n", .{path});
+                        if (say) std.debug.print("{s}: protocol uses @field on its own module or build_options\n", .{path});
+                    } else {
+                        const arg = unwrapGrouped(&tree, params[1]);
+                        if (tree.nodeTag(arg) == .string_literal) {
+                            const fname = std.zig.string_literal.parseAlloc(gpa, tree.tokenSlice(tree.nodeMainToken(arg))) catch |err| switch (err) {
+                                error.OutOfMemory => return error.OutOfMemory,
+                                error.InvalidLiteral => continue,
+                            };
+                            defer gpa.free(fname);
+                            if (std.mem.eql(u8, fname, "limits_profile")) {
+                                problems += 1;
+                                if (say) std.debug.print("{s}: protocol reads limits_profile through @field\n", .{path});
+                            }
+                        } else if (tree.nodeTag(arg) != .identifier) {
+                            problems += 1;
+                            if (say) std.debug.print("{s}: protocol uses computed @field name\n", .{path});
+                        }
                     }
                 }
             }
@@ -2456,6 +2537,9 @@ fn checkTinyExclusions(gpa: std.mem.Allocator, files: *const Files, modules: []c
             const source = files.get(path) orelse continue;
             var tree = try Ast.parse(gpa, source, .{ .mode = .zig });
             defer tree.deinit(gpa);
+            var owner_aliases: std.StringHashMapUnmanaged(void) = .empty;
+            defer freeStringSet(gpa, &owner_aliases);
+            try collectProfileOwnerAliases(gpa, &tree, false, &owner_aliases);
             var api_lhs: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty;
             defer api_lhs.deinit(gpa);
             for (0..tree.nodes.len) |i| {
@@ -2516,20 +2600,25 @@ fn checkTinyExclusions(gpa: std.mem.Allocator, files: *const Files, modules: []c
                     }
                 } else if (std.mem.eql(u8, builtin, "@field")) {
                     if (params.len == 2) {
-                        const arg = unwrapGrouped(&tree, params[1]);
-                        if (tree.nodeTag(arg) == .string_literal) {
-                            const fname = std.zig.string_literal.parseAlloc(gpa, tree.tokenSlice(tree.nodeMainToken(arg))) catch |err| switch (err) {
-                                error.OutOfMemory => return error.OutOfMemory,
-                                error.InvalidLiteral => continue,
-                            };
-                            defer gpa.free(fname);
-                            if (std.mem.eql(u8, fname, "limits_profile")) {
-                                problems += 1;
-                                if (say) std.debug.print("{s}: module {s} has .tiny = false and reads limits_profile through @field\n", .{ path, m.name });
-                            }
-                        } else if (tree.nodeTag(arg) != .identifier) {
+                        if (try isProfileOwnerLhs(gpa, &tree, params[0], false, &owner_aliases)) {
                             problems += 1;
-                            if (say) std.debug.print("{s}: module {s} has .tiny = false with computed @field name\n", .{ path, m.name });
+                            if (say) std.debug.print("{s}: module {s} has .tiny = false and uses @field on engine.api\n", .{ path, m.name });
+                        } else {
+                            const arg = unwrapGrouped(&tree, params[1]);
+                            if (tree.nodeTag(arg) == .string_literal) {
+                                const fname = std.zig.string_literal.parseAlloc(gpa, tree.tokenSlice(tree.nodeMainToken(arg))) catch |err| switch (err) {
+                                    error.OutOfMemory => return error.OutOfMemory,
+                                    error.InvalidLiteral => continue,
+                                };
+                                defer gpa.free(fname);
+                                if (std.mem.eql(u8, fname, "limits_profile")) {
+                                    problems += 1;
+                                    if (say) std.debug.print("{s}: module {s} has .tiny = false and reads limits_profile through @field\n", .{ path, m.name });
+                                }
+                            } else if (tree.nodeTag(arg) != .identifier) {
+                                problems += 1;
+                                if (say) std.debug.print("{s}: module {s} has .tiny = false with computed @field name\n", .{ path, m.name });
+                            }
                         }
                     }
                 }
@@ -3847,6 +3936,7 @@ test "tiny-profile exclusions are refused whenever a module or protocol depends 
         "const opts = @import(\"build_options\");\npub const x = opts;\n",
         "const api = @import(\"engine\").api;\npub const x = @field(api, \"limits_profile\");\n",
         "const api = @import(\"engine\").api;\npub const x = @field(api, \"limits_\" ++ \"profile\");\n",
+        "const api = @import(\"engine\").api;\nconst a2 = api;\nconst k = \"limits_\" ++ \"profile\";\npub const x = @field(a2, k);\n",
         "const lim = @import(\"../core/limits.zig\");\npub const x = lim;\n",
     }) |bad_helper| {
         var files: Files = .{};
@@ -3860,6 +3950,7 @@ test "tiny-profile exclusions are refused whenever a module or protocol depends 
     // Bad usage inside `src/protocol/api.zig` itself.
     for ([_][]const u8{
         "pub const limits_profile = @import(\"build_options\").limits_profile;\npub const n = if (limits_profile == .tiny) 1 else 2;\n",
+        "pub const limits_profile = @import(\"build_options\").limits_profile;\nconst Self = @This();\nconst k = \"limits_\" ++ \"profile\";\npub const n = @field(Self, k);\n",
         "const lim = @import(\"../core/limits.zig\");\npub const x = lim;\n",
     }) |bad_api| {
         var files: Files = .{};

@@ -1056,26 +1056,28 @@ fn sweep(gpa: std.mem.Allocator, planted: Fault, seed: u64, stride: u64) !Sweep 
         if (s.dbg.deinit() == .leak) leaked = true;
     }
     var best_idx: usize = std.math.maxInt(usize);
-    var best_err_idx: usize = std.math.maxInt(usize);
-    var first_err: ?anyerror = null;
-    for (states[0..n_workers]) |*s| {
+    var best_worker: ?usize = null;
+    for (states[0..n_workers], 0..) |*s, i| {
         out.runs += s.local.runs;
         out.crashes += s.local.crashes;
         out.full += s.local.full;
         out.twice += s.local.twice;
-        if (s.err) |err| {
-            if (s.fail_idx < best_err_idx or (first_err == null and s.fail_idx == best_err_idx)) {
-                best_err_idx = s.fail_idx;
-                first_err = err;
-            }
-        }
-        if (s.local.v != null and s.fail_idx < best_idx) {
+        if ((s.err != null or s.local.v != null) and s.fail_idx < best_idx) {
             best_idx = s.fail_idx;
-            out.v = s.local.v;
-            out.strike = s.local.strike;
+            best_worker = i;
         }
     }
-    if (first_err) |err| return err;
+    if (best_worker) |bi| {
+        const s = &states[bi];
+        if (s.err) |err| return err;
+        out.v = s.local.v;
+        out.strike = s.local.strike;
+        if (leaked) return error.MemoryLeak;
+        return out;
+    }
+    for (states[0..n_workers]) |*s| {
+        if (s.err) |err| return err;
+    }
     if (leaked) return error.MemoryLeak;
     return out;
 }

@@ -316,9 +316,9 @@ zig_engine() {
 tested_roots() {
   local profile=${1:-prod} build_zig=${2:-$ENGINE/build.zig} rows
   rows=$(awk '/^const modules = \[_\]Mod\{/ { on = 1; next } on && /^\};/ { on = 0 } on' "$build_zig" |
-    grep '\.name = ' | grep -v '\.tested = false')
+    grep '\.name = ' | grep -vE '\.tested = \(*false\)*')
   if [ "$profile" = "tiny" ]; then
-    printf '%s\n' "$rows" | grep -vc '\.tiny = false'
+    printf '%s\n' "$rows" | grep -vcE '\.tiny = \(*false\)*'
   else
     printf '%s\n' "$rows" | grep -c .
   fi
@@ -389,6 +389,15 @@ EOF
     tiny_n=$(tested_roots tiny "$fake_build")
     [ "$prod_n" -eq 2 ] || { echo "check.sh: tested_roots prod counted $prod_n, expected 2" >&2; status=1; }
     [ "$tiny_n" -eq 1 ] || { echo "check.sh: tested_roots tiny counted $tiny_n, expected 1" >&2; status=1; }
+    cat >"$fake_build" <<'EOF'
+const modules = [_]Mod{
+    .{ .name = "engine", .root = "src/engine.zig", .imports = &.{} },
+    .{ .name = "io", .root = "src/io.zig", .imports = &.{"engine"}, .tiny = (false) },
+    .{ .name = "support", .root = "test/support.zig", .imports = &.{}, .tested = (false) },
+};
+EOF
+    [ "$(tested_roots prod "$fake_build")" -eq 2 ] || { echo "check.sh: tested_roots prod miscounted parenthesized flags" >&2; status=1; }
+    [ "$(tested_roots tiny "$fake_build")" -eq 1 ] || { echo "check.sh: tested_roots tiny miscounted parenthesized flags" >&2; status=1; }
     summary '+- run test 1 pass (1 total) 455ms MaxRSS:2M' >"$log"
     tests_verdict "$log" "$tiny_n" >/dev/null 2>&1 || { echo "check.sh: tiny summary with expected step count was refused" >&2; status=1; }
     tests_verdict "$log" "$prod_n" >/dev/null 2>&1 && { echo "check.sh: prod summary missing a tiny-excluded step was taken" >&2; status=1; }
