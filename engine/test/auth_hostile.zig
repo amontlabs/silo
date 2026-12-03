@@ -255,6 +255,14 @@ test "a message is taken only from the peer the welcome was sent to: one that be
     try r.stop(gpa);
 }
 
+/// The next connection to `listen_fd`, waited for at most 5 s: a child that exited before it
+/// connected fails the test, never hangs it.
+fn acceptWithin(listen_fd: sys.Fd) !sys.Fd {
+    var fds = [_]std.c.pollfd{.{ .fd = listen_fd, .events = std.c.POLL.IN, .revents = 0 }};
+    if (std.c.poll(&fds, 1, 5000) != 1) return error.Timeout;
+    return (try socket.acceptNext(listen_fd)) orelse error.TestUnexpectedResult;
+}
+
 /// The child's side of the test below: it connects to its parent's socket `probe`, so the parent
 /// reads its audit token, then to the engine; it is welcomed, hands its nonce to its parent
 /// through `out`, waits for a byte on `in`, then registers echoing that nonce. It exits 0 when
@@ -327,11 +335,11 @@ test "on a Mac, a nonce the engine welcomed another real process with is refused
     };
 
     // The kernel gives each process its own audit token: the child's names the child.
-    const child_peer = (try socket.acceptNext(probe_fd)) orelse return error.TestUnexpectedResult;
+    const child_peer = try acceptWithin(probe_fd);
     defer sys.close(child_peer);
     const own_fd = try socket.connect(probe);
     defer sys.close(own_fd);
-    const own_peer = (try socket.acceptNext(probe_fd)) orelse return error.TestUnexpectedResult;
+    const own_peer = try acceptWithin(probe_fd);
     defer sys.close(own_peer);
     const child_token = io.peer_auth.peerToken(child_peer) orelse return error.TestUnexpectedResult;
     const own_token = io.peer_auth.peerToken(own_peer) orelse return error.TestUnexpectedResult;

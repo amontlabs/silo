@@ -342,7 +342,9 @@ pub const Engine = struct {
     /// non-blocking: the loop waits only in `poll`, so no peer can hold up the others, the clock
     /// or the drivers.
     pub fn run(self: *Engine) RunError!void {
-        // Effects still under way when the engine stopped are handed out again.
+        // Effects still under way when the engine stopped are handed out again, after the sink
+        // knows which computers the engine holds.
+        self.tellSinkLive();
         for (self.rt.store.state.operations.constSlice()) |*op| self.issue(&op.effectRow());
         self.next_clock_ns = (try self.awake()) + ms(self.opts.clock_interval_ms);
         var fds: [conns_max + 2]socket.PollFd = undefined;
@@ -801,21 +803,20 @@ pub const Engine = struct {
     /// Once an input is durable and its caller answered: the events to every follower and the
     /// effects to the driver.
     fn publish(self: *Engine, outputs: *const core.Outputs) void {
-        // A computer dropped no longer keeps a place for its helper's exit in the sink.
-        if (outputs.events) |range| {
-            var seq = range.first;
-            while (seq <= range.last) : (seq += 1) {
-                const record = self.rt.state().ring.get(seq) orelse continue;
-                switch (record.event) {
-                    .computer_dropped => |d| self.sink.forget(d.computer),
-                    else => {},
-                }
-            }
-        }
+        // Only the computers the engine holds keep a place for their helpers' exits.
+        self.tellSinkLive();
         for (&self.conns) |*c| {
             if (c.live() and c.follow != null) self.pushEvents(c);
         }
         for (outputs.effects.constSlice()) |*row| self.issue(row);
+    }
+
+    /// Tells the sink which computers the engine holds now.
+    fn tellSinkLive(self: *Engine) void {
+        var held: [core.limits.computers]core.ids.ComputerId = undefined;
+        const computers = self.rt.state().computers.constSlice();
+        for (computers, 0..) |*c, i| held[i] = c.id;
+        self.sink.setLive(held[0..computers.len]);
     }
 
     fn issue(self: *Engine, row: *const core.EffectRow) void {

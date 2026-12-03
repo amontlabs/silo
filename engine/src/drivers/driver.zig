@@ -65,9 +65,10 @@ pub const Sink = struct {
     /// One place per computer: the last exit seen of each, a later generation in place of an
     /// earlier one, since only the current helper's exit means anything to the engine.
     exits: [exits_capacity]?Numbered(core.input.ComputerExited) = @splat(null),
-    /// The computers the engine dropped last, whose exits are not kept.
-    gone: [gone_capacity]core.ids.ComputerId = undefined,
-    gone_next: usize = 0,
+    /// The computers the engine holds: only their helpers' exits are kept. Never more than the
+    /// engine holds, so never more than there are places.
+    live: [exits_capacity]core.ids.ComputerId = undefined,
+    live_len: usize = 0,
     /// The number the next result or observation takes.
     next_seq: u64 = 0,
     wake: ?*sys.Wake = null,
@@ -82,7 +83,6 @@ pub const Sink = struct {
     /// again.
     pub const endings_capacity = core.limits.ports;
     pub const exits_capacity = core.limits.computers;
-    pub const gone_capacity = core.limits.computers;
 
     pub const Pending = union(enum) {
         driver: DriverResult,
@@ -114,14 +114,11 @@ pub const Sink = struct {
     }
 
     /// Keeps `e` in its computer's place: over an earlier generation's exit, and never under a
-    /// later one's. The exit of a computer the engine dropped (`forget`) takes no place. The
-    /// engine holds at most as many computers as there are places, so every one it holds has
-    /// one; should a driver still tell of a computer forgotten longer ago, its exit gives way
-    /// to the oldest waiting.
+    /// later one's. The exit of a computer the engine does not hold takes no place, so each of
+    /// those it holds, never more than there are places, always finds one.
     fn exited(self: *Sink, e: core.input.ComputerExited) void {
-        if (self.isGone(e.computer)) return;
+        if (!self.isLive(e.computer)) return;
         var free: ?usize = null;
-        var oldest: usize = 0;
         for (&self.exits, 0..) |*slot, i| {
             const held = slot.* orelse {
                 if (free == null) free = i;
@@ -131,32 +128,29 @@ pub const Sink = struct {
                 if (held.item.helper_gen <= e.helper_gen) slot.* = .{ .seq = self.next_seq, .item = e };
                 return;
             }
-            if (self.exits[oldest]) |o| {
-                if (held.seq < o.seq) oldest = i;
-            } else oldest = i;
         }
-        self.exits[free orelse oldest] = .{ .seq = self.next_seq, .item = e };
+        // Every place taken holds a computer the engine holds, other than this one: one is free.
+        std.debug.assert(free != null);
+        self.exits[free.?] = .{ .seq = self.next_seq, .item = e };
     }
 
-    /// The engine dropped `computer`: its exit waiting here is let go, and a later one is not
-    /// kept, so every place is left to the computers the engine holds.
-    pub fn forget(self: *Sink, computer: core.ids.ComputerId) void {
+    /// The computers the engine holds, as it holds them now: the loop tells the sink after
+    /// every input. An exit waiting of any other is let go, and a later one is not kept.
+    pub fn setLive(self: *Sink, computers: []const core.ids.ComputerId) void {
         self.mutex.lock();
         defer self.mutex.unlock();
+        std.debug.assert(computers.len <= exits_capacity);
+        @memcpy(self.live[0..computers.len], computers);
+        self.live_len = computers.len;
         for (&self.exits) |*slot| {
-            if (slot.*) |held| if (held.item.computer == computer) {
+            if (slot.*) |held| if (!self.isLive(held.item.computer)) {
                 slot.* = null;
             };
         }
-        self.gone[self.gone_next % gone_capacity] = computer;
-        self.gone_next += 1;
     }
 
-    fn isGone(self: *const Sink, computer: core.ids.ComputerId) bool {
-        for (self.gone[0..@min(self.gone_next, gone_capacity)]) |g| {
-            if (g == computer) return true;
-        }
-        return false;
+    fn isLive(self: *const Sink, computer: core.ids.ComputerId) bool {
+        return std.mem.indexOfScalar(core.ids.ComputerId, self.live[0..self.live_len], computer) != null;
     }
 
     /// Whether the same port's ending already waits in the sink.
@@ -517,6 +511,9 @@ test "a flood of links never keeps out a port that finished or a helper that exi
         try sink.observe(.{ .port_finished = .{ .port = @fromBackingInt(p) } });
         try sink.observe(.{ .port_finished = .{ .port = @fromBackingInt(p) } });
     }
+    var held: [core.limits.computers]core.ids.ComputerId = undefined;
+    for (&held, 0..) |*id, i| id.* = @fromBackingInt(i + 1);
+    sink.setLive(&held);
     var c: u64 = 1;
     while (c <= core.limits.computers) : (c += 1) {
         try sink.observe(.{ .computer_exited = .{ .computer = @fromBackingInt(c), .helper_gen = 1 } });
@@ -547,6 +544,9 @@ test "a helper's exit always finds its place, however many ports ended before it
         };
     }
     // Every computer's helper exits, some twice, under a later generation: none is refused.
+    var held: [core.limits.computers]core.ids.ComputerId = undefined;
+    for (&held, 0..) |*id, i| id.* = @fromBackingInt(i + 1);
+    sink.setLive(&held);
     var c: u64 = 1;
     while (c <= core.limits.computers) : (c += 1) {
         try sink.observe(.{ .computer_exited = .{ .computer = @fromBackingInt(c), .helper_gen = 1 } });
@@ -566,18 +566,50 @@ test "a helper's exit always finds its place, however many ports ended before it
     try std.testing.expectEqual(@as(usize, core.limits.computers), exits);
 }
 
+test "a computer dropped long ago never takes a live computer's place, however many were dropped since" {
+    const sink = try std.testing.allocator.create(Sink);
+    defer std.testing.allocator.destroy(sink);
+    sink.* = .{};
+    // Many more computers are made and dropped than the sink has places.
+    var dropped: u64 = 1;
+    while (dropped <= 4 * core.limits.computers) : (dropped += 1) {
+        sink.setLive(&.{@fromBackingInt(dropped)});
+        sink.setLive(&.{});
+    }
+    // The engine holds a full set of computers, and each one's helper exits.
+    var live: [core.limits.computers]core.ids.ComputerId = undefined;
+    for (&live, 0..) |*id, i| id.* = @fromBackingInt(1000 + i);
+    sink.setLive(&live);
+    for (live) |id| try sink.observe(.{ .computer_exited = .{ .computer = id, .helper_gen = 1 } });
+    // A late exit of the first computer dropped.
+    try sink.observe(.{ .computer_exited = .{ .computer = @fromBackingInt(1), .helper_gen = 1 } });
+    var seen: usize = 0;
+    while (sink.take()) |pending| switch (pending) {
+        .observation => |o| switch (o) {
+            .computer_exited => |e| {
+                try std.testing.expect(@backingInt(e.computer) >= 1000);
+                seen += 1;
+            },
+            .port_finished, .link_requested => return error.TestUnexpectedResult,
+        },
+        .driver => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(@as(usize, core.limits.computers), seen);
+}
+
 test "a dropped computer's exit gives way to a live one's, never the other way round" {
     const sink = try std.testing.allocator.create(Sink);
     defer std.testing.allocator.destroy(sink);
     sink.* = .{};
     // Every place holds the exit of a computer the engine holds.
-    var c: u64 = 1;
-    while (c <= core.limits.computers) : (c += 1) {
-        try sink.observe(.{ .computer_exited = .{ .computer = @fromBackingInt(c), .helper_gen = 1 } });
-    }
+    var live: [core.limits.computers]core.ids.ComputerId = undefined;
+    for (&live, 0..) |*id, i| id.* = @fromBackingInt(i + 1);
+    sink.setLive(&live);
+    for (live) |id| try sink.observe(.{ .computer_exited = .{ .computer = id, .helper_gen = 1 } });
     // The last is dropped, and the engine makes another, whose helper exits too.
-    sink.forget(@fromBackingInt(core.limits.computers));
     const replacement: core.ids.ComputerId = @fromBackingInt(core.limits.computers + 1);
+    live[live.len - 1] = replacement;
+    sink.setLive(&live);
     try sink.observe(.{ .computer_exited = .{ .computer = replacement, .helper_gen = 1 } });
     // A late exit of the computer dropped takes no place.
     try sink.observe(.{ .computer_exited = .{ .computer = @fromBackingInt(core.limits.computers), .helper_gen = 2 } });
@@ -589,7 +621,7 @@ test "a dropped computer's exit gives way to a live one's, never the other way r
         },
         .driver => return error.TestUnexpectedResult,
     };
-    c = 1;
+    var c: u64 = 1;
     while (c < core.limits.computers) : (c += 1) try std.testing.expect(seen[c]);
     try std.testing.expect(seen[core.limits.computers + 1]);
     try std.testing.expect(!seen[core.limits.computers]);

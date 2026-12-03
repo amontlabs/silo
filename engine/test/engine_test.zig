@@ -655,7 +655,9 @@ const World = struct {
         while (true) : (tries += 1) {
             const s = try w.status();
             if (s.operations == 0) break;
-            if (tries > 400) return error.Timeout;
+            // A failed effect is asked again after a wait that doubles, up to
+            // `limits.retry_wait_max_ns`: a few failures in a row take that long to settle.
+            if (tries > 4 * core.limits.retry_wait_max_ns / std.time.ns_per_ms / 5) return error.Timeout;
             sys.sleepMs(5);
         }
         const snap = try w.snapshot();
