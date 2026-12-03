@@ -131,37 +131,37 @@
             </p>
           </div>
 
-          <div class="stage is-idle" id="watch" data-video-stage data-active="teaser">
-            <figure class="stage-frame" id="stage-panel" role="tabpanel" aria-labelledby="tab-teaser" aria-describedby="stage-caption">
+          <div class="stage is-idle" id="watch" data-video-stage data-active="overview">
+            <figure class="stage-frame" id="stage-panel" role="tabpanel" aria-labelledby="tab-overview" aria-describedby="stage-caption">
               <figcaption class="sr-only" id="stage-caption">
-                Three interactive narrated walkthroughs introduce Silo: First sight (1:31), Product overview (2:52), and Technical overview (3:47).
+                Two interactive narrated walkthroughs introduce Silo: Product overview (2:41) and Technical overview (4:21).
               </figcaption>
               <div class="stage-viewport" data-stage-viewport>
                 <div class="stage-canvas" data-stage-canvas aria-hidden="true"></div>
                 <audio
                   class="stage-audio"
                   data-stage-audio
-                  src="/audio/silo-teaser.m4a"
+                  src="/audio/silo-overview.m4a"
                   preload="none"
                 ></audio>
                 <button
                   class="stage-play"
                   type="button"
                   data-video-play
-                  aria-label="Play First sight, 1 minute 31 seconds"
+                  aria-label="Play Product overview, 2 minutes 41 seconds"
                 >
                   <span class="stage-play-disc" aria-hidden="true">
                     <svg class="stage-play-icon" viewBox="0 0 16 16"><use href="#play-mark" /></svg>
                   </span>
                   <span class="stage-play-copy">
-                    <span class="stage-play-title" data-video-play-title>Play first sight</span>
-                    <span class="stage-play-meta" data-video-play-meta>1:31 · narrated</span>
+                    <span class="stage-play-title" data-video-play-title>Play product overview</span>
+                    <span class="stage-play-meta" data-video-play-meta>2:41 · narrated</span>
                   </span>
                 </button>
                 <div class="stage-ended" data-video-ended hidden>
                   <div class="stage-ended-actions">
                     <button class="button primary" type="button" data-video-next>
-                      <span data-video-next-label>Watch product overview (2:52)</span>
+                      <span data-video-next-label>Watch technical overview (4:21)</span>
                       <svg class="go" aria-hidden="true"><use href="#go" /></svg>
                     </button>
                     <a class="button primary" href="/workshop" data-video-workshop hidden>
@@ -186,9 +186,9 @@
                 tabindex="0"
                 aria-label="Playback position"
                 aria-valuemin="0"
-                aria-valuemax="91"
+                aria-valuemax="161"
                 aria-valuenow="0"
-                aria-valuetext="0:00 of 1:31"
+                aria-valuetext="0:00 of 2:41"
               >
                 <div class="stage-scrub-track">
                   <div class="stage-scrub-buffer" aria-hidden="true"></div>
@@ -212,7 +212,7 @@
                     <svg class="stage-btn-icon is-pause" viewBox="0 0 16 16" aria-hidden="true"><use href="#pause-mark" /></svg>
                     <span class="stage-toggle-label" data-stage-toggle-label>Play</span>
                   </button>
-                  <span class="stage-time" data-stage-time><span data-stage-time-now>1:31</span><span class="stage-time-total" data-stage-time-total></span></span>
+                  <span class="stage-time" data-stage-time><span data-stage-time-now>2:41</span><span class="stage-time-total" data-stage-time-total></span></span>
                   <div class="stage-chapter-wrap" data-stage-chapter-wrap>
                     <button
                       class="stage-chapter-btn"
@@ -283,35 +283,18 @@
                 class="reel-tab is-active"
                 type="button"
                 role="tab"
-                id="tab-teaser"
+                id="tab-overview"
                 aria-selected="true"
                 aria-controls="stage-panel"
                 tabindex="0"
-                data-video-tab="teaser"
-              >
-                <span class="reel-head">
-                  <span class="reel-num">01</span>
-                  <span class="reel-name">First sight</span>
-                  <span class="reel-time">1:31</span>
-                </span>
-                <span class="reel-desc">Computers, stand-in keys &amp; rewind</span>
-              </button>
-              <button
-                class="reel-tab"
-                type="button"
-                role="tab"
-                id="tab-overview"
-                aria-selected="false"
-                aria-controls="stage-panel"
-                tabindex="-1"
                 data-video-tab="overview"
               >
                 <span class="reel-head">
-                  <span class="reel-num">02</span>
+                  <span class="reel-num">01</span>
                   <span class="reel-name">Product overview</span>
-                  <span class="reel-time">2:52</span>
+                  <span class="reel-time">2:41</span>
                 </span>
-                <span class="reel-desc">Outside record, rules, rewind &amp; recipes</span>
+                <span class="reel-desc">Computers, boundary keys, outside record &amp; rewind</span>
               </button>
               <button
                 class="reel-tab"
@@ -324,11 +307,11 @@
                 data-video-tab="architecture"
               >
                 <span class="reel-head">
-                  <span class="reel-num">03</span>
+                  <span class="reel-num">02</span>
                   <span class="reel-name">Technical overview</span>
-                  <span class="reel-time">3:47</span>
+                  <span class="reel-time">4:21</span>
                 </span>
-                <span class="reel-desc">Helpers, TLS, disk journal &amp; verification</span>
+                <span class="reel-desc">Helpers, TLS, disk journal, Zig core &amp; verification</span>
               </button>
             </div>
             <div class="stage-transcript" id="stage-transcript" data-stage-transcript hidden></div>
@@ -336,9 +319,8 @@
               <div class="stage-noscript">
                 <p>Enable JavaScript for the interactive visual walkthroughs, or listen directly:</p>
                 <p>
-                  <a href="/audio/silo-teaser.m4a">First sight (1:31)</a>,
-                  <a href="/audio/silo-overview.m4a">Product overview (2:52)</a>,
-                  <a href="/audio/silo-architecture.m4a">Technical overview (3:47)</a>.
+                  <a href="/audio/silo-overview.m4a">Product overview (2:41)</a>,
+                  <a href="/audio/silo-architecture.m4a">Technical overview (4:21)</a>.
                 </p>
               </div>
             </noscript>
@@ -602,7 +584,7 @@
           <div class="band-head band-head-wide">
             <h2 class="title" id="ext-title">Small composable core, isolated extensions</h2>
             <p class="band-lead">
-              The core holds only mechanisms, never policy. Spend budgets, package-age checks and your own extensions run in isolated computers and can never grant access or destroy data.
+              Silo gives you the runtime and primitives to build extensions like spend budgets or package-age checks on the same guarantees. Inside its own isolated computer, an extension runs whatever code you write. To act on your other computers, Silo provides tools to read records, show alerts or panels, and take protective actions like holding, pausing or denying. None of those tools are destructive, and none can grant access.
             </p>
           </div>
 
@@ -698,11 +680,11 @@
                 <svg class="go" aria-hidden="true"><use href="#go" /></svg>
               </a>
               <button class="button small" type="button" data-jump-video="overview">
-                <span>Product overview (2:52)</span>
+                <span>Product overview (2:41)</span>
                 <svg class="go" aria-hidden="true"><use href="#go" /></svg>
               </button>
               <button class="button small" type="button" data-jump-video="architecture">
-                <span>Technical overview (3:47)</span>
+                <span>Technical overview (4:21)</span>
                 <svg class="go" aria-hidden="true"><use href="#go" /></svg>
               </button>
             </div>

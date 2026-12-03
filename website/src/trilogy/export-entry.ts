@@ -1,7 +1,7 @@
 import './trilogy.css';
 import { TrilogyEngine } from './engine';
-import { FILM_MODULES } from './registry';
-import type { FilmId, ThemeMode } from './types';
+import { EXPORT_FILM_MODULES } from './registry';
+import type { ExportFilmId, ThemeMode } from './types';
 
 declare global {
   interface Window {
@@ -13,17 +13,27 @@ declare global {
 
 const params = new URLSearchParams(window.location.search);
 const filmParam = params.get('film');
-const filmId: FilmId = filmParam === 'overview' || filmParam === 'architecture' ? filmParam : 'teaser';
+const filmId: ExportFilmId =
+  filmParam === 'architecture' || filmParam === 'announcement' ? filmParam : 'overview';
 const theme: ThemeMode = params.get('theme') === 'light' ? 'light' : 'dark';
 const showSubs = params.get('nosubs') !== '1';
 
 document.documentElement.dataset.theme = theme;
 
 const host = document.getElementById('export-host')!;
-const engine = new TrilogyEngine(host, { exportMode: true, showExportSubs: showSubs });
-const mod = FILM_MODULES[filmId];
-engine.load(mod, 0);
+const mod = EXPORT_FILM_MODULES[filmId];
 
-window.renderAt = (t: number) => engine.renderAt(t);
-window.__exportDuration = Math.max(mod.timeline.totalDuration, mod.timeline.audioDuration);
-window.__exportReady = true;
+async function boot() {
+  if (document.fonts) {
+    await document.fonts.ready;
+  }
+  const engine = new TrilogyEngine(host, { exportMode: true, showExportSubs: showSubs });
+  engine.load(mod, 0);
+  await engine.whenReady();
+
+  window.renderAt = (t: number) => engine.renderAt(t);
+  window.__exportDuration = Math.max(mod.timeline.totalDuration, mod.timeline.audioDuration);
+  window.__exportReady = true;
+}
+
+void boot();

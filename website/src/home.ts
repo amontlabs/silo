@@ -1,5 +1,5 @@
-// Home page live trilogy stage: native vector DOM/SVG scenes synced to stereo audio.
-// Supports `?watch=overview` and `?watch=architecture` for direct sharing of any of the three films.
+// Home page live walkthrough stage: native vector canvas scenes synced to stereo audio.
+// Supports `?watch=architecture` (and `?watch=overview`) for direct sharing.
 
 import './trilogy/trilogy.css';
 import { PlaybackClock } from './trilogy/clock';
@@ -27,7 +27,7 @@ type FullscreenElement = HTMLElement & {
 
 export function videoFromQuery(search: string): FilmId {
   const param = new URLSearchParams(search).get('watch');
-  return param === 'overview' || param === 'architecture' ? param : 'teaser';
+  return param === 'architecture' ? 'architecture' : 'overview';
 }
 
 export function formatClock(seconds: number): string {
@@ -314,6 +314,9 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     } else {
       scheduleFsQuiet();
     }
+    if (next !== 'idle') {
+      engine.setIdlePointer(null);
+    }
     if (next === 'idle' || next === 'ended') {
       hideSubtitle();
       closeChapterMenu();
@@ -509,7 +512,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   const syncQuery = (id: FilmId) => {
     try {
       const url = new URL(window.location.href);
-      if (id === 'teaser') url.searchParams.delete('watch');
+      if (id === 'overview') url.searchParams.delete('watch');
       else url.searchParams.set('watch', id);
       window.history.replaceState(null, '', url.pathname + url.search + url.hash);
     } catch {
@@ -545,7 +548,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     if (state === 'idle') {
       if (activeModule.idleAnimated && !reducedMotion && inView && !document.hidden) {
         const elapsed = (now - idleStartPerf) / 1000;
-        engine.renderAt(activeModule.previewTime, activeModule.previewTime + elapsed);
+        engine.renderIdle(activeModule.previewTime + elapsed);
         rafId = requestAnimationFrame(tick);
       }
       return;
@@ -572,7 +575,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
         // Hold preview frame gracefully while initial audio buffers
         if (activeModule.idleAnimated && !reducedMotion) {
           const elapsed = (now - idleStartPerf) / 1000;
-          engine.renderAt(activeModule.previewTime, activeModule.previewTime + elapsed);
+          engine.renderIdle(activeModule.previewTime + elapsed);
         }
         rafId = requestAnimationFrame(tick);
         return;
@@ -788,7 +791,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     renderChapterControls(mod);
     renderTranscript(mod);
     triggerCrossfade();
-    engine.load(mod, autoplay ? 0 : mod.previewTime, { showPoster: !autoplay && Boolean(mod.poster) });
+    engine.load(mod, autoplay ? 0 : mod.previewTime, { showPoster: !autoplay && Boolean(mod.poster || mod.createStage) });
     updateScale();
     initialized = true;
 
@@ -824,6 +827,24 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     const target = event.target as HTMLElement | null;
     if (target?.closest('[data-video-ended], [data-video-play]')) return;
     toggleFullscreen();
+  });
+
+  viewport.addEventListener('pointermove', (event) => {
+    if (state !== 'idle' || reducedMotion || event.pointerType === 'touch') return;
+    const rect = engine.root.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    engine.setIdlePointer({
+      x: ((event.clientX - rect.left) / rect.width) * 1920,
+      y: ((event.clientY - rect.top) / rect.height) * 1080,
+    });
+  });
+
+  viewport.addEventListener('pointerleave', () => {
+    engine.setIdlePointer(null);
+  });
+
+  viewport.addEventListener('pointercancel', () => {
+    engine.setIdlePointer(null);
   });
 
   audio.addEventListener('play', () => {

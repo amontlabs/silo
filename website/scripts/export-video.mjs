@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// On-demand standalone 1080p MP4 exporter for any of the three live trilogy films (zero corner watermarks).
+// On-demand standalone 1080p MP4 exporter for any Silo sculpture film (zero corner watermarks).
 // Usage:
-//   node scripts/export-video.mjs <teaser|overview|architecture> [--theme dark|light] [--fps 60] [--browser auto|chromium|webkit|firefox] [--nosubs] [--out <path.mp4>]
+//   node scripts/export-video.mjs <overview|architecture|announcement> [--theme dark|light] [--fps 60] [--browser auto|chromium|webkit|firefox] [--nosubs] [--out <path.mp4>]
 
 import { mkdir } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
@@ -12,7 +12,7 @@ import { createServer } from 'vite';
 import { chromium, firefox, webkit } from 'playwright-core';
 
 const websiteDir = fileURLToPath(new URL('..', import.meta.url));
-const VALID_FILMS = ['teaser', 'overview', 'architecture'];
+const VALID_FILMS = ['overview', 'architecture', 'announcement'];
 const BROWSERS = { chromium, webkit, firefox };
 
 const { values, positionals } = parseArgs({
@@ -26,7 +26,7 @@ const { values, positionals } = parseArgs({
   },
 });
 
-const film = positionals[0] ?? 'teaser';
+const film = positionals[0] ?? 'overview';
 if (!VALID_FILMS.includes(film)) {
   console.error(`Unknown film "${film}". Choose one of: ${VALID_FILMS.join(', ')}`);
   process.exit(1);
@@ -55,7 +55,7 @@ async function launchBrowser(choice) {
 
 const server = await createServer({
   root: websiteDir,
-  server: { host: '127.0.0.1', port: 0 },
+  server: { host: '127.0.0.1', port: 0, hmr: false, watch: null },
   logLevel: 'silent',
 });
 await server.listen();

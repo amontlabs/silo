@@ -224,6 +224,26 @@
   z-index: 10;
 }
 
+/* A film drawn on its own canvas brings its own outside field, so the shared atmosphere stands down. */
+.trilogy-root.is-canvas .st-atmosphere,
+.trilogy-root.is-canvas .st-bg-glow-a,
+.trilogy-root.is-canvas .st-bg-glow-b {
+  display: none;
+}
+
+.st-canvas-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+}
+
+.st-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
 /* Per-scene independent camera rigs so cross-glides never snap */
 .st-scene-layer {
   position: absolute;

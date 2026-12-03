@@ -1,0 +1,223 @@
+{
+  "voice": {
+    "id": "UrHwYe995WqRWGlA4spv",
+    "label": "Simone",
+    "model": "eleven_v4",
+    "settings": {
+      "stability": 0.55,
+      "similarity_boost": 0.8,
+      "use_speaker_boost": true
+    },
+    "maxMidClauseGapSec": 0.28,
+    "maxAttempts": 2
+  },
+  "films": [
+    {
+      "id": "overview",
+      "title": "Silo · Product overview",
+      "audioFile": "silo-overview.m4a",
+      "scenes": [
+        {
+          "id": "hook",
+          "title": "Why inside guardrails fail",
+          "before": 0.3,
+          "after": 0.65,
+          "lines": [
+            "People approve 95% of agent prompts until they stop reading, so they turn them off. Instructions get silently ignored. Auto-mode puts another probabilistic model in charge, and it can still be tricked. Even deterministic hooks break when the agent has full access on the same machine.",
+            "Agents need their own computers, and a plain VM is only step one. Inside a plain VM, your real keys still sit on disk, external calls leave unchecked, and you have to take the agent's word for what it did."
+          ]
+        },
+        {
+          "id": "flip",
+          "title": "Control moves outside",
+          "before": 0.28,
+          "after": 0.62,
+          "lines": [
+            "Silo moves control outside.",
+            "You keep your usual agents and editors, and your agents get their own isolated macOS or Linux computers on your machines. Inside, they have sudo and run whatever software the work needs, like Docker, a browser, or Xcode, on their own screen without touching your mouse, focus, or ports. Nothing they run can reach your machine, your local network, or turn Silo off."
+          ]
+        },
+        {
+          "id": "boundary",
+          "title": "Keys and the boundary",
+          "before": 0.28,
+          "after": 0.68,
+          "lines": [
+            "Your real keys and tokens never enter the computer, so an agent can never stumble onto a stray key or leak it. It only sees placeholders, swapped outside strictly for allowed services and scrubbed from replies.",
+            "Rules and extensions can act on traffic crossing the boundary, going out or coming back. Routine work runs without interruption, while rules block a host, snapshot the disk, hold a call that matters for you, or run any check in another computer or on a fresh fork, from simulating a transaction to scanning a response."
+          ]
+        },
+        {
+          "id": "record",
+          "title": "Outside record and receipts",
+          "before": 0.28,
+          "after": 0.65,
+          "lines": [
+            "Every disk change and network call, including every call to a model, lands in an outside record nothing inside can edit. You get a clean receipt for every run, and extensions can audit that record for hidden behavior, like faked test passes, quiet logic changes, or edits left out of its summary."
+          ]
+        },
+        {
+          "id": "scale",
+          "title": "Rewind, forks and extensions",
+          "before": 0.28,
+          "after": 0.75,
+          "lines": [
+            "Silo takes checkpoints while agents work. One click rewinds the whole computer, including its files, packages, and local state. You can also fork a checkpoint into parallel runs.",
+            "Everything ships as deterministic primitives you can build on. Add extensions like spend budgets or request checks, and test them on past records first. Each runs whatever code you write in its own isolated computer, with its own boundary rules and the same uneditable outside record you or your agents can inspect. To act on your other computers, Silo provides tools to read records, show alerts, and take protective actions like holding, pausing, or denying. None of those tools are destructive, and only your rules or you can allow access."
+          ]
+        },
+        {
+          "id": "close",
+          "title": "Summary",
+          "before": 0,
+          "after": 0,
+          "silentDuration": 4.0,
+          "lines": []
+        }
+      ]
+    },
+    {
+      "id": "announcement",
+      "title": "Silo · Announcement",
+      "audioFile": "silo-announcement.m4a",
+      "scenes": [
+        {
+          "id": "hook",
+          "title": "Why inside guardrails fail",
+          "before": 0.15,
+          "after": 0.35,
+          "lines": [
+            "People approve 95% of agent prompts, then turn them off. Instructions get silently ignored. Auto-mode gets tricked, and same-machine hooks break.",
+            "Plain VMs leave real keys inside, calls unchecked, and only the agent's word for what happened."
+          ]
+        },
+        {
+          "id": "flip",
+          "title": "Control moves outside",
+          "before": 0.18,
+          "after": 0.38,
+          "lines": [
+            "Silo moves control outside.",
+            "Your usual agents get isolated macOS or Linux computers with sudo and their own screen. Nothing they run can reach your machine, your local network, or turn Silo off."
+          ]
+        },
+        {
+          "id": "edge",
+          "title": "Keys, boundary and outside record",
+          "before": 0.18,
+          "after": 0.38,
+          "lines": [
+            "Real keys never enter. Agents see only placeholders, swapped outside strictly for allowed services.",
+            "Rules and extensions act on traffic going out or coming back. Disk changes and network calls land in an outside record nothing inside can edit."
+          ]
+        },
+        {
+          "id": "scale",
+          "title": "Rewind, forks and primitives",
+          "before": 0.18,
+          "after": 0.42,
+          "lines": [
+            "One click rewinds the whole computer or forks parallel runs.",
+            "Isolated extensions run on deterministic primitives, where only your rules or you can allow access."
+          ]
+        },
+        {
+          "id": "close",
+          "title": "Silo",
+          "before": 0,
+          "after": 0,
+          "silentDuration": 3.5,
+          "lines": []
+        }
+      ]
+    },
+    {
+      "id": "architecture",
+      "title": "Silo · Technical overview",
+      "audioFile": "silo-architecture.m4a",
+      "scenes": [
+        {
+          "id": "proofs",
+          "title": "Root at the boundary",
+          "before": 0.35,
+          "after": 0.65,
+          "lines": [
+            "Assume prompt injection or a hostile install script gets root inside a computer.",
+            "Reading .env returns a placeholder instead of your key. Probing your host or local network is refused. A deploy call holds at the edge while work keeps going. If it wipes the project folder, you rewind to a checkpoint."
+          ]
+        },
+        {
+          "id": "separation",
+          "title": "Three isolated processes",
+          "before": 0.28,
+          "after": 0.65,
+          "lines": [
+            "Three separate processes enforce that boundary. First, an untrusted virtual machine where the agent has root, running Linux or macOS.",
+            "Second, one dedicated helper per computer outside the guest. It owns that machine's virtual network, virtual disk, certificates, and only the secrets attached to it. If a helper crashes, only its computer stops.",
+            "Third, one engine pushes numbered rule versions to each helper, which keeps enforcing its active rules even while the engine restarts."
+          ]
+        },
+        {
+          "id": "network",
+          "title": "Network edge and secret swap",
+          "before": 0.28,
+          "after": 0.65,
+          "lines": [
+            "Every packet crosses a userspace network stack in the helper. Even in open mode, Silo resolves addresses outside and blocks your host, local network, private tunnels, and cloud metadata. Tightening a rule cuts disallowed connections right away. In limited mode, Silo handles name lookups at the edge and rejects raw addresses or hidden hostnames.",
+            "Silo opens encrypted traffic only for model providers, hosts receiving secrets, package registries, and endpoints a rule inspects. Other traffic stays unread, and uninspectable traffic is refused. Real secrets swap only into declared fields, never request bodies, with replies decoded and scrubbed."
+          ]
+        },
+        {
+          "id": "disk",
+          "title": "Disk edge, process reports and checkpoints",
+          "before": 0.28,
+          "after": 0.65,
+          "lines": [
+            "Shared folders break tools like Docker, so the helper intercepts disk writes outside the virtual machine. It copies each write before parsing the filesystem journal for file changes, blocks raw bypass writes, and logs an explicit gap when metadata skips the journal.",
+            "A small guest observer streams process reports over a shared memory ring. Those reports stay marked unverified, tied to outside facts only by exact identifiers, and drop with a gap under flood.",
+            "Checkpoints save old disk blocks and checksums before new writes land, or use instant filesystem clones on macOS. Every rewind saves a checkpoint first, and forks share blocks copy-on-write."
+          ]
+        },
+        {
+          "id": "spine",
+          "title": "Core engine, trust rule and extensions",
+          "before": 0.28,
+          "after": 0.65,
+          "lines": [
+            "The core engine is single-threaded Zig with zero I/O and no agent logic. Drivers, clock, and randomness enter through interfaces, and every event lands in a hash-chained record.",
+            "Exact rules act only on outside facts, where deny beats hold and hold beats allow. Reports and opinions trigger only protective precautions, like holding a call, pausing a computer, or cutting its network and secrets. They have no path to grant access or destroy state.",
+            "Extensions can be pure rules with no virtual machine, or your own code in a small isolated computer. To act on other computers, they call only the tools declared in their manifest for reading records, showing alerts, and protective actions. They can inspect traffic both ways, test a waiting call in a closed-network fork without secrets, or replay past records."
+          ]
+        },
+        {
+          "id": "workflow",
+          "title": "Access, Git and recipes",
+          "before": 0.28,
+          "after": 0.65,
+          "lines": [
+            "Terminal access uses a dedicated key per computer with key and port forwarding off, and editor links back to your Mac show as explicit channels. Git pushes use HTTPS so tokens swap at the boundary instead of living inside.",
+            "A plain-text recipe proposes the system image, packages, allowed hosts, secrets, and holds. Silo validates it and asks for your approval before anything runs."
+          ]
+        },
+        {
+          "id": "verify",
+          "title": "Fault simulation and fail-closed boundaries",
+          "before": 0.28,
+          "after": 0.75,
+          "lines": [
+            "Because I/O sits behind interfaces, a deterministic simulator drives the real engine, loop, and recorder across millions of histories. Fake drivers inject crashes, full disks, dropped facts, lying reports, and floods, shrinking failures to the shortest sequence that reproduces them.",
+            "Parsers exposed to guest input are fuzzed, and hostile-guest tests attack the virtual machine and network boundaries directly. Every boundary fails closed. A broken helper stops only its computer, certificate or decoding errors drop traffic, full disks pause with checkpoints intact, and timed-out holds deny."
+          ]
+        },
+        {
+          "id": "close",
+          "title": "Summary",
+          "before": 0,
+          "after": 0,
+          "silentDuration": 4.0,
+          "lines": []
+        }
+      ]
+    }
+  ]
+}

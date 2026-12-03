@@ -10,9 +10,9 @@ const script = read('src/home.ts');
 const theme = read('public/theme.js');
 const workshop = read('workshop/index.html');
 const filmSources = [
-  read('src/trilogy/films/teaser.ts'),
   read('src/trilogy/films/overview.ts'),
   read('src/trilogy/films/architecture.ts'),
+  read('src/trilogy/films/announcement.ts'),
 ];
 
 const HEADLINE = 'Computers for agents, built on deterministic primitives.';
@@ -64,16 +64,17 @@ describe('the home page', () => {
     expect([...doc.querySelectorAll('script[type="module"]')].map((node) => node.getAttribute('src'))).toEqual(['/src/home.ts']);
   });
 
-  it('ships all three trilogy audio tracks in public/audio/ with no legacy MP4 embeds', () => {
+  it('ships all walkthrough audio tracks in public/audio/ with no legacy MP4 embeds', () => {
     for (const id of VIDEO_ORDER) {
       const entry = VIDEOS[id];
       expect(existsSync(join(process.cwd(), 'public', entry.audioSrc)), entry.audioSrc).toBe(true);
     }
+    expect(existsSync(join(process.cwd(), 'public/audio/silo-announcement.m4a'))).toBe(true);
     expect(doc.querySelector('video')).toBeNull();
     const audio = doc.querySelector<HTMLAudioElement>('[data-stage-audio]')!;
-    expect(audio.getAttribute('src')).toBe(VIDEOS.teaser.audioSrc);
-    expect(text('[data-video-tab] .reel-name')).toEqual(['First sight', 'Product overview', 'Technical overview']);
-    expect(text('[data-video-tab] .reel-time')).toEqual(['1:31', '2:52', '3:47']);
+    expect(audio.getAttribute('src')).toBe(VIDEOS.overview.audioSrc);
+    expect(text('[data-video-tab] .reel-name')).toEqual(['Product overview', 'Technical overview']);
+    expect(text('[data-video-tab] .reel-time')).toEqual(['2:41', '4:21']);
   });
 
   it('keeps domain policy like spend budgets and package age in the extensions band, not the core rules card', () => {
@@ -104,8 +105,8 @@ describe('the home page', () => {
 
     expect(text('.closing-actions .button span')).toEqual([
       'Open Workshop',
-      'Product overview (2:52)',
-      'Technical overview (3:47)',
+      'Product overview (2:41)',
+      'Technical overview (4:21)',
     ]);
   });
 
@@ -194,38 +195,42 @@ describe('live trilogy stage', () => {
     expect(formatClock(0)).toBe('0:00');
     expect(formatClock(59.8)).toBe('0:59');
     expect(formatClock(308)).toBe('5:08');
-    expect(videoFromQuery('')).toBe('teaser');
+    expect(videoFromQuery('')).toBe('overview');
     expect(videoFromQuery('?watch=overview')).toBe('overview');
     expect(videoFromQuery('?watch=architecture')).toBe('architecture');
-    expect(videoFromQuery('?watch=unknown')).toBe('teaser');
+    expect(videoFromQuery('?watch=unknown')).toBe('overview');
   });
 
   it('mounts the live vector stage with zero corner watermarks and opens on ?watch=', () => {
     const { controller, audio } = setup('?watch=architecture');
     expect(controller.active()).toBe('architecture');
     expect(audio.getAttribute('src')).toBe(VIDEOS.architecture.audioSrc);
-    expect(document.querySelector('.trilogy-root.is-blueprint')).not.toBeNull();
+    expect(document.querySelector('.trilogy-root.is-blueprint')).toBeNull();
     expect(document.querySelector('.st-scene-layer.is-active')).not.toBeNull();
     expect(document.querySelector('#corner-mark, #corner-tag')).toBeNull();
     expect(document.querySelector('#tab-architecture')?.getAttribute('aria-selected')).toBe('true');
-    expect(document.querySelector('#tab-teaser')?.getAttribute('aria-selected')).toBe('false');
+    expect(document.querySelector('#tab-overview')?.getAttribute('aria-selected')).toBe('false');
     controller.destroy();
   });
 
   it('switches films on tab click and keyboard arrows and keeps the URL in sync', () => {
     const { controller, audio } = setup();
-    document.querySelector<HTMLButtonElement>('#tab-overview')!.click();
-    expect(controller.active()).toBe('overview');
-    expect(audio.getAttribute('src')).toBe(VIDEOS.overview.audioSrc);
-    expect(window.location.search).toBe('?watch=overview');
+    document.querySelector<HTMLButtonElement>('#tab-architecture')!.click();
+    expect(controller.active()).toBe('architecture');
+    expect(audio.getAttribute('src')).toBe(VIDEOS.architecture.audioSrc);
+    expect(window.location.search).toBe('?watch=architecture');
     expect(document.querySelectorAll('.stage-tick').length).toBeGreaterThan(5);
 
-    document.querySelector<HTMLButtonElement>('#tab-overview')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    document.querySelector<HTMLButtonElement>('#tab-architecture')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    expect(controller.active()).toBe('overview');
+    expect(window.location.search).toBe('');
+
+    document.querySelector<HTMLButtonElement>('#tab-overview')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
     expect(controller.active()).toBe('architecture');
     expect(window.location.search).toBe('?watch=architecture');
 
     document.querySelector<HTMLButtonElement>('#tab-architecture')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
-    expect(controller.active()).toBe('teaser');
+    expect(controller.active()).toBe('overview');
     expect(window.location.search).toBe('');
     controller.destroy();
   });
@@ -245,8 +250,8 @@ describe('live trilogy stage', () => {
     expect(stage.classList.contains('is-playing')).toBe(true);
     expect(playSpy).toHaveBeenCalledTimes(1);
 
-    controller.seek(8.5);
-    expect(sub.textContent).toBe('Even deterministic hooks break when the agent holds the keys to its own rules.');
+    controller.seek(7.0);
+    expect(sub.textContent).toBe('Instructions get silently ignored.');
     expect(sub.classList.contains('is-visible')).toBe(true);
 
     ccBtn.click();
@@ -259,7 +264,7 @@ describe('live trilogy stage', () => {
     expect(audio.defaultPlaybackRate).toBe(1.25);
 
     // Clicking the already-active tab does not interrupt playback or reset position
-    document.querySelector<HTMLButtonElement>('#tab-teaser')!.click();
+    document.querySelector<HTMLButtonElement>('#tab-overview')!.click();
     expect(stage.classList.contains('is-playing')).toBe(true);
 
     // Chapter menu opens and jumps to a chosen chapter
@@ -268,10 +273,10 @@ describe('live trilogy stage', () => {
     chapterBtn.click();
     expect(chapterMenu.hidden).toBe(false);
     const items = [...chapterMenu.querySelectorAll<HTMLButtonElement>('.stage-chapter-item')];
-    expect(items.length).toBe(7);
-    items[3].click();
+    expect(items.length).toBe(6);
+    items[2].click();
     expect(chapterMenu.hidden).toBe(true);
-    expect(document.querySelector('[data-stage-scrub]')?.getAttribute('aria-valuetext')).toContain('Placeholders and deterministic rules');
+    expect(document.querySelector('[data-stage-scrub]')?.getAttribute('aria-valuetext')).toContain('Keys and the boundary');
 
     // Slider PageDown/PageUp jumps chapters cleanly
     const scrub = document.querySelector<HTMLElement>('[data-stage-scrub]')!;
@@ -300,17 +305,22 @@ describe('live trilogy stage', () => {
     expect(workshopLink.hidden).toBe(true);
 
     nextBtn.click();
-    expect(controller.active()).toBe('overview');
+    expect(controller.active()).toBe('architecture');
     expect(stage.classList.contains('is-playing')).toBe(true);
     // Speed persists across film switch (both playbackRate and defaultPlaybackRate)
     expect(audio.playbackRate).toBe(1.25);
     expect(audio.defaultPlaybackRate).toBe(1.25);
     expect(playSpy).toHaveBeenCalledTimes(2);
 
-    document.querySelector<HTMLButtonElement>('[data-jump-video="architecture"]')!.click();
-    expect(controller.active()).toBe('architecture');
+    document.querySelector<HTMLButtonElement>('[data-jump-video="overview"]')!.click();
+    expect(controller.active()).toBe('overview');
     expect(scrollSpy).toHaveBeenCalledTimes(1);
     expect(playSpy).toHaveBeenCalledTimes(3);
+
+    document.querySelector<HTMLButtonElement>('[data-jump-video="architecture"]')!.click();
+    expect(controller.active()).toBe('architecture');
+    expect(scrollSpy).toHaveBeenCalledTimes(2);
+    expect(playSpy).toHaveBeenCalledTimes(4);
 
     audio.dispatchEvent(new Event('ended'));
     expect(nextBtn.hidden).toBe(true);

@@ -177,13 +177,13 @@ try {
     await close();
   }
 
-  // 3. Preview text legibility check across all three films at 1440x900 and 1280x720
+  // 3. Preview text legibility check across both walkthrough films at 1440x900 and 1280x720
   for (const [screen, floorPx] of [
     [[1440, 900], 9.0],
     [[1280, 720], 7.0],
   ]) {
     const { page, close } = await open(screen);
-    for (const id of ['teaser', 'overview', 'architecture']) {
+    for (const id of ['overview', 'architecture']) {
       await page.click(`[data-video-tab="${id}"]`);
       await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
       await checkStagePreviewText(page, `${screen.join('x')}/${id}`, floorPx);
@@ -204,13 +204,12 @@ try {
     await close();
   }
 
-  // 5. Trilogy switcher, playback stability, active-tab guard, speed persistence, chapter menu & transcript
+  // 5. Walkthrough switcher, playback stability, active-tab guard, speed persistence, chapter menu & transcript
   {
     const { page, close } = await open([1440, 900]);
     for (const [id, expectedSrc, expectedScene] of [
-      ['teaser', '/audio/silo-teaser.m4a', 'poster'],
-      ['overview', '/audio/silo-overview.m4a', 'outside'],
-      ['architecture', '/audio/silo-architecture.m4a', 'separation'],
+      ['overview', '/audio/silo-overview.m4a', 'poster'],
+      ['architecture', '/audio/silo-architecture.m4a', 'poster'],
     ]) {
       await page.click(`[data-video-tab="${id}"]`);
       const state = await page.evaluate(async () => {
@@ -235,8 +234,8 @@ try {
       }
     }
 
-    // Play teaser and check layout stability + active tab click does not interrupt playback
-    await page.click('#tab-teaser');
+    // Play overview and check layout stability + active tab click does not interrupt playback
+    await page.click('#tab-overview');
     const beforeRect = await page.evaluate(() => document.querySelector('[data-stage-viewport]').getBoundingClientRect().toJSON());
     await page.click('[data-video-play]');
     await page.waitForTimeout(220);
@@ -250,14 +249,14 @@ try {
     }
 
     // Active tab click preserves playback
-    await page.click('#tab-teaser');
+    await page.click('#tab-overview');
     if (!(await page.evaluate(() => document.querySelector('[data-video-stage]').classList.contains('is-playing')))) {
       problems.add('clicking active tab interrupted playback');
     }
 
     // Speed persists across film switch
     await page.click('[data-stage-speed]');
-    await page.click('#tab-overview');
+    await page.click('#tab-architecture');
     const persistedRate = await page.evaluate(() => ({
       label: document.querySelector('[data-stage-speed]').textContent,
       rate: document.querySelector('[data-stage-audio]').playbackRate,
@@ -268,7 +267,7 @@ try {
     }
 
     // Scrubbing updates timeline, renders subtitle, and chapter menu + transcript open cleanly
-    await page.click('#tab-teaser');
+    await page.click('#tab-overview');
     const scrubBox = await page.locator('[data-stage-scrub]').boundingBox();
     await page.mouse.click(scrubBox.x + scrubBox.width * 0.22, scrubBox.y + scrubBox.height / 2);
     await page.mouse.move(10, 10);

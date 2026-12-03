@@ -2,8 +2,8 @@
 
 The public site at [silo.amontlabs.com](https://silo.amontlabs.com), built with Vite. It has two pages:
 
-- **Home** (`index.html`, `src/style.css`, `src/home.ts`, `src/trilogy/`): the Workshop strip, headline and pitch, live three-film walkthrough stage (`First sight` 1:31, `Product overview` 2:52, `Technical overview` 3:47), inside-vs-outside comparison, four primitive cards, isolated extensions band, closing actions, and development notice. Nothing on the home page is read from the plan.
-  - The hero walkthroughs render as live Light/Dark vector scenes synced to stereo audio in `public/audio/`, shareable via `?watch=overview` and `?watch=architecture`. Export a standalone 1080p MP4 with `npm --prefix website run export-video`.
+- **Home** (`index.html`, `src/style.css`, `src/home.ts`, `src/trilogy/`): the Workshop strip, headline and pitch, live two-film walkthrough stage (`Product overview` 2:41, `Technical overview` 4:21), inside-vs-outside comparison, four primitive cards, isolated extensions band, closing actions, and development notice. Nothing on the home page is read from the plan.
+  - The hero walkthroughs render as live Light/Dark geometric sculpture canvases synced to stereo audio in `public/audio/`, shareable via `?watch=overview` and `?watch=architecture`. A standalone 1:03 `announcement` cut lives alongside them for offline export. Regenerate narration audio and exact timings from `scripts/trilogy-scripts.json` via `ELEVENLABS_API_KEY=... npm --prefix website run build-audio -- overview --sync-ts`, and export standalone 1080p MP4s with `npm --prefix website run export-video -- <overview|architecture|announcement>`.
   - Every schematic diagram is inline SVG using the shared theme variables from `src/site.css`.
   - After changing the home page, with the dev server running, run `npm --prefix website run home-check` (`npm test` does not run it).
 - **Workshop** (`workshop/index.html`, `src/workshop/`), at [silo.amontlabs.com/workshop](https://silo.amontlabs.com/workshop): public showcase of Silo's architecture, capabilities, technical guarantees, and community proposals across three views:

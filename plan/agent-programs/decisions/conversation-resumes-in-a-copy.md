@@ -42,3 +42,17 @@ the disk still works, or is broken by the other side refreshing it, is not teste
 Code, and `session-id`, `thread-id` and `prompt_cache_key` for Codex. To the provider, and to
 anything at the boundary that keys on them, they are one conversation sent from two places. See
 `recognising-a-conversation`.
+
+## Remote session sync and duplicate `session_id` gap (3 December 2026)
+
+An agent's part, 3 December 2026. The 24 November check ran against a fake model with no server-side
+session store, so it tested only local transcript files on disk. Against a real provider account, an
+agent program that syncs sessions remotely or keys server-side state on the copied `session_id` can
+collide when parent and fork run at once, or pull back post-checkpoint turns after a restore.
+
+A real-account live check for each pinned version has to catch both failures: concurrent turns from
+parent and fork under the same `session_id` corrupting or merging remote session state, and remote
+sync overwriting or diverging from a restored computer's local transcript. See
+`whole-computer-grain-v2`, which proposes narrowing Silo's core promise to whole-disk (and later
+memory) consistency and leaving agent-program-specific session-id rewriting or remote conversation
+handling to optional adapters or extensions.

@@ -1,4 +1,6 @@
-export type FilmId = 'teaser' | 'overview' | 'architecture';
+export type FilmId = 'overview' | 'architecture';
+
+export type ExportFilmId = FilmId | 'announcement';
 
 export type ThemeMode = 'light' | 'dark';
 
@@ -113,8 +115,40 @@ export type SceneUpdate = (localTime: number, globalTime: number, motionTime: nu
 
 export type SceneBuilder = (root: HTMLElement, meta: SceneMeta, E: StageEngineApi) => SceneUpdate;
 
+export interface StageCanvasOptions {
+  theme: ThemeMode;
+  exportMode: boolean;
+}
+
+/** Smoothed pointer state over the idle poster, in logical 1920 x 1080 stage coordinates. */
+export interface StagePointer {
+  x: number;
+  y: number;
+  /** Pointer velocity in logical stage pixels per second. */
+  vx: number;
+  vy: number;
+  /** Smooth 0..1 presence envelope (0 when pointer is away or playback is running). */
+  presence: number;
+}
+
+/** A film drawn as one continuous picture on a transparent canvas, as a pure function of time. */
+export interface StageCanvasController {
+  /** Resolves once the typefaces the stage draws with are loaded; frames drawn after it are final. */
+  readonly ready: Promise<void>;
+  renderAt(t: number, motionT?: number): void;
+  /** The idle hero frame shown before playback; motionT keeps it breathing. */
+  renderPoster(motionT: number): void;
+  /** Updates pointer coordinates over the idle poster (ignored during playback/export). */
+  setPointer?(pt: { x: number; y: number } | null): void;
+  setTheme(mode: ThemeMode): void;
+  setReducedMotion(reduced: boolean): void;
+  /** On-screen size of the 1920 x 1080 stage, as a fraction of it, so the canvas matches real pixels. */
+  setViewScale(scale: number): void;
+  dispose(): void;
+}
+
 export interface FilmModule {
-  id: FilmId;
+  id: ExportFilmId;
   timeline: TimelineData;
   subtitles: SubtitleCue[];
   blueprint: boolean;
@@ -125,5 +159,7 @@ export interface FilmModule {
   idleAnimated: boolean;
   /** Optional dedicated idle hero poster shown before playback starts (omitted in offline video exports). */
   poster?: (root: HTMLElement, E: StageEngineApi) => void;
+  /** Optional continuous canvas stage; when the browser supports it, it draws the whole film instead of the scenes. */
+  createStage?: (container: HTMLElement, options: StageCanvasOptions) => StageCanvasController | null;
   scenes: Record<string, SceneBuilder>;
 }
