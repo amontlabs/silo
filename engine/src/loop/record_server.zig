@@ -73,12 +73,15 @@ const Conn = struct {
     fd: Fd = -1,
     /// The frame being read, its length first; made when the peer is taken.
     in: []u8 = &.{},
+    /// The memory of `in` and `out`, made as one when the peer is taken, so a server's slots of
+    /// peers not connected hold no buffer.
+    buf: []u8 = &.{},
     in_len: usize = 0,
     /// When the frame being read began to arrive, or null between frames.
     frame_started_ns: ?u64 = null,
     /// When a frame last came in, or the peer last took an answer.
     last_active_ns: u64 = 0,
-    out: [out_max]u8 = undefined,
+    out: []u8 = &.{},
     out_len: usize = 0,
     out_pos: usize = 0,
     opened: [opened_max]Opened = undefined,
@@ -173,10 +176,14 @@ pub const Server = struct {
     idle_timeout_ns: u64,
     stats: Stats = .{},
 
-    pub const OpenError = error{ ListenFailed, SocketPathTooLong };
+    pub const OpenError = error{ ListenFailed, SocketPathTooLong, OutOfMemory };
 
     /// Listens on `path`, which only its owner may use.
-    pub fn open(gpa: std.mem.Allocator, path: [:0]const u8, target: Target, io_timeout_ms: u32, idle_timeout_ms: u32) OpenError!Server {
+    /// Listens on `path`, which only its owner may use. The server is made on the heap, and
+    /// `close` frees it.
+    pub fn open(gpa: std.mem.Allocator, path: [:0]const u8, target: Target, io_timeout_ms: u32, idle_timeout_ms: u32) OpenError!*Server {
+        const self = try gpa.create(Server);
+        errdefer gpa.destroy(self);
         const fd = socket.listen(path) catch |err| switch (err) {
             error.SocketPathTooLong => return error.SocketPathTooLong,
             error.ListenFailed => return error.ListenFailed,
@@ -185,22 +192,25 @@ pub const Server = struct {
         socket.setNonBlocking(fd) catch |err| switch (err) {
             error.NonBlockingFailed => return error.ListenFailed,
         };
-        return .{
-            .gpa = gpa,
-            .target = target,
-            .listen_fd = fd,
-            .io_timeout_ns = @as(u64, io_timeout_ms) * std.time.ns_per_ms,
-            .idle_timeout_ns = @as(u64, idle_timeout_ms) * std.time.ns_per_ms,
-        };
+        self.gpa = gpa;
+        self.target = target;
+        self.listen_fd = fd;
+        self.conns = @splat(.{});
+        self.polled = @splat(null);
+        self.polled_len = 0;
+        self.io_timeout_ns = @as(u64, io_timeout_ms) * std.time.ns_per_ms;
+        self.idle_timeout_ns = @as(u64, idle_timeout_ms) * std.time.ns_per_ms;
+        self.stats = .{};
+        return self;
     }
 
-    /// Closes every peer and the listening socket, as the engine stops. The counts stay open: the
-    /// record holds them, and each source takes its count up again with the next engine. The
-    /// socket's file is the caller's to remove.
+    /// Closes every peer and the listening socket, as the engine stops, and frees the server.
+    /// The counts stay open: the record holds them, and each source takes its count up again
+    /// with the next engine. The socket's file is the caller's to remove.
     pub fn close(self: *Server) void {
         for (&self.conns) |*c| self.closeConn(c, .refused, 0);
         socket.close(self.listen_fd);
-        self.listen_fd = -1;
+        self.gpa.destroy(self);
     }
 
     /// Puts the listening socket and every peer into `fds`; returns how many.
@@ -315,13 +325,13 @@ pub const Server = struct {
                 return;
             },
         };
-        const in = self.gpa.alloc(u8, 4 + body_max) catch |err| switch (err) {
+        const buf = self.gpa.alloc(u8, 4 + body_max + out_max) catch |err| switch (err) {
             error.OutOfMemory => {
                 socket.close(fd);
                 return;
             },
         };
-        slot.* = .{ .fd = fd, .in = in, .last_active_ns = now_ns };
+        slot.* = .{ .fd = fd, .buf = buf, .in = buf[0 .. 4 + body_max], .out = buf[4 + body_max ..], .last_active_ns = now_ns };
     }
 
     const How = enum { died, refused };
@@ -354,8 +364,8 @@ pub const Server = struct {
             },
             .refused => {},
         }
-        std.crypto.secureZero(u8, c.in);
-        self.gpa.free(c.in);
+        std.crypto.secureZero(u8, c.buf);
+        self.gpa.free(c.buf);
         c.* = .{};
     }
 

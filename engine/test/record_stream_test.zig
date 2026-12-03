@@ -503,3 +503,27 @@ test "a source that sends nothing past the idle time is closed, its count left o
     try testing.expectEqual(@as(usize, 1), linesWith(text, &.{"\"mark\":\"count_open\""}));
     try testing.expectEqual(@as(usize, 0), linesWith(text, &.{"\"cause\":\"source_died\""}));
 }
+
+test "an engine whose start fails on any allocation, the record's server among them, leaves no socket and frees all it took" {
+    var tmp = try support.TmpDir.make("record-start-oom");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    var b1: sys.PathBuf = undefined;
+    var b2: sys.PathBuf = undefined;
+    const engine_sock = try tmp.sub(&b1, "run/engine.sock");
+    const record_sock = try tmp.sub(&b2, "run/record.sock");
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = fail_index });
+        if (loop.Engine.start(failing.allocator(), .{ .data = tmp.path(), .driver = mock.driver(), .keychain = null })) |e| {
+            e.deinit(.clean);
+            try testing.expect(fail_index > 0);
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectError(error.NotFound, sys.stat(engine_sock));
+            try testing.expectError(error.NotFound, sys.stat(record_sock));
+        }
+        try testing.expect(fail_index < 10_000);
+    }
+}

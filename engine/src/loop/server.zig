@@ -200,7 +200,7 @@ pub const Engine = struct {
     conns: [conns_max]Conn = @splat(.{}),
     /// `{data}/run/record.sock`, where the helpers send their computers' lines, which never
     /// reach the core.
-    records: record_server.Server,
+    records: *record_server.Server,
     stop_requested: std.atomic.Value(bool) = .init(false),
     stats: Stats = .{},
     next_clock_ns: u64,
@@ -285,6 +285,7 @@ pub const Engine = struct {
         self.records = record_server.Server.open(gpa, record_sock, self.recordTarget(), opts.io_timeout_ms, opts.idle_timeout_ms) catch |err| switch (err) {
             error.SocketPathTooLong => return error.SocketPathTooLong,
             error.ListenFailed => return error.ListenFailed,
+            error.OutOfMemory => return error.OutOfMemory,
         };
         return self;
     }
