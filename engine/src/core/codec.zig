@@ -3,7 +3,9 @@
 //! and encode every field explicitly through the protocol's codec, never as raw memory. A reader
 //! states the formats it reads and refuses any other with a named error.
 //!
-//! The saved state is version 5: a computer's row holds its helper generation and policy numbers,
+//! The saved state is version 6: it keeps each computer's mark, every computer that may hold a
+//! secret's value, and each port's time. Version 5 held none of them, and in it first a
+//! computer's row held its helper generation and policy numbers,
 //! the state holds the digest of each secret's value, and an operation under way holds the save
 //! a restore or a drop takes first. Version 4 held none of them. In version 4 the events of its
 //! ring first named their computer and, for a checkpoint reached, whether it was taken and its
@@ -29,8 +31,8 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const State = state_mod.State;
 
 /// The format of the saved state this build writes, and the ones it reads.
-pub const state_format_version: u16 = 5;
-pub const state_formats_read = [_]u16{5};
+pub const state_format_version: u16 = 6;
+pub const state_formats_read = [_]u16{6};
 /// The format of a slot of the log this build writes, and the ones it reads.
 /// Version 2: an observation names the generation of the helper that saw it, a driver may say
 /// it gave up, and a computer's exit is an observation. Version 1 had none of them.

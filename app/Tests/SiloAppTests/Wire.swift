@@ -38,7 +38,7 @@ enum Wire {
     /// The JSON a projection is written in, as `silo_engine_snapshot` writes it.
     static func json(_ p: FakeState) -> [String: Any] {
         [
-            "v": 2, "history": p.history, "seq": p.seq,
+            "v": 3, "history": p.history, "seq": p.seq,
             "computers": p.computers.map { c in
                 [
                     "id": c.id, "name": c.name, "state": c.state.rawValue,

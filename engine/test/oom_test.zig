@@ -639,7 +639,7 @@ test "the command against a live engine, every allocation failed, then carrying 
     defer reads.close();
     const Case = struct { args: []const []const u8, json: ?u16 = null, mutates: bool = false };
     const cases = [_]Case{
-        .{ .args = &.{ "engine", "status", "--json" }, .json = 2 },
+        .{ .args = &.{ "engine", "status", "--json" }, .json = 3 },
         .{ .args = &.{ "engine", "snapshot" } },
         .{ .args = &.{ "computers", "list" } },
         .{ .args = &.{ "checkpoints", "list", "1" } },
@@ -647,8 +647,8 @@ test "the command against a live engine, every allocation failed, then carrying 
         .{ .args = &.{ "record", "query", "--json" }, .json = 1 },
         .{ .args = &.{ "receipts", "get", "2" } },
         .{ .args = &.{ "receipts", "export", "2" } },
-        .{ .args = &.{ "receipts", "export", "2", "--dest-path", dest, "--json" }, .json = 2 },
-        .{ .args = &.{ "network", "allow_host", "1", "pypi.org", "--json" }, .json = 2, .mutates = true },
+        .{ .args = &.{ "receipts", "export", "2", "--dest-path", dest, "--json" }, .json = 3 },
+        .{ .args = &.{ "network", "allow_host", "1", "pypi.org", "--json" }, .json = 3, .mutates = true },
     };
     for (cases) |case| {
         var full: std.ArrayList([]const u8) = .empty;
@@ -699,7 +699,7 @@ test "the command against a live engine, every allocation failed, then carrying 
     var status: std.Io.Writer.Allocating = .init(gpa);
     defer status.deinit();
     try testing.expectEqual(@as(?command.failure.Failure, null), try runCommand(gpa, &.{ "--data", d, "engine", "status", "--json" }, &status));
-    try expectWholeLines(status.written(), 2);
+    try expectWholeLines(status.written(), 3);
     running = false;
     try r.stop(gpa);
 }

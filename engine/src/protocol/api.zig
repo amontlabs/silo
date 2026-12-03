@@ -26,10 +26,12 @@ pub const HistoryId = ids.HistoryId;
 /// are built with the same one.
 pub const limits_profile = @import("build_options").limits_profile;
 
-/// The protocol version this definition describes.
-pub const version: u16 = 2;
+/// The protocol version this definition describes. Version 3: a `welcome` carries the nonce every
+/// later message echoes in its header, and the states, events and outcomes of a helper's
+/// generation and policy numbers. Version 2 had none of them.
+pub const version: u16 = 3;
 /// The versions a reader of this build accepts. Any other is refused with `version_unsupported`.
-pub const versions_read = [_]u16{2};
+pub const versions_read = [_]u16{3};
 
 // ---------------------------------------------------------------------------------------------
 // Framing
@@ -1276,7 +1278,7 @@ test "a header round-trips and its reserved bytes must be zero" {
     var bad = bytes;
 
     // Version 1, of before computers were peers, and a later one.
-    for ([_]u16{ 1, 3 }) |other| {
+    for ([_]u16{ 1, 2, 4 }) |other| {
         bad = bytes;
         std.mem.writeInt(u16, bad[4..6], other, .little);
         try testing.expectError(error.VersionUnsupported, decodeHeader(&bad));

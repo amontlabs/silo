@@ -1026,7 +1026,7 @@ final class FakeEngine: @unchecked Sendable {
 
     func engineStatusRow() -> EngineStatus {
         Wire.decode(EngineStatus.self, [
-            "v": 2, "version": 2, "history": state.history, "event_seq": state.seq, "recorder_acked_seq": state.seq,
+            "v": 3, "version": 3, "history": state.history, "event_seq": state.seq, "recorder_acked_seq": state.seq,
             "recorder_state": "running", "computers_count": state.computers.count,
         ] as [String: Any])
     }

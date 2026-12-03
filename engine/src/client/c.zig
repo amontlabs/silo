@@ -27,7 +27,7 @@ pub const SiloAccepted = extern struct {
     port: u64,
     host_port: u16,
     /// For `secrets.add` and `secrets.attach`: what the engine holds of the secret, as
-    /// `{"v":2,...}`, owned by the caller; `{NULL, 0}` for the other calls.
+    /// `{"v":3,...}`, owned by the caller; `{NULL, 0}` for the other calls.
     details_json: SiloBuf,
 };
 pub const SiloClient = u64;
@@ -589,7 +589,7 @@ fn replyOut(o: *SiloBuf, r: *api.ReadReply, comptime tag: std.meta.Tag(api.ReadR
     return handOut(o, @FieldType(api.ReadReply, @tagName(tag)), api.caseOf(api.ReadReply, @tagName(tag), r));
 }
 
-/// Writes every page of a paged read as `{"v":2,"rows":[...]}`. Returns the status to hand
+/// Writes every page of a paged read as `{"v":3,"rows":[...]}`. Returns the status to hand
 /// back when the engine or the protocol stops the read, null once every page is written.
 fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, first: api.ReadCall, comptime tag: std.meta.Tag(api.ReadReply)) json.Error!?SiloStatus {
     const P = client_mod.Pages(tag);
@@ -609,7 +609,7 @@ fn writeAllRows(reads: *ReadClient, jw: *json.Stringify, first: api.ReadCall, co
     return null;
 }
 
-/// A paged read, every page of it, handed out as `{"v":2,"rows":[...]}`.
+/// A paged read, every page of it, handed out as `{"v":3,"rows":[...]}`.
 fn readAllRows(h: SiloClient, out: ?*SiloBuf, first: api.ReadCall, comptime tag: std.meta.Tag(api.ReadReply)) SiloStatus {
     const o = out orelse return invalidArg("out is NULL");
     o.* = empty_buf;
@@ -814,7 +814,7 @@ pub export fn silo_engine_follow(h: SiloClient, timeout_ms: i32, out: ?*SiloFoll
     return ok();
 }
 
-/// `{"v":2,"events":[...]}`.
+/// `{"v":3,"events":[...]}`.
 fn writeRecords(jw: *json.Stringify, records: []const api.EventRecord) json.Error!void {
     try jw.beginObject();
     try jw.objectField("v");
@@ -1336,7 +1336,7 @@ test "an accepted reply fills the fields its call names, and no other" {
     const details = detailsOf(&cases[3].accepted);
     var buf = try jsonBuf(Details, &details);
     try testing.expectEqualStrings(
-        "{\"v\":2,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"secret_name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
+        "{\"v\":3,\"op\":null,\"computer\":null,\"secret\":3,\"checkpoint\":null,\"link\":null,\"port\":null,\"host_port\":null,\"secret_name\":\"github\",\"allowed_hosts\":[\"api.github.com\"],\"placeholder\":null}",
         buf.ptr.?[0..buf.len],
     );
     try testing.expectEqual(@as(i32, 0), silo_buf_free(&buf).code);

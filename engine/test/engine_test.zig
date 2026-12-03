@@ -308,8 +308,8 @@ test "a record ahead of the engine's log stops the start" {
 test "a saved state of a later or an earlier format is refused by name" {
     // 2 is the layout of before computers were peers, which held a role; 3 is the one whose
     // events did not name their computer; 4 the one with no helper generation, policy number or
-    // secret digest; 6 is a later one.
-    for ([_]u16{ 2, 3, 4, 6 }) |format| {
+    // secret digest; 5 the one with no mark, holder or port time; 7 is a later one.
+    for ([_]u16{ 2, 3, 4, 5, 7 }) |format| {
         var mock: drivers.MockDriver = .{};
         var tmp = try support.TmpDir.make("eng-format");
         defer tmp.remove();

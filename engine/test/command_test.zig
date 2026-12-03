@@ -155,7 +155,7 @@ fn runProgramWith(args: []const []const u8, how: Stdin) !Ran {
     return .{ .code = code, .out = out, .err = err };
 }
 
-/// The lines of `text`, each one JSON object of valid UTF-8 with the form's `"v":2`.
+/// The lines of `text`, each one JSON object of valid UTF-8 with the form's `"v":3`.
 fn jsonLines(arena: std.mem.Allocator, text: []const u8) ![]ObjectMap {
     return jsonLinesOf(arena, text, io.json.form_version);
 }
@@ -1228,7 +1228,7 @@ test "receipts export prints the bytes libsilo_client hands the app" {
         const ran = try runIn(d, &.{ "receipts", "export", "2", "--format", "bundle", "--include-record", "--include-diffs", "--dest-path", cmd_dest, "--json" }, .{});
         defer ran.deinit();
         try ran.expectCode(0);
-        try expectHolds(ran.out, "{\"v\":2,\"kind\":\"written\",\"data\":\"");
+        try expectHolds(ran.out, "{\"v\":3,\"kind\":\"written\",\"data\":\"");
     }
     for ([_][]const u8{ "receipt.md", "record.jsonl", "diffs.json" }) |file| {
         var a_buf: sys.PathBuf = undefined;
@@ -1331,7 +1331,7 @@ test "engine follow prints the whole state, each event, and a resync and the sta
     };
 
     // The whole state first, then the events of a change.
-    try lines.waitFor("{\"v\":2,\"kind\":\"state\",\"data\":{\"history\":", 10_000);
+    try lines.waitFor("{\"v\":3,\"kind\":\"state\",\"data\":{\"history\":", 10_000);
     {
         const ran = try runIn(d, &.{ "network", "allow_host", "1", "crates.io" }, .{});
         defer ran.deinit();
@@ -1343,7 +1343,7 @@ test "engine follow prints the whole state, each event, and a resync and the sta
     stopped = true;
     r = try support.Running.start(gpa, .{ .data = d, .driver = mock.driver() });
     stopped = false;
-    try lines.waitFor("{\"v\":2,\"kind\":\"resync\",\"data\":{\"history\":", 20_000);
+    try lines.waitFor("{\"v\":3,\"kind\":\"resync\",\"data\":{\"history\":", 20_000);
     const after_resync = std.mem.indexOf(u8, lines.got.items, "\"kind\":\"resync\"").?;
     try lines.waitFor("\"kind\":\"state\"", 10_000);
     try testing.expect(std.mem.lastIndexOf(u8, lines.got.items, "\"kind\":\"state\"").? > after_resync);
@@ -1568,11 +1568,11 @@ test "every value of the protocol the command prints holds to the schema --llms 
 
     // Lines that do not hold are caught: the check catches what it is for.
     for ([_][]const u8{
-        "{\"v\":2,\"version\":2,\"history\":\"00\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\",\"computers_count\":1}",
-        "{\"v\":2,\"version\":2,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"asleep\",\"computers_count\":1}",
-        "{\"v\":2,\"version\":2,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\"}",
+        "{\"v\":3,\"version\":3,\"history\":\"00\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\",\"computers_count\":1}",
+        "{\"v\":3,\"version\":3,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"asleep\",\"computers_count\":1}",
+        "{\"v\":3,\"version\":3,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\"}",
         "{\"v\":1,\"version\":2,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\",\"computers_count\":1}",
-        "{\"v\":2,\"version\":2,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\",\"computers_count\":1,\"extra\":0}",
+        "{\"v\":3,\"version\":3,\"history\":\"0000000000000000000000000000feed\",\"event_seq\":4,\"recorder_acked_seq\":4,\"recorder_state\":\"running\",\"computers_count\":1,\"extra\":0}",
     }) |bad| {
         const schema = (try manifest.action("engine", "status")).get("output").?.object.get("line").?;
         const line = try std.json.parseFromSlice(Value, gpa, bad, .{});

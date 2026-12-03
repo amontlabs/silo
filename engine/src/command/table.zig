@@ -529,9 +529,9 @@ pub const specs = [_]Spec{
 /// The flags every command takes.
 pub const global_params = [_]Param{
     flag("data", .path, "The engine's data directory. Without it: $SILO_DATA, else ~/Library/Application Support/Silo on a Mac, and $XDG_DATA_HOME/silo or ~/.local/share/silo on Linux."),
-    on("json", "Prints one JSON object per line, each with \"v\":2. A line of the record keeps the record's own \"v\":1. An error goes to standard error as one such line."),
+    on("json", "Prints one JSON object per line, each with \"v\":3. A line of the record keeps the record's own \"v\":1. An error goes to standard error as one such line."),
     on("help", "Prints how to use silo, a group or an action. -h is the same."),
-    on("version", "Prints the command's version and the protocol version it speaks. With --json, one line: {\"v\":2,\"program\":\"silo\",\"version\":...,\"protocol\":2}."),
+    on("version", "Prints the command's version and the protocol version it speaks. With --json, one line: {\"v\":3,\"program\":\"silo\",\"version\":...,\"protocol\":3}."),
     on("llms", "Prints, as one JSON object, every group, action, argument, flag, output and exit code: for a program that drives silo."),
     on("schema", "Prints the JSON Schema of the arguments of every action, one per line; after a group, of its actions; after an action, of that one."),
 };

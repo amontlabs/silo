@@ -40,7 +40,7 @@ extension SiloE2ETests {
                 #expect(try env.projection.computers.isEmpty)
                 #expect(await store.loadEngineStatus())
                 let status = try #require(store.engineStatus.value)
-                #expect(status.version == 2)
+                #expect(status.version == 3)
                 #expect(status.history == (try env.projection.history))
                 #expect(status.computersCount == 0)
 

@@ -256,7 +256,7 @@ test "every handle is checked on every call, and every buffer is freed once" {
     try expectOk(silo.silo_client_open(str(tmp.path()), &handle));
     var out: silo.SiloBuf = .{ .ptr = null, .len = 0 };
     try expectOk(silo.silo_engine_status(handle, &out));
-    try testing.expect(std.mem.indexOf(u8, bufText(&out), "\"version\":2") != null);
+    try testing.expect(std.mem.indexOf(u8, bufText(&out), "\"version\":3") != null);
 
     // A copy of a buffer freed already is refused, and so is the same struct freed twice.
     const copy = out;
@@ -2420,7 +2420,7 @@ fn everyFunction() !void {
     {
         const status = try takeText(lib("silo_engine_status")(a, &out), &out);
         defer gpa.free(status);
-        try expectHolds(status, "\"v\":2,\"version\":2,");
+        try expectHolds(status, "\"v\":3,\"version\":3,");
         try expectHolds(status, "\"computers_count\":0");
     }
 
@@ -2517,7 +2517,7 @@ fn everyFunction() !void {
     {
         const list = try takeText(lib("silo_secrets_list")(a, &out), &out);
         defer gpa.free(list);
-        try testing.expectEqualStrings("{\"v\":2,\"rows\":[]}", list);
+        try testing.expectEqualStrings("{\"v\":3,\"rows\":[]}", list);
     }
     try expectCode(@backingInt(api.ErrorCode.unknown_secret), lib("silo_secrets_delete")(a, secret, &acc));
 
@@ -2620,7 +2620,7 @@ fn everyFunction() !void {
         try expectHolds(of_main, "\"guest_port\":50946,\"host_port\":50946");
         const of_fork = try takeText(lib("silo_ports_list")(a, fork, &out), &out);
         defer gpa.free(of_fork);
-        try testing.expectEqualStrings("{\"v\":2,\"rows\":[]}", of_fork);
+        try testing.expectEqualStrings("{\"v\":3,\"rows\":[]}", of_fork);
         const of_all = try takeText(lib("silo_ports_list")(a, 0, &out), &out);
         defer gpa.free(of_all);
         try testing.expectEqualStrings(of_main, of_all);
@@ -2632,7 +2632,7 @@ fn everyFunction() !void {
     {
         const of_all = try takeText(lib("silo_ports_list")(a, 0, &out), &out);
         defer gpa.free(of_all);
-        try testing.expectEqualStrings("{\"v\":2,\"rows\":[]}", of_all);
+        try testing.expectEqualStrings("{\"v\":3,\"rows\":[]}", of_all);
     }
     try expectCode(@backingInt(api.ErrorCode.unknown_port), lib("silo_ports_close")(a, port, &acc));
 

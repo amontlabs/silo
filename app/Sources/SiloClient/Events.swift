@@ -269,7 +269,7 @@ public enum FollowResult: Hashable, Sendable {
         let events: [EventRecord]
     }
 
-    /// `{"v":2,"events":[...]}`.
+    /// `{"v":3,"events":[...]}`.
     static func decodeEvents(_ data: Data) throws(SiloError) -> [EventRecord] {
         try SiloJSON.decode(Events.self, from: data).events
     }

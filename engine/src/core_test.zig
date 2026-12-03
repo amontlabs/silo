@@ -839,24 +839,24 @@ test "a slot or a state of another format is refused by name, and damage is neve
 
     const state_copy = try testing.allocator.dupe(u8, saved);
     defer testing.allocator.free(state_copy);
-    // A state is saved as format 5, and a slot as format 2: each has its own version.
-    try testing.expectEqual(@as(u16, 5), std.mem.readInt(u16, state_copy[8..10], .little));
+    // A state is saved as format 6, and a slot as format 2: each has its own version.
+    try testing.expectEqual(@as(u16, 6), std.mem.readInt(u16, state_copy[8..10], .little));
     try testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, log.slots[0][32..34], .little));
-    // Format 6, without and then with its checksum made.
-    std.mem.writeInt(u16, state_copy[8..10], 6, .little);
+    // Format 7, without and then with its checksum made.
+    std.mem.writeInt(u16, state_copy[8..10], 7, .little);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
     codec.resealState(state_copy);
     try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
     // Formats 1 to 4, the layouts of before: refused by name, never read as damage. Format 2
     // held a role on each computer, format 3 events that did not name their computer, and
     // format 4 no helper generation, policy number or secret digest.
-    for ([_]u16{ 1, 2, 3, 4 }) |older| {
+    for ([_]u16{ 1, 2, 3, 4, 5 }) |older| {
         std.mem.writeInt(u16, state_copy[8..10], older, .little);
         codec.resealState(state_copy);
         try testing.expectError(error.VersionUnsupported, codec.decodeState(state_copy, back));
         try testing.expectError(error.VersionUnsupported, codec.replay(.none, back, state_copy, &.{}));
     }
-    std.mem.writeInt(u16, state_copy[8..10], 5, .little);
+    std.mem.writeInt(u16, state_copy[8..10], 6, .little);
     state_copy[12] = 1;
     codec.resealState(state_copy);
     try testing.expectError(error.StateDamaged, codec.decodeState(state_copy, back));
@@ -956,7 +956,7 @@ test "reads, bad hosts, bad numbers, bad lengths and versions are refused" {
     try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 1, 0, start_bytes), .sealed = start_bytes } }));
     try testing.expectError(error.InvalidInput, input.validate(&.{ .frame = .{ .origin = .host, .header = header(.request, 0, 1, start_bytes), .sealed = start_bytes } }));
     var raw: input.Raw = .{ .frame = .{ .origin = .host, .header = header(.request, 1, 1, start_bytes), .sealed = start_bytes } };
-    for ([_]u16{ 1, 3 }) |other| {
+    for ([_]u16{ 1, 2, 4 }) |other| {
         raw.frame.header.version = other;
         try testing.expectError(error.VersionUnsupported, input.validate(&raw));
     }
