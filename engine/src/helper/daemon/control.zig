@@ -1095,6 +1095,23 @@ test "a secret's epoch, name and placeholder reach the helper, and a detach carr
     try testing.expectEqual(End.closed, served.join());
 }
 
+test "a command with no optional field is written as before, and one with them is read back whole" {
+    var out: [512]u8 = undefined;
+    var scratch: Scratch align(json.scratch_align) = undefined;
+    defer std.crypto.secureZero(u8, &scratch);
+    try testing.expectEqualStrings("{\"attach_secret\":{\"id\":4,\"value\":\"v\"}}\n", try json.writeLine(&out, Command{ .attach_secret = .{ .id = 4, .value = "v" } }));
+    try testing.expectEqualStrings("{\"detach_secret\":{\"id\":4}}\n", try json.writeLine(&out, Command{ .detach_secret = .{ .id = 4 } }));
+    try testing.expectEqualStrings("{\"apply_policy\":{\"epoch\":3,\"mode\":\"closed\"}}\n", try json.writeLine(&out, Command{ .apply_policy = .{ .epoch = 3, .mode = .closed } }));
+    const full: Command = .{ .attach_secret = .{ .id = 4, .value = "v", .epoch = 9, .name = "N", .placeholder = "P" } };
+    const line = try json.writeLine(&out, full);
+    const got = (try json.parse(Command, line[0 .. line.len - 1], &scratch)).attach_secret;
+    try testing.expectEqual(@as(u64, 9), got.epoch);
+    try testing.expectEqualStrings("N", got.name);
+    try testing.expectEqualStrings("P", got.placeholder);
+    const d = try json.writeLine(&out, Command{ .detach_secret = .{ .id = 4, .epoch = 2 } });
+    try testing.expectEqual(@as(u64, 2), (try json.parse(Command, d[0 .. d.len - 1], &scratch)).detach_secret.epoch);
+}
+
 test "a name or placeholder past its bound or with a control byte is refused, at the bound it is not" {
     var pair = try Pair.make();
     defer pair.close();

@@ -8,7 +8,9 @@
 //!   control message it came in; the buffer holds as many as the kernel passes in one message
 //!   (`fds_max`).
 //! - **Close-on-exec.** A received descriptor never reaches a program the receiver runs
-//!   (`MSG_CMSG_CLOEXEC` where the system has it, `FD_CLOEXEC` set right after elsewhere).
+//!   (on Linux `MSG_CMSG_CLOEXEC` sets it as the descriptor arrives; macOS has no such flag, so
+//!   `FD_CLOEXEC` is set with `fcntl` right after `recvmsg`, and a descriptor is never left open
+//!   without it by the time `recv` returns).
 //! - **No signal.** A write to a socket whose peer left is an error, never SIGPIPE
 //!   (`SO_NOSIGPIPE` on macOS, `MSG_NOSIGNAL` on Linux).
 
@@ -29,10 +31,12 @@ pub const RecvError = error{
     Refused,
 };
 
-/// The most descriptors the kernel passes in one message (`SCM_MAX_FD`). The buffer holds them
-/// all, since macOS installs every descriptor of a message in the receiver and a buffer too small
-/// to name them would leave the others open where nothing can close them.
-pub const fds_max = 253;
+/// The room for descriptors in one message: more than the kernel passes at once (Linux's
+/// `SCM_MAX_FD` is 253, macOS takes 254, one 2048-byte cluster). The buffer holds them all, since
+/// macOS installs every descriptor of a message in the receiver before it cuts the control
+/// message to the buffer, and a buffer too small to name them would leave the others open where
+/// nothing can close them.
+pub const fds_max = 512;
 
 const hdr_size = @sizeOf(c.cmsghdr);
 const data_off = std.mem.alignForward(usize, hdr_size, c.cmsg_align);
@@ -146,7 +150,7 @@ fn pair() ![2]Fd {
 fn sendMany(sock: Fd, data: []const u8, fds: []const c_int) !void {
     var iov = [1]c.iovec_const{.{ .base = data.ptr, .len = data.len }};
     const off = std.mem.alignForward(usize, @sizeOf(c.cmsghdr), c.cmsg_align);
-    var control: extern struct { bytes: [256]u8 align(@alignOf(c.cmsghdr)) } = .{ .bytes = @splat(0) };
+    var control: extern struct { bytes: [2112]u8 align(@alignOf(c.cmsghdr)) } = .{ .bytes = @splat(0) };
     const hdr: *c.cmsghdr = @ptrCast(&control.bytes);
     const len = off + fds.len * @sizeOf(c_int);
     hdr.len = @intCast(len);
@@ -263,4 +267,25 @@ test "a message with several descriptors, up to a full one, is refused and none 
         try testing.expectError(error.Refused, recv(sock[1]));
         try testing.expect(p.allEnded());
     }
+}
+
+test "a message with the most descriptors the kernel passes is refused and not one of them leaks" {
+    // The same pipe's write end, once for every slot: the receiver gets that many descriptors.
+    const n: usize = if (sys.is_darwin) 254 else 253;
+    var limit: c.rlimit = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.getrlimit(.NOFILE, &limit));
+    const raised: c.rlimit = .{ .cur = @min(limit.max, 4096), .max = limit.max };
+    if (raised.cur > limit.cur) try testing.expectEqual(@as(c_int, 0), c.setrlimit(.NOFILE, &raised));
+    defer _ = c.setrlimit(.NOFILE, &limit);
+    const sock = try pair();
+    defer sys.close(sock[0]);
+    defer sys.close(sock[1]);
+    var p = try Pipes.make(1);
+    defer p.deinit();
+    var fds: [254]c_int = undefined;
+    for (fds[0..n]) |*f| f.* = p.write[0];
+    try sendMany(sock[0], "x", fds[0..n]);
+    p.closeWrites();
+    try testing.expectError(error.Refused, recv(sock[1]));
+    try testing.expect(p.allEnded());
 }
