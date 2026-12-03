@@ -8,7 +8,7 @@ here.
 ## Base
 
 - `libkrun` at `715c1c9857576c7a1e2057abcaf4a782ba527f97` (main, 2026-11-23),
-- then `patches/0001` to `0023` with `git am`, in order.
+- then `patches/0001` to `0024` with `git am`, in order.
 
 `./verify-patches.sh --test` does exactly that in a temporary clone and runs the tests of
 `krun-utils`, `krun-devices` (features `blk,net`) and `libkrun` (features `blk,net`). `--keep DIR`
@@ -41,8 +41,9 @@ leaves the patched tree in `DIR` for a build.
 | 0021 | vsock: the warnings a guest causes are logged within a budget |
 | 0022 | A waited pause or resume that timed out is withdrawn and never happens later |
 | 0023 | On macOS each vCPU has 1 s to answer a pause or resume, as on Linux |
+| 0024 | virtio-blk: the write hook is told when each change ends, with whether it succeeded (`krun_block_device_set_done_hook`) |
 
-0001 to 0015 are the series as first built; 0016 to 0023 harden it.
+0001 to 0015 are the series as first built; 0016 to 0024 harden it.
 
 ## What the hardening holds
 
@@ -75,6 +76,12 @@ once from the guest's memory into a bounce buffer, written to the disk from ther
 the hook from there: a guest that rewrites its buffers during the request cannot make the two
 differ.
 
+**Every change the write hook let through ends** (0024). `before_write` starts a write, a
+write-zeroes or a discard; `after_change(kind, offset, len, ok)` ends it, once, on the worker's
+thread and before the guest is told, with `ok` false when the operation failed. A change
+`before_write` refused, and a discard it dropped, never ends. An embedder that waits for the
+changes in flight to land is not held by a write-zeroes, a discard or a failed write.
+
 **What a guest makes the Mac log is bounded** (0018, 0021): console lines, refused connections
 and unknown operations.
 
@@ -95,4 +102,4 @@ Each rule above has a test in the series:
   and a late Paused is not taken for a resume's answer; a vCPU's exit is never dropped.
 - `muxer::guest_warning_tests`: a guest connecting 1,000 times to a Mac port is refused each time,
   with at most 21 warnings logged.
-- `block::worker` and `fdt` tests for 0016 and 0017, `log_budget` and console tests for 0018.
+- `block::worker` and `fdt` tests for 0016, 0017 and 0024 (a change that lands, fails, is refused or is dropped ends with the right outcome, or not at all), `log_budget` and console tests for 0018.
