@@ -67,7 +67,7 @@ pub const Sink = struct {
     exits: [exits_capacity]?Numbered(core.input.ComputerExited) = @splat(null),
     /// The computers the engine holds: only their helpers' exits are kept. Never more than the
     /// engine holds, so never more than there are places.
-    live: [exits_capacity]core.ids.ComputerId = undefined,
+    live: [core.limits.computers]core.ids.ComputerId = undefined,
     live_len: usize = 0,
     /// The number the next result or observation takes.
     next_seq: u64 = 0,
@@ -82,7 +82,9 @@ pub const Sink = struct {
     /// waiting is not queued twice. One that finds no room is refused, and its driver tells it
     /// again.
     pub const endings_capacity = core.limits.ports;
-    pub const exits_capacity = core.limits.computers;
+    /// Two places per computer: while a restore's swap is out, the helper it replaces and the one
+    /// it launches both run, and either one's exit may be the one that counts.
+    pub const exits_capacity = 2 * core.limits.computers;
 
     pub const Pending = union(enum) {
         driver: DriverResult,
@@ -113,25 +115,36 @@ pub const Sink = struct {
         if (self.wake) |w| w.signal();
     }
 
-    /// Keeps `e` in its computer's place: over an earlier generation's exit, and never under a
-    /// later one's. The exit of a computer the engine does not hold takes no place, so each of
-    /// those it holds, never more than there are places, always finds one.
+    /// Keeps `e` in one of its computer's two places: the exits of its two latest generations, a
+    /// later one in place of the earliest, never one of the same generation twice. The exit of
+    /// a computer the engine does not hold takes no place, so each of those it holds, never more
+    /// than half the places, always finds its two.
     fn exited(self: *Sink, e: core.input.ComputerExited) void {
         if (!self.isLive(e.computer)) return;
         var free: ?usize = null;
+        var mine: usize = 0;
+        var earliest: ?usize = null;
         for (&self.exits, 0..) |*slot, i| {
             const held = slot.* orelse {
                 if (free == null) free = i;
                 continue;
             };
-            if (held.item.computer == e.computer) {
-                if (held.item.helper_gen <= e.helper_gen) slot.* = .{ .seq = self.next_seq, .item = e };
-                return;
-            }
+            if (held.item.computer != e.computer) continue;
+            if (held.item.helper_gen == e.helper_gen) return;
+            mine += 1;
+            if (earliest) |at| {
+                if (held.item.helper_gen < self.exits[at].?.item.helper_gen) earliest = i;
+            } else earliest = i;
         }
-        // Every place taken holds a computer the engine holds, other than this one: one is free.
-        std.debug.assert(free != null);
-        self.exits[free.?] = .{ .seq = self.next_seq, .item = e };
+        if (mine < 2) {
+            // Every place taken holds one of at most two per computer the engine holds: one is
+            // free.
+            std.debug.assert(free != null);
+            self.exits[free.?] = .{ .seq = self.next_seq, .item = e };
+            return;
+        }
+        const at = earliest.?;
+        if (self.exits[at].?.item.helper_gen < e.helper_gen) self.exits[at] = .{ .seq = self.next_seq, .item = e };
     }
 
     /// The computers the engine holds, as it holds them now: the loop tells the sink after
@@ -139,7 +152,7 @@ pub const Sink = struct {
     pub fn setLive(self: *Sink, computers: []const core.ids.ComputerId) void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        std.debug.assert(computers.len <= exits_capacity);
+        std.debug.assert(computers.len <= core.limits.computers);
         @memcpy(self.live[0..computers.len], computers);
         self.live_len = computers.len;
         for (&self.exits) |*slot| {
@@ -543,7 +556,8 @@ test "a helper's exit always finds its place, however many ports ended before it
             error.Full => {},
         };
     }
-    // Every computer's helper exits, some twice, under a later generation: none is refused.
+    // Every computer's helper exits, then the one of the next generation: none is refused, and
+    // both are kept.
     var held: [core.limits.computers]core.ids.ComputerId = undefined;
     for (&held, 0..) |*id, i| id.* = @fromBackingInt(i + 1);
     sink.setLive(&held);
@@ -557,13 +571,13 @@ test "a helper's exit always finds its place, however many ports ended before it
         .observation => |o| switch (o) {
             .computer_exited => |e| {
                 exits += 1;
-                try std.testing.expectEqual(@as(u32, 2), e.helper_gen);
+                try std.testing.expect(e.helper_gen == 1 or e.helper_gen == 2);
             },
             .port_finished, .link_requested => {},
         },
         .driver => return error.TestUnexpectedResult,
     };
-    try std.testing.expectEqual(@as(usize, core.limits.computers), exits);
+    try std.testing.expectEqual(@as(usize, 2 * core.limits.computers), exits);
 }
 
 test "a computer dropped long ago never takes a live computer's place, however many were dropped since" {
@@ -625,6 +639,37 @@ test "a dropped computer's exit gives way to a live one's, never the other way r
     while (c < core.limits.computers) : (c += 1) try std.testing.expect(seen[c]);
     try std.testing.expect(seen[core.limits.computers + 1]);
     try std.testing.expect(!seen[core.limits.computers]);
+}
+
+test "both helpers of a computer whose swap is out keep their exits: the one it replaces and the one it launches" {
+    const sink = try std.testing.allocator.create(Sink);
+    defer std.testing.allocator.destroy(sink);
+    sink.* = .{};
+    var live: [core.limits.computers]core.ids.ComputerId = undefined;
+    for (&live, 0..) |*id, i| id.* = @fromBackingInt(i + 1);
+    sink.setLive(&live);
+    // Every computer is being restored: the helper the swap replaces and the one it launches
+    // both exit before the loop takes anything. An older one's late exit is told too.
+    for (live) |id| {
+        try sink.observe(.{ .computer_exited = .{ .computer = id, .helper_gen = 4 } });
+        try sink.observe(.{ .computer_exited = .{ .computer = id, .helper_gen = 5 } });
+        try sink.observe(.{ .computer_exited = .{ .computer = id, .helper_gen = 3 } });
+    }
+    var seen: [core.limits.computers + 1][2]bool = @splat(.{ false, false });
+    var count: usize = 0;
+    while (sink.take()) |pending| switch (pending) {
+        .observation => |o| switch (o) {
+            .computer_exited => |e| {
+                count += 1;
+                try std.testing.expect(e.helper_gen == 4 or e.helper_gen == 5);
+                seen[@backingInt(e.computer)][e.helper_gen - 4] = true;
+            },
+            .port_finished, .link_requested => return error.TestUnexpectedResult,
+        },
+        .driver => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(@as(usize, 2 * core.limits.computers), count);
+    for (live) |id| try std.testing.expect(seen[@backingInt(id)][0] and seen[@backingInt(id)][1]);
 }
 
 test "a mock driver with faults fails some effects, and never restores a checkpoint it did not make" {

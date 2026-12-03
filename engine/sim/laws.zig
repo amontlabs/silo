@@ -813,8 +813,9 @@ fn sameOperation(t: *const Transition, was: *const Operation, now: *const Operat
     return same.eql(Operation, &expected, now);
 }
 
-/// The bind under way before the input, `id`, that a tick ends as its last try did: its wait
-/// passed, and its link is no longer wanted once the tick expired what it expires.
+/// The bind or close under way before the input, `id`, that a tick ends as its last try did: its
+/// wait passed, and its link is no longer wanted once the tick expired what it expires, or its
+/// helper is no longer the computer's.
 fn endedOnTick(t: *const Transition, id: ids.OperationId) ?*const Operation {
     switch (t.input.*) {
         .clock => {},
@@ -825,6 +826,8 @@ fn endedOnTick(t: *const Transition, id: ids.OperationId) ?*const Operation {
     if (wait > t.after.awake_ns) return null;
     return switch (was.work) {
         .bind_callback => |*w| if (stillWanted(t.after, w)) null else was,
+        // A close whose helper is gone, stopped or replaced by a swap.
+        .close_port => |w| if (rowOf(&t.after.computers, w.computer)) |c| (if (c.helper_gen == w.helper_gen and mayRun(c.state)) null else was) else was,
         else => null,
     };
 }
@@ -1019,7 +1022,11 @@ fn operationsStartAndFinishOnce(t: *const Transition, its_case: *bool) ?[]const 
                     const about = op.computer();
                     if (!same.eql(?ids.ComputerId, &e.computer, &about)) return "an operation finished names another computer than the one it was about";
                     if (rowOf(&t.after.operations, e.op) != null) return "an operation that finished is still under way";
-                    const expected: api.OperationOutcome = .{ .failed = if (op.work.bind_callback.maybe_bound) .outcome_unknown else .driver_failed };
+                    const maybe_bound = switch (op.work) {
+                        .bind_callback => |*w| w.maybe_bound,
+                        else => false,
+                    };
+                    const expected: api.OperationOutcome = .{ .failed = if (maybe_bound) .outcome_unknown else .driver_failed };
                     if (!same.eql(api.OperationOutcome, &e.outcome, &expected)) return "a bind no longer wanted did not end as its last try did";
                     continue;
                 }

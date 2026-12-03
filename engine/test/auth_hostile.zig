@@ -255,12 +255,17 @@ test "a message is taken only from the peer the welcome was sent to: one that be
     try r.stop(gpa);
 }
 
-/// The next connection to `listen_fd`, waited for at most 5 s: a child that exited before it
-/// connected fails the test, never hangs it.
+/// The next connection to `listen_fd`, a socket that never blocks, waited for at most 5 s in
+/// all: a child that exited before it connected, or a connection that went away between the
+/// wait and its accept, fails the test, never hangs it.
 fn acceptWithin(listen_fd: sys.Fd) !sys.Fd {
-    var fds = [_]std.c.pollfd{.{ .fd = listen_fd, .events = std.c.POLL.IN, .revents = 0 }};
-    if (std.c.poll(&fds, 1, 5000) != 1) return error.Timeout;
-    return (try socket.acceptNext(listen_fd)) orelse error.TestUnexpectedResult;
+    var waited_ms: i32 = 0;
+    while (waited_ms < 5000) : (waited_ms += 100) {
+        var fds = [_]std.c.pollfd{.{ .fd = listen_fd, .events = std.c.POLL.IN, .revents = 0 }};
+        if (std.c.poll(&fds, 1, 100) != 1) continue;
+        if (try socket.acceptNext(listen_fd)) |fd| return fd;
+    }
+    return error.Timeout;
 }
 
 /// The child's side of the test below: it connects to its parent's socket `probe`, so the parent
@@ -314,6 +319,7 @@ test "on a Mac, a nonce the engine welcomed another real process with is refused
     const probe = try std.fmt.bufPrint(&probe_buf, "{s}/probe.sock", .{tmp.path()});
     const probe_fd = try socket.listen(probe);
     defer sys.close(probe_fd);
+    try sys.setNonBlocking(probe_fd);
 
     const child = std.c.fork();
     if (child < 0) return error.ForkFailed;

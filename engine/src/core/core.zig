@@ -1267,6 +1267,12 @@ fn backoff(tries: u8) u64 {
     return @min(wait, limits.retry_wait_max_ns);
 }
 
+/// Whether the helper of generation `gen` is, or may still be, `computer`'s.
+fn helperMayHold(state: *const State, computer: ids.ComputerId, gen: u32) bool {
+    const c = state.computers.items[state_mod.indexOf(&state.computers, computer) orelse return false];
+    return c.helper_gen == gen and mayRun(state, computer);
+}
+
 /// Whether a helper may run in `computer`, and so must apply a narrowing of its policy. One that
 /// does not run reads the whole policy when it starts.
 fn mayRun(state: *const State, computer: ids.ComputerId) bool {
@@ -1869,11 +1875,13 @@ fn clock(ctx: *Ctx, c: input.Clock) Error!void {
             continue;
         }
         // A bind whose link is no longer wanted is not asked again: it ends, its port closed
-        // where its last try may have bound it.
+        // where its last try may have bound it. Nor is a close whose helper is gone, stopped or
+        // replaced by a swap: its port went with it.
         const unwanted: ?moves.Outcome = switch (op.work) {
             .bind_callback => |*w| if (bindStillWanted(state, w)) null else if (w.maybe_bound) .gave_up else .failed,
+            .close_port => |*w| if (helperMayHold(state, w.computer, w.helper_gen)) null else .failed,
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => null,
-            .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port => null,
+            .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port => null,
         };
         if (unwanted) |outcome| {
             // It ends as its last try did: failed, or not known to have bound its port.

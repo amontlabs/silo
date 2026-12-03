@@ -2135,3 +2135,65 @@ test "a close that fails while a stop that then fails holds the computer keeps t
     try testing.expectEqual(@as(u16, 0), h.state.ports.len);
     try h.follow();
 }
+
+test "both helpers exit while a swap is out: the computer is stopped whether the swap fails or runs" {
+    for ([_]core.effects.DriverOutcome{ .{ .failed = .failed }, .ok }) |answer| {
+        var h = try Harness.init();
+        defer h.deinit();
+        const m = try withRunning(&h);
+        const save = try restoreRunning(&h, m);
+        try h.finish(save, .ok);
+        const swap = h.lastEffect();
+        // As the driver's sink hands them over: the replaced helper's exit, then the new one's.
+        try h.run(.{ .observation = .{ .computer_exited = .{ .computer = m.base, .helper_gen = 1 } } });
+        try h.run(.{ .observation = .{ .computer_exited = .{ .computer = m.base, .helper_gen = swap.effect.restore_checkpoint.helper_gen } } });
+        try h.finish(swap, answer);
+        try testing.expectEqual(api.ComputerState.stopped, stateOf(&h, m.base));
+        try h.follow();
+    }
+}
+
+/// The `close_port` among the effects the last input put out.
+fn closeOut(h: *const Harness) ?core.EffectRow {
+    for (h.out.effects.constSlice()) |row| switch (row.effect) {
+        .close_port => return row,
+        else => {},
+    };
+    return null;
+}
+
+test "a close asked again while a stop or a swap held the computer ends once that stop or swap ran, never sent" {
+    const Held = enum { stop, swap };
+    for (std.enums.values(Held)) |held| {
+        var h = try Harness.init();
+        defer h.deinit();
+        errdefer std.debug.print("{s}\n", .{@tagName(held)});
+        const m = try withRunning(&h);
+        const s = m.session;
+        try h.run(try asked(m.base, "https://accounts.example.com/auth?redirect_uri=http://localhost:8085/cb"));
+        _ = try acceptedOf(try h.call(s, m.next, .{ .links = .{ .approve = .{ .link = h.state.links.items[0].id } } }));
+        const bind = h.lastEffect();
+        const holding: core.EffectRow = switch (held) {
+            .stop => blk: {
+                _ = try acceptedOf(try h.call(s, m.next + 1, .{ .computers = .{ .stop = .{ .computer = m.base } } }));
+                break :blk h.lastEffect();
+            },
+            .swap => blk: {
+                _ = try acceptedOf(try h.call(s, m.next + 1, .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } }));
+                try h.driverOk();
+                _ = try acceptedOf(try h.call(s, m.next + 2, .{ .checkpoints = .{ .restore = .{ .computer = m.base, .checkpoint = ids.make(ids.CheckpointId, 1) } } }));
+                try h.driverOk();
+                break :blk h.lastEffect();
+            },
+        };
+        try h.finish(bind, .ok);
+        try h.finish(closeOut(&h) orelse return error.TestUnexpectedResult, .{ .failed = .failed });
+        // The close waits to be asked again; the stop or the swap runs meanwhile.
+        try h.finish(holding, .ok);
+        try tickToDeadline(&h);
+        try testing.expect(closeOut(&h) == null);
+        try testing.expectEqual(@as(u16, 0), h.state.ports.len);
+        try testing.expectEqual(@as(u16, 0), h.state.operations.len);
+        try h.follow();
+    }
+}
