@@ -293,7 +293,9 @@ final class EngineProcess: @unchecked Sendable {
             throw E2EFailure("F_SETNOSIGPIPE failed: errno \(errno)")
         }
         process.executableURL = URL(fileURLWithPath: try kind.path())
-        process.arguments = ["--data", dataDirectory] + (kind == .mock ? ["--exit-on-eof"] : [])
+        // `silo-engine` keeps secrets' values in its memory: a test never reaches this Mac's
+        // Keychain. The mock engine's are in its memory already.
+        process.arguments = ["--data", dataDirectory] + (kind == .mock ? ["--exit-on-eof"] : ["--keychain-in-memory"])
         // Never `$SILO_DATA`, so nothing can lead the engine to other data.
         var environment = ProcessInfo.processInfo.environment
         environment["SILO_DATA"] = nil

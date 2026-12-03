@@ -147,8 +147,12 @@ public enum RecordSource: Hashable, Sendable {
     /// An event of the engine, by its number in its history. Records of the first version name
     /// no history (`old-records-stay-readable`).
     case engineEvent(seq: UInt64, history: String?)
-    /// Something outside the engine, by name: a driver, a probe.
+    /// Something Silo sees from outside the computer, by name: the boundary, the disk tap, the
+    /// recorder. Records of the first version also named a probe here.
     case outside(String)
+    /// A program inside the computer, by name: a probe, the kernel ring, a report of the
+    /// command. Its lines are reports, never facts, and are written in version 2 alone.
+    case inside(String)
 }
 
 /// One stored line of the record, as `engine/src/recorder/recorder.zig` writes it. A line whose
@@ -157,6 +161,9 @@ public struct RecordLine: Hashable, Sendable {
     /// The version every stored line is written with. It is the record's own, not the
     /// protocol's: lines keep it so that old records stay readable (`old-records-stay-readable`).
     public static let formatVersion = 1
+    /// The newest version this build reads: version 2 adds sources inside the computer,
+    /// `{"inside":...}`, and only their lines are written in it.
+    public static let newestVersion = 2
 
     public let v: Int
     public let seq: UInt64
@@ -224,7 +231,8 @@ public struct RecordLine: Hashable, Sendable {
         }
     }
 
-    /// Reads one line. Fails on anything that is not a whole line of version 1.
+    /// Reads one line. Fails on anything that is not a whole line of version 1, or of version 2
+    /// with a source inside the computer that says it is a report.
     public static func decode(line: String) throws(SiloError) -> RecordLine {
         let bytes = Data(line.utf8)
         try SiloJSON.checkDepth(bytes)
@@ -236,7 +244,7 @@ public struct RecordLine: Hashable, Sendable {
         }
         func fail(_ what: String) -> SiloError { .decodingFailed("RecordLine: \(what)") }
         guard let vNumber = object["v"]?.int64Value else { throw fail("no v") }
-        guard vNumber == Int64(formatVersion) else { throw .unsupportedVersion(Int(clamping: vNumber)) }
+        guard vNumber >= Int64(formatVersion), vNumber <= Int64(newestVersion) else { throw .unsupportedVersion(Int(clamping: vNumber)) }
         guard let seq = object["seq"]?.uint64Value else { throw fail("no seq") }
         guard let prev = object["prev"]?.stringValue, isLowerHex(prev, count: 64) else { throw fail("no prev") }
         guard let timeString = object["time"]?.stringValue, let timeNs = parseRFC3339(timeString) else {
@@ -249,6 +257,8 @@ public struct RecordLine: Hashable, Sendable {
         let source: RecordSource
         if let name = sourceObject["outside"]?.stringValue, sourceObject.count == 1 {
             source = .outside(name)
+        } else if let name = sourceObject["inside"]?.stringValue, sourceObject.count == 1 {
+            source = .inside(name)
         } else if let eventSeq = sourceObject["engine_event"]?.uint64Value,
                   sourceObject.keys.allSatisfy({ $0 == "engine_event" || $0 == "history" }) {
             var history: String?
@@ -264,8 +274,13 @@ public struct RecordLine: Hashable, Sendable {
             throw fail("no is")
         }
         let fromEngine = if case .engineEvent = source { true } else { false }
+        let fromInside = if case .inside = source { true } else { false }
         // The recorder writes every engine event as a fact.
         guard !fromEngine || isValue == .fact else { throw fail("an engine event that is a report") }
+        // A program inside the computer only ever reports: a line of it that says it is a fact
+        // is not one Silo wrote. Its lines, and only its, are of version 2.
+        guard !fromInside || isValue == .report else { throw fail("a source inside the computer that says it is a fact") }
+        guard fromInside == (vNumber == 2) else { throw fail("a source inside the computer is written in version 2 alone") }
         guard let kindText = object["kind"]?.stringValue else { throw fail("no kind") }
         return RecordLine(
             v: Int(vNumber), seq: seq, prev: prev,

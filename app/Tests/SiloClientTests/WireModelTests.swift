@@ -462,7 +462,9 @@ func json(_ text: String) -> Data { Data(text.utf8) }
         for line in bad {
             #expect(throws: SiloError.self, "\(line)") { try RecordLine.decode(line: line) }
         }
-        #expect(throws: SiloError.unsupportedVersion(2)) { try RecordLine.decode(line: good.replacingOccurrences(of: #""v":1"#, with: #""v":2"#)) }
+        // Version 2 is read for a source inside the computer alone; a version past it is not read.
+        #expect(throws: SiloError.self) { try RecordLine.decode(line: good.replacingOccurrences(of: #""v":1"#, with: #""v":2"#)) }
+        #expect(throws: SiloError.unsupportedVersion(3)) { try RecordLine.decode(line: good.replacingOccurrences(of: #""v":1"#, with: #""v":3"#)) }
         #expect(throws: SiloError.self) { try RecordLine.decodeLines(Data([0xff])) }
         #expect(try RecordLine.decodeLines(Data()).isEmpty)
     }
