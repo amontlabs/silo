@@ -82,9 +82,24 @@ pub const events: comptime_int = sizes.events;
 /// The most links one tick of the clock expires. When more are due, the core asks for the
 /// clock again at once.
 pub const link_expiries_per_tick: comptime_int = sizes.link_expiries_per_tick;
-/// The most events one input can put out: a tick of the clock and its expiries, or a
-/// `secrets.add` and its hosts. One input's events always fit in one `events` message.
-pub const events_per_input_max = link_expiries_per_tick + 8;
+/// The events of the inputs that put out the most, each at its worst. One input's events
+/// always fit in one `events` message.
+pub const events_worst = struct {
+    /// A tick of the clock: the links it expires, and what else one tick tells.
+    pub const tick = link_expiries_per_tick + 8;
+    /// A `secrets.add`: the secret and each of its hosts, and its operation.
+    pub const secret_added = 2 + api.secret_hosts_max;
+    /// The end of a run, as the end of the operation that held its computer, or its helper's
+    /// exit: the computer's state, the checkpoint it is at, its helper generation, the
+    /// operation's end; each of its links cancelled; and each of its ports, an open one closed,
+    /// or one whose close waited ended with that close, two events.
+    pub const run_ended = 4 + links_per_computer + 2 * ports_per_computer;
+    /// A `secrets.delete`: each attachment of the secret, at most one per computer, and its
+    /// operation.
+    pub const secret_deleted = 1 + computers;
+};
+/// The most events one input can put out: the worst of `events_worst`.
+pub const events_per_input_max = @max(@max(events_worst.tick, events_worst.secret_added), @max(events_worst.run_ended, events_worst.secret_deleted));
 /// Checkpoints whose creation failed, kept so a restore or a fork of one is refused.
 pub const failed_checkpoints: comptime_int = sizes.failed_checkpoints;
 /// The most effects one input can put out: a tick of the clock asks again for what waited, and
@@ -121,8 +136,9 @@ comptime {
     if (events_per_input_max > api.events_per_message_max) @compileError("one input's events must fit in one message");
     if (events_per_input_max < 2 + api.secret_hosts_max) @compileError("a secret and its hosts must fit in one input");
     if (read_events_max < events_per_input_max) @compileError("a read must hold one whole input");
-    // A stop: its state, each link cancelled and port closed, its epochs and its operation.
-    if (events_per_input_max < 3 + links_per_computer + ports_per_computer) @compileError("a stop's events must fit in one input");
+    for (.{ events_worst.tick, events_worst.secret_added, events_worst.run_ended, events_worst.secret_deleted }) |worst| {
+        if (events_per_input_max < worst) @compileError("an input's events at their worst must fit in one input");
+    }
     if (links_per_computer > links or ports_per_computer > ports) @compileError("a computer cannot hold more than the table");
     if (read_events_max > events) @compileError("a read cannot hold more than the ring");
     if (@as(u32, host_port_first) + ports > std.math.maxInt(u16)) @compileError("host ports overflow");

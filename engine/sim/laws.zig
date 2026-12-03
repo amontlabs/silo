@@ -830,7 +830,19 @@ fn endedOnTick(t: *const Transition, id: ids.OperationId) ?*const Operation {
                 else => null,
             };
         },
-        .register, .request, .observation => return null,
+        // Or with a helper's exit that ends the run of a computer no operation holds.
+        .observation => |o| switch (o) {
+            .computer_exited => |e| {
+                const was = rowOf(&t.before.operations, id) orelse return null;
+                if (was.waitingUntil() == null) return null;
+                return switch (was.work) {
+                    .close_port => |w| if (w.computer != e.computer) null else if (rowOf(&t.after.computers, w.computer)) |c| (if (c.helper_gen == w.helper_gen and mayRun(c.state)) null else was) else was,
+                    else => null,
+                };
+            },
+            .link_requested, .port_finished => return null,
+        },
+        .register, .request => return null,
     }
     const was = rowOf(&t.before.operations, id) orelse return null;
     const wait = was.waitingUntil() orelse return null;

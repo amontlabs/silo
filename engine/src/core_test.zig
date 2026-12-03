@@ -2226,8 +2226,34 @@ test "a close asked again while a stop or a swap held the computer ends with tha
         try h.finish(bind, .ok);
         try h.finish(closeOut(&h) orelse return error.TestUnexpectedResult, .{ .failed = .failed });
         // The stop or the swap runs; no tick of the clock follows.
+        const before_end = h.state.ring.last;
         try h.finish(holding, .ok);
         try testing.expectEqual(@as(u16, 0), h.state.ports.len);
+        // The close ends after what held the computer: its port closed, then itself.
+        var told: [2]?std.meta.Tag(api.Event) = .{ null, null };
+        var k: usize = 0;
+        var seq = before_end + 1;
+        var holding_done = false;
+        while (seq <= h.state.ring.last) : (seq += 1) {
+            const event = h.state.ring.get(seq).?.event;
+            switch (event) {
+                .operation_finished => |f| if (f.op == holding.op) {
+                    holding_done = true;
+                    continue;
+                },
+                else => {},
+            }
+            if (!holding_done) continue;
+            switch (event) {
+                .port_closed, .operation_finished => if (k < 2) {
+                    told[k] = std.meta.activeTag(event);
+                    k += 1;
+                },
+                else => {},
+            }
+        }
+        try testing.expectEqual(@as(?std.meta.Tag(api.Event), .port_closed), told[0]);
+        try testing.expectEqual(@as(?std.meta.Tag(api.Event), .operation_finished), told[1]);
         try testing.expectEqual(@as(u16, 0), h.state.operations.len);
         // The same port opens again at once, and a stopped computer is dropped at once.
         switch (held) {
@@ -2244,4 +2270,78 @@ test "a close asked again while a stop or a swap held the computer ends with tha
         }
         try h.follow();
     }
+}
+
+/// Approves `n` links of `m.base` with callbacks, binds each port while a stop holds the
+/// computer, fails each port's close, then fails the stop: the computer runs again, a close of
+/// each port waiting to be asked again. Returns the next call number.
+fn closesWaiting(h: *Harness, m: anytype, n: usize) !u64 {
+    var number = m.next;
+    var binds: [3]core.EffectRow = undefined;
+    for (0..n) |i| {
+        var buf: [128]u8 = undefined;
+        const url = try std.fmt.bufPrint(&buf, "https://accounts.example.com/auth?redirect_uri=http://localhost:{d}/cb", .{8085 + i});
+        try h.run(try asked(m.base, url));
+        _ = try acceptedOf(try h.call(m.session, number, .{ .links = .{ .approve = .{ .link = h.state.links.items[h.state.links.len - 1].id } } }));
+        number += 1;
+        binds[i] = h.lastEffect();
+    }
+    _ = try acceptedOf(try h.call(m.session, number, .{ .computers = .{ .stop = .{ .computer = m.base } } }));
+    number += 1;
+    const stop = h.lastEffect();
+    for (binds[0..n]) |bind| {
+        try h.finish(bind, .ok);
+        try h.finish(closeOut(h) orelse return error.TestUnexpectedResult, .{ .failed = .failed });
+    }
+    try h.finish(stop, .{ .failed = .failed });
+    try testing.expectEqual(api.ComputerState.running, stateOf(h, m.base));
+    return number;
+}
+
+test "a checkpoint whose helper exited ends the run of a computer full of links and waiting closes in one input" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    var number = try closesWaiting(&h, m, 3);
+    for (0..limits.links_per_computer) |_| try h.run(try asked(m.base, "https://accounts.example.com/auth"));
+    _ = try acceptedOf(try h.call(m.session, number, .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } }));
+    number += 1;
+    const checkpoint = h.lastEffect();
+    try h.run(exitOf(&h, m.base));
+    try h.finish(checkpoint, .ok);
+    try testing.expectEqual(api.ComputerState.stopped, stateOf(&h, m.base));
+    try testing.expectEqual(@as(u16, 0), h.state.ports.len);
+    try testing.expectEqual(@as(u16, 0), h.state.operations.len);
+    try h.follow();
+}
+
+test "a helper that exits by itself takes the closes waiting for it along, at once" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const number = try closesWaiting(&h, m, 1);
+    try h.run(exitOf(&h, m.base));
+    try testing.expectEqual(api.ComputerState.stopped, stateOf(&h, m.base));
+    try testing.expectEqual(@as(u16, 0), h.state.ports.len);
+    try testing.expectEqual(@as(u16, 0), h.state.operations.len);
+    _ = try acceptedOf(try h.call(m.session, number, .{ .computers = .{ .drop = .{ .computer = m.base } } }));
+    try h.follow();
+}
+
+test "a computer whose stop ran while a close of its port waited is dropped at once" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const s = m.session;
+    try h.run(try asked(m.base, "https://accounts.example.com/auth?redirect_uri=http://localhost:8085/cb"));
+    _ = try acceptedOf(try h.call(s, m.next, .{ .links = .{ .approve = .{ .link = h.state.links.items[0].id } } }));
+    const bind = h.lastEffect();
+    _ = try acceptedOf(try h.call(s, m.next + 1, .{ .computers = .{ .stop = .{ .computer = m.base } } }));
+    const stop = h.lastEffect();
+    try h.finish(bind, .ok);
+    try h.finish(closeOut(&h) orelse return error.TestUnexpectedResult, .{ .failed = .failed });
+    try h.finish(stop, .ok);
+    // No tick of the clock: the drop is taken.
+    _ = try acceptedOf(try h.call(s, m.next + 2, .{ .computers = .{ .drop = .{ .computer = m.base } } }));
+    try h.follow();
 }

@@ -125,6 +125,9 @@ const Ctx = struct {
     /// While an operation's end is carried out: whether the helper of the computer it held
     /// exited meanwhile.
     exited: bool = false,
+    /// While an operation's end is carried out: the closes a run's end retires wait until that
+    /// end is told (`retireCloses`).
+    ending: bool = false,
 };
 
 fn count(value: u64) Error!u64 {
@@ -447,6 +450,9 @@ fn endRun(ctx: *Ctx, computer: ids.ComputerId) Error!void {
             i += 1;
         }
     }
+    // A close waiting to be asked again whose helper the run took with it ends now; one the end
+    // of an operation retires ends once that end is told.
+    if (!ctx.ending) try retireCloses(ctx, computer);
 }
 
 fn cancelLinks(ctx: *Ctx, computer: ids.ComputerId) Error!void {
@@ -1218,7 +1224,10 @@ fn endOperation(ctx: *Ctx, index: usize, outcome: moves.Outcome, finished: api.O
             ctx.exited = mark.helper_exited;
             mark.helper_exited = false;
         }
+        const outer = ctx.ending;
+        ctx.ending = true;
         const follow_up = try finish(ctx, &op.work, outcome);
+        ctx.ending = outer;
         ctx.exited = false;
         // What a swap kept of the helper it replaced ends with it.
         if (op.holds()) |id| if (state_mod.indexOf(&state.computer_marks, id)) |m| {
