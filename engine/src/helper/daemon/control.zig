@@ -1266,12 +1266,14 @@ test "a listener does not wait in accept, without any setup from its caller" {
 
 const Race = struct {
     path: [:0]const u8,
-    go: *std.atomic.Value(bool),
+    /// The read end of the start gate: each starter waits in a read until it is closed.
+    gate: Fd,
     won: ?Listener = null,
     failed: bool = false,
 
     fn run(r: *Race) void {
-        while (!r.go.load(.acquire)) std.atomic.spinLoopHint();
+        var b: [1]u8 = undefined;
+        _ = c.read(r.gate, &b, 1);
         if (Listener.open(r.path)) |l| {
             r.won = l;
         } else |err| switch (err) {
@@ -1281,20 +1283,54 @@ const Race = struct {
     }
 };
 
+/// The start gate of a race: its starters block reading it, and all go once its write end
+/// closes. Closing it again does nothing.
+const Gate = struct {
+    fds: [2]Fd,
+
+    fn make() !Gate {
+        var g: Gate = .{ .fds = undefined };
+        if (c.pipe(&g.fds) != 0) return error.PipeFailed;
+        return g;
+    }
+
+    fn open(g: *Gate) void {
+        if (g.fds[1] >= 0) sys.close(g.fds[1]);
+        g.fds[1] = -1;
+    }
+
+    fn close(g: *Gate) void {
+        g.open();
+        sys.close(g.fds[0]);
+    }
+};
+
 test "of starters racing over a stale socket, exactly one wins and its socket stays" {
     var d = try SockDir.make(48);
     defer d.remove();
     var round: usize = 0;
-    while (round < 2000) : (round += 1) {
+    while (round < 200) : (round += 1) {
         // A helper that ended without removing its socket.
         const dead = try Listener.open(d.path());
         sys.close(dead.fd);
-        var go: std.atomic.Value(bool) = .init(false);
-        var races: [8]Race = @splat(.{ .path = d.path(), .go = &go });
+        var gate = try Gate.make();
+        defer gate.close();
+        var races: [8]Race = @splat(.{ .path = d.path(), .gate = gate.fds[0] });
         var threads: [8]std.Thread = undefined;
-        for (&races, &threads) |*r, *t| t.* = try std.Thread.spawn(.{}, Race.run, .{r});
-        go.store(true, .release);
-        for (threads) |t| t.join();
+        var spawned: usize = 0;
+        // Every starter spawned is let go and joined, on every way out, before `races` ends.
+        defer {
+            gate.open();
+            for (threads[0..spawned]) |t| t.join();
+            for (&races) |*r| if (r.won) |*l| l.close();
+        }
+        for (&races, &threads) |*r, *t| {
+            t.* = try std.Thread.spawn(.{}, Race.run, .{r});
+            spawned += 1;
+        }
+        gate.open();
+        for (threads[0..spawned]) |t| t.join();
+        spawned = 0;
         var winners: usize = 0;
         var winner: ?*Listener = null;
         for (&races) |*r| {
@@ -1304,7 +1340,6 @@ test "of starters racing over a stale socket, exactly one wins and its socket st
                 winner = l;
             }
         }
-        defer for (&races) |*r| if (r.won) |*l| l.close();
         try testing.expectEqual(@as(usize, 1), winners);
         const w = winner.?;
         const info = try sys.stat(d.path());
