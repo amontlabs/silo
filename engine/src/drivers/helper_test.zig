@@ -256,6 +256,8 @@ const Fake = struct {
     quit: std.atomic.Value(bool) = .init(false),
     accept_thread: ?std.Thread = null,
     conns: [32]?std.Thread = @splat(null),
+    /// Set by a connection's thread as it ends: its place is taken again once joined.
+    ended: [32]std.atomic.Value(bool) = @splat(.init(false)),
     events: [4]?sys.Fd = @splat(null),
     /// Failures the helper met on its own side: a test that sees one is not about the driver.
     troubles: u64 = 0,
@@ -267,6 +269,10 @@ const Fake = struct {
     wipe_reply: control.Reply = .ok,
     pause_reply: control.Reply = .ok,
     fork_reply: control.Reply = .ok,
+    /// Whether it hands the engine its lifeline, once per run, keeping the read end as
+    /// gvproxy's guard does.
+    gives_lifeline: bool = true,
+    line_read: ?sys.Fd = null,
 
     // What the helper was asked.
     counts: std.EnumArray(CommandTag, usize) = .initFill(0),
@@ -355,6 +361,8 @@ const Fake = struct {
             t.* = null;
         };
         f.goDown();
+        if (f.line_read) |fd| sys.close(fd);
+        f.line_read = null;
     }
 
     /// Sends `r` on every connection that pinged, as a helper tells what it saw.
@@ -389,9 +397,14 @@ const Fake = struct {
             }
             f.mutex.unlock();
             if (conn) |fd| {
-                const placed = for (&f.conns) |*t| {
-                    if (t.* != null) continue;
-                    t.* = std.Thread.spawn(.{}, serve, .{ f, fd }) catch null;
+                const placed = for (&f.conns, &f.ended, 0..) |*t, *done, i| {
+                    if (t.*) |th| {
+                        if (!done.load(.acquire)) continue;
+                        th.join();
+                        t.* = null;
+                    }
+                    done.store(false, .release);
+                    t.* = std.Thread.spawn(.{}, serveAt, .{ f, fd, i }) catch null;
                     break t.* != null;
                 } else false;
                 if (!placed) sys.close(fd);
@@ -409,6 +422,11 @@ const Fake = struct {
         var want_buf: [40]u8 = undefined;
         const want = std.fmt.bufPrint(&want_buf, "--generation {d} ", .{generation}) catch return false;
         return holds(text, want);
+    }
+
+    fn serveAt(f: *Fake, fd: sys.Fd, i: usize) void {
+        defer f.ended[i].store(true, .release);
+        f.serve(fd);
     }
 
     fn serve(f: *Fake, fd: sys.Fd) void {
@@ -435,6 +453,11 @@ const Fake = struct {
             len += n;
             while (std.mem.indexOfScalar(u8, buf[0..len], '\n')) |nl| {
                 const cmd = control_json.parse(control.Command, buf[0..nl], scratch) catch return;
+                switch (cmd) {
+                    // Answered with a descriptor, which ends the connection.
+                    .lifeline => return f.giveLifeline(fd),
+                    else => {},
+                }
                 const ends = f.handle(fd, cmd);
                 std.mem.copyForwards(u8, buf[0 .. len - nl - 1], buf[nl + 1 .. len]);
                 len -= nl + 1;
@@ -444,6 +467,46 @@ const Fake = struct {
                 }
             }
         }
+    }
+
+    /// Hands the write end of a new lifeline over `fd`, or refuses with one byte.
+    fn giveLifeline(f: *Fake, fd: sys.Fd) void {
+        f.mutex.lock();
+        defer f.mutex.unlock();
+        f.counts.getPtr(.lifeline).* += 1;
+        if (!f.gives_lifeline or f.line_read != null) {
+            socket.sendAll(fd, "x") catch |err| switch (err) {
+                error.SendFailed => f.troubles += 1,
+            };
+            return;
+        }
+        var pipe: [2]sys.Fd = undefined;
+        if (c.pipe(&pipe) != 0) {
+            f.troubles += 1;
+            return;
+        }
+        // The helper keeps no copy of the write end once it is sent.
+        defer sys.close(pipe[1]);
+        control.sendFd(fd, pipe[1]) catch |err| switch (err) {
+            error.SendFailed => {
+                f.troubles += 1;
+                sys.close(pipe[0]);
+                return;
+            },
+        };
+        f.line_read = pipe[0];
+    }
+
+    /// Whether the engine closed the lifeline it took: its read end sees the end.
+    fn lineEnded(f: *Fake, wait_ms: i32) bool {
+        f.mutex.lock();
+        const fd = f.line_read;
+        f.mutex.unlock();
+        const read_end = fd orelse return false;
+        const ready = socket.pollReadable(read_end, wait_ms) catch return false;
+        if (!ready) return false;
+        var b: [1]u8 = undefined;
+        return c.read(read_end, &b, 1) == 0;
     }
 
     fn forgetEvents(f: *Fake, fd: sys.Fd) void {
@@ -509,7 +572,7 @@ const Fake = struct {
                 f.fork_dir_len = k.dest_dir.len;
             },
             .pause => r = f.pause_reply,
-            .@"resume", .restore, .connect, .stop => {},
+            .@"resume", .restore, .connect, .stop, .lifeline => {},
         }
         var out: [1024]u8 = undefined;
         const line = control_json.writeLine(&out, r) catch |err| switch (err) {
@@ -524,7 +587,7 @@ const Fake = struct {
         return switch (cmd) {
             .stop => true,
             .ping, .status, .apply_policy, .attach_secret, .detach_secret, .wipe_secret, .checkpoint => false,
-            .open_port, .close_port, .pause, .@"resume", .restore, .fork, .connect => false,
+            .open_port, .close_port, .pause, .@"resume", .restore, .fork, .connect, .lifeline => false,
         };
     }
 
@@ -1205,6 +1268,22 @@ test "on a Mac: a launchd helper's job is written and bootstrapped through launc
     const log = try readAll(log_path);
     defer testing.allocator.free(log);
     try testing.expect(holds(log, "bootstrap gui/"));
+    // The start took the helper's lifeline before it was done.
+    try testing.expectEqual(@as(usize, 1), f.asked(.lifeline));
+    try testing.expect(!f.lineEnded(50));
+    // A narrowing the helper fails: the engine closes the lifeline, so gvproxy's guard sees its
+    // end (GvKill), and the helper is neither killed nor stopped.
+    f.apply_reply = .{ .err = .{ .code = .failed } };
+    try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
+    try testing.expect(f.lineEnded(1000));
+    try testing.expect(f.isUp());
+    try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+    {
+        const calls = try readAll(log_path);
+        defer testing.allocator.free(calls);
+        try testing.expect(!holds(calls, "kill"));
+    }
+    f.apply_reply = .ok;
     // Stopped: the job is unloaded once the lock is free.
     try testing.expectEqual(ok, try b.run(.{ .stop_computer = .{ .computer = cid(1) } }));
     const after = try readAll(log_path);
@@ -1251,5 +1330,33 @@ test "on a Mac: a restore of a paused computer whose new helper does not pause s
     const l = try b.leaseOf(1);
     try testing.expect(!l.run);
     try testing.expectEqual(@as(u64, 90), l.disk);
+    try testing.expect(b.driver.watching(1) == null);
+}
+
+test "on a Mac: a launchd helper that gives no lifeline is not started: the engine could not end its gvproxy" {
+    if (!sys.is_darwin) return error.SkipZigTest;
+    var b: Bench = undefined;
+    try b.make(.{ .launch_mode = .launchd });
+    defer b.deinit();
+    var script_buf: sys.PathBuf = undefined;
+    const script = try b.tmp.sub(&script_buf, "launchctl");
+    var text_buf: [512]u8 = undefined;
+    const text = try std.fmt.bufPrint(&text_buf, "#!/bin/sh\necho \"$@\" >> {s}/launchctl.log\nexit 0\n", .{b.tmp.path()});
+    try sys.writeFileAtomic(b.tmp.path(), "launchctl", text);
+    try sys.chmod(script, 0o700);
+    b.driver.config.launchctl_path = script;
+    try b.setUp(1, "main", .open);
+    b.computerRow(0).state = .starting;
+    var log_buf: sys.PathBuf = undefined;
+    const log_path = try b.tmp.sub(&log_buf, "launchctl.log");
+    var f: Fake = .{ .data = b.tmp.path(), .id = 1, .relaunch = true, .needs = log_path, .gives_lifeline = false };
+    try f.loop();
+    defer f.stop();
+    try testing.expectEqual(failed, try b.run(.{ .start_computer = .{ .computer = cid(1), .helper_gen = 1, .policy_epoch = 1 } }));
+    try testing.expect(f.asked(.lifeline) >= 1);
+    try testing.expect(!f.isUp());
+    const l = try b.leaseOf(1);
+    try testing.expect(!l.run);
+    try testing.expect(l.fence_effect != 0);
     try testing.expect(b.driver.watching(1) == null);
 }

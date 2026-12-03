@@ -176,8 +176,11 @@ const Watched = struct {
     generation: u32 = 0,
     /// The helper's process, when this driver spawned it and has not reaped it.
     pid: ?c.pid_t = null,
-    /// The write end of the helper's lifeline: once closed, gvproxy ends (`GvKill`).
+    /// The write end of the helper's lifeline: once closed, gvproxy ends (`GvKill`). The engine
+    /// makes it for a helper it spawns, and takes it from a launchd helper over its socket.
     lifeline: ?sys.Fd = null,
+    /// Whether the monitor asked the helper of this generation for its lifeline: once.
+    lifeline_asked: bool = false,
     /// The monitor's connection, opened with `ping`, and what it read of a line so far.
     fd: ?sys.Fd = null,
     len: usize = 0,
@@ -222,6 +225,8 @@ pub const HelperDriver = struct {
     names_seq: u64 = 0,
 
     watch_mutex: sys.Mutex = .{},
+    /// Held while a lifeline is claimed; taken before `watch_mutex`, never after it.
+    lifeline_mutex: sys.Mutex = .{},
     watched: [watch_max]Watched = @splat(.{}),
     lines: [watch_max][line_max]u8 = undefined,
     scratch: [4 * line_max]u8 align(control_json.scratch_align) = undefined,
@@ -778,6 +783,18 @@ pub const HelperDriver = struct {
         }
         // The helper booted: from here on it is watched, whatever comes of the rest.
         self.watch(id, gen, pid, lifeline);
+        // A launchd helper hands its lifeline over before the start is done: a narrowing relies
+        // on the engine holding it. One that gives none is not started.
+        switch (self.config.launch_mode) {
+            .direct => {},
+            .launchd => if (!self.ensureLifeline(id, gen)) {
+                const still: ?c.pid_t = switch (try self.stopHelper(client, id)) {
+                    .stopped => null,
+                    .still_running => pid,
+                };
+                return self.giveUp(dir, l, effect, still);
+            },
+        }
         // Every secret attached is handed to it before the start is done.
         for (job.snap.secrets) |*s| {
             if (s.missing) continue;
@@ -1463,7 +1480,49 @@ pub const HelperDriver = struct {
         }
     }
 
-    /// Ends the computer's gvproxy: its lifeline is closed (`GvKill`).
+    /// Whether the engine holds the lifeline of helper `gen` of computer `id`, which it watches,
+    /// taking it from the helper when it does not yet. A helper gives its lifeline once, so
+    /// claims take turns: the start and the monitor never both ask.
+    fn ensureLifeline(self: *HelperDriver, id: u64, gen: u32) bool {
+        self.lifeline_mutex.lock();
+        defer self.lifeline_mutex.unlock();
+        const held = self.lifelineOf(id, gen) orelse return false;
+        if (held) return true;
+        const line = self.claimLifeline(id) orelse return false;
+        self.watch_mutex.lock();
+        defer self.watch_mutex.unlock();
+        for (&self.watched) |*w| if (w.used and w.computer == id and w.generation == gen and w.lifeline == null) {
+            w.lifeline = line;
+            return true;
+        };
+        // Let go of meanwhile: the line goes with the helper it was of.
+        sys.close(line);
+        return false;
+    }
+
+    /// Whether the watched helper `gen` of computer `id` has its lifeline held; null when no such
+    /// helper is watched.
+    fn lifelineOf(self: *HelperDriver, id: u64, gen: u32) ?bool {
+        self.watch_mutex.lock();
+        defer self.watch_mutex.unlock();
+        for (&self.watched) |*w| if (w.used and w.computer == id and w.generation == gen) return w.lifeline != null;
+        return null;
+    }
+
+    /// Takes the write end of the lifeline from computer `id`'s helper; null when it gives none.
+    fn claimLifeline(self: *HelperDriver, id: u64) ?sys.Fd {
+        var buf: [socket.path_len_max + 1]u8 = undefined;
+        const path = control.socketPath(&buf, self.config.data_dir, id) catch return null;
+        const line = control.takeLifeline(path, sys.geteuid(), self.config.cmd_timeout_ms) catch |err| switch (err) {
+            error.Unreachable, error.WrongPeer, error.RecvFailed, error.Refused => return null,
+        };
+        // Held only by the engine: no program it starts later inherits it.
+        _ = c.fcntl(line, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+        return line;
+    }
+
+    /// Ends the computer's gvproxy: its lifeline is closed (`GvKill`), in either launch mode,
+    /// and never the helper.
     fn cutLifeline(self: *HelperDriver, id: u64) void {
         self.watch_mutex.lock();
         defer self.watch_mutex.unlock();
@@ -1496,6 +1555,7 @@ pub const HelperDriver = struct {
                     if (w.lifeline) |fd| sys.close(fd);
                     w.lifeline = null;
                     w.generation = gen;
+                    w.lifeline_asked = false;
                 }
                 // The same helper watched again keeps its lifeline unless it is given a new one.
                 if (lifeline) |new| {
@@ -1531,7 +1591,7 @@ pub const HelperDriver = struct {
 
     /// Who a place of `watched` held when the monitor looked, to act on it with the lock let go
     /// and check, once it is taken again, that the place still holds that helper.
-    const Seen = struct { at: usize, computer: u64, generation: u32 };
+    const Seen = struct { at: usize, computer: u64, generation: u32, claim: bool };
 
     fn monitorMain(self: *HelperDriver) void {
         var fds: [watch_max]socket.PollFd = undefined;
@@ -1545,7 +1605,14 @@ pub const HelperDriver = struct {
             self.watch_mutex.lock();
             for (&self.watched, 0..) |*w, i| {
                 if (!w.used) continue;
-                places[m] = .{ .at = i, .computer = w.computer, .generation = w.generation };
+                // A launchd helper the engine did not start in this run, after its restart, is
+                // asked for its lifeline once.
+                const claim = switch (self.config.launch_mode) {
+                    .direct => false,
+                    .launchd => w.lifeline == null and !w.lifeline_asked,
+                };
+                if (claim) w.lifeline_asked = true;
+                places[m] = .{ .at = i, .computer = w.computer, .generation = w.generation, .claim = claim };
                 connected[m] = if (w.fd) |fd| fd else null;
                 m += 1;
             }
@@ -1556,6 +1623,9 @@ pub const HelperDriver = struct {
                 conn.* = if (conn.* == null) self.connectTo(p.computer) else null;
             }
             for (places[0..m], lives[0..m]) |p, *l| l.* = self.life(p.computer);
+            for (places[0..m]) |p| if (p.claim) {
+                _ = self.ensureLifeline(p.computer, p.generation);
+            };
 
             var n: usize = 0;
             self.watch_mutex.lock();
@@ -1567,6 +1637,7 @@ pub const HelperDriver = struct {
                     w.len = 0;
                 } else sys.close(fresh);
             }
+
             for (&self.watched, 0..) |*w, i| {
                 const fd = if (w.used) w.fd orelse continue else continue;
                 fds[n] = .{ .fd = fd, .events = socket.poll_in, .revents = 0 };
