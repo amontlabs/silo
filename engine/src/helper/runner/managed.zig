@@ -174,6 +174,11 @@ pub const Runner = struct {
     /// The secrets attached: the lease the vault holds values for.
     attached: lease.Lease,
     secrets: [lease.secrets_max]Secret = @splat(.{}),
+    /// The ids of the secrets in the boundary's configuration in force: those the helper holds,
+    /// and one whose attach the boundary put in force without the helper acknowledging it (a
+    /// timeout), which a detach must still take out.
+    boundary_ids: [lease.secrets_max]u64 = @splat(0),
+    boundary_count: usize = 0,
 
     // The machine.
     vm: ?krun.Vm = null,
@@ -535,11 +540,13 @@ pub const Runner = struct {
         r.net.sweep();
         if (!r.net.gvproxyEnded()) return;
         if (r.net.lingering() > 0) return;
-        const now = lease.read(r.dir()) catch lease.Lease{ .computer = r.opts.computer, .policy = r.helper.applied };
+        // A lease that cannot be read restarts gvproxy with the policy in force at the boundary,
+        // never one wider than what the boundary enforces.
+        const now = lease.read(r.dir()) catch lease.Lease{ .computer = r.opts.computer, .policy = r.net.in_force };
         const newer = lease.newer(&r.helper.applied, &now.policy).*;
         if (newer.epoch > r.helper.applied.epoch) {
             var list: [lease.secrets_max]net_mod.Secret = undefined;
-            r.net.applyBoundary(&newer, r.secretList(&list, null, null)) catch return;
+            r.applyBoundary(&newer, r.secretList(&list, null, null)) catch return;
             _ = r.helper.apply(&newer);
         }
         r.net.startGvproxy(&r.helper.applied, &now.policy);
@@ -714,7 +721,7 @@ pub const Runner = struct {
         // The boundary first: every connection the policy no longer allows is cut before the
         // helper says it applies it (ConnsCut). Until then the helper applies the one before.
         var list: [lease.secrets_max]net_mod.Secret = undefined;
-        r.net.applyBoundary(&p, r.secretList(&list, null, null)) catch |err| return r.boundaryFailed(err);
+        r.applyBoundary(&p, r.secretList(&list, null, null)) catch |err| return r.boundaryFailed(err);
         var gv_applied = r.helper.applied;
         _ = r.helper.apply(&p);
         r.net.applyGvproxy(&gv_applied, &p) catch {
@@ -747,7 +754,31 @@ pub const Runner = struct {
     /// Tells the boundary the secrets of `list` under the policy in force there now.
     fn applySecrets(r: *Runner, list: []const net_mod.Secret) net_mod.Net.ApplyError!void {
         const in_force = r.net.in_force;
-        return r.net.applyBoundary(&in_force, list);
+        return r.applyBoundary(&in_force, list);
+    }
+
+    /// Tells the boundary `policy` and `list`, and notes which secrets its configuration in force
+    /// holds: `list`'s, once applied or in force with its cut connections still leaving.
+    fn applyBoundary(r: *Runner, policy: *const lease.Policy, list: []const net_mod.Secret) net_mod.Net.ApplyError!void {
+        r.net.applyBoundary(policy, list) catch |err| {
+            switch (err) {
+                error.TimedOut => r.noteBoundary(list),
+                error.OutOfMemory, error.Refused, error.Failed => {},
+            }
+            return err;
+        };
+        r.noteBoundary(list);
+    }
+
+    fn noteBoundary(r: *Runner, list: []const net_mod.Secret) void {
+        for (list, 0..) |sec, i| r.boundary_ids[i] = sec.id;
+        for (r.boundary_ids[list.len..]) |*id| id.* = 0;
+        r.boundary_count = list.len;
+    }
+
+    /// Whether the boundary's configuration in force holds secret `id`.
+    fn boundaryHolds(r: *const Runner, id: u64) bool {
+        return std.mem.indexOfScalar(u64, r.boundary_ids[0..r.boundary_count], id) != null;
     }
 
     fn findSecret(r: *Runner, id: u64) ?*Secret {
@@ -828,7 +859,7 @@ pub const Runner = struct {
     /// held its value, and only then does the helper wipe it. Until the boundary has, the helper
     /// keeps it, so a retry detaches it again rather than answer a detach never done.
     fn detachSecret(r: *Runner, id: u64) control.Reply {
-        if (r.findSecret(id) == null) return .ok;
+        if (r.findSecret(id) == null and !r.boundaryHolds(id)) return .ok;
         var list: [lease.secrets_max]net_mod.Secret = undefined;
         r.applySecrets(r.secretList(&list, id, null)) catch |err| return r.boundaryFailed(err);
         _ = r.forget(id);

@@ -22,6 +22,8 @@ pub const Fd = sys.Fd;
 
 /// Connections served at once.
 pub const conns_max = 16;
+/// How long one write to a monitor may wait before the monitor is ended.
+pub const monitor_send_ms = 200;
 
 /// What answers the commands of a connection.
 pub const Target = struct {
@@ -68,7 +70,14 @@ pub const Conn = struct {
     fn replied(ctx: *anyopaque, cmd: *const control.Command) void {
         const conn: *Conn = @ptrCast(@alignCast(ctx));
         switch (cmd.*) {
-            .ping => conn.monitor.store(true, .release),
+            .ping => {
+                // A write to a monitor waits at most this long. macOS lets a send to a Unix
+                // socket whose peer stopped reading wait in spite of MSG_DONTWAIT: the bound is
+                // what keeps an event from holding up the server.
+                const tv: c.timeval = .{ .sec = 0, .usec = monitor_send_ms * 1000 };
+                _ = c.setsockopt(conn.fd, c.SOL.SOCKET, c.SO.SNDTIMEO, &tv, @sizeOf(c.timeval));
+                conn.monitor.store(true, .release);
+            },
             else => {},
         }
     }
@@ -155,7 +164,13 @@ pub const Server = struct {
         for (s.slots) |slot| {
             const conn = slot orelse continue;
             if (!conn.monitor.load(.acquire) or conn.done.load(.acquire)) continue;
-            conn.write_mutex.lock();
+            // A reply being written to the monitor is waited for, briefly: it is bounded by the
+            // monitor's own send time. One that does not end in that time, or a monitor that does
+            // not read, is ended rather than waited on: no event ever holds up the server.
+            if (!lockWithin(&conn.write_mutex, monitor_send_ms + 100)) {
+                _ = c.shutdown(conn.fd, 2);
+                continue;
+            }
             defer conn.write_mutex.unlock();
             if (!sendNow(conn.fd, line)) _ = c.shutdown(conn.fd, 2);
         }
@@ -242,10 +257,21 @@ pub const Server = struct {
     }
 };
 
-/// Writes `bytes` whole without waiting; false when the peer cannot take them now or left.
+/// Takes `m` within `ms`; false when another thread held it all that time.
+fn lockWithin(m: *sys.Mutex, ms: u32) bool {
+    var waited: u32 = 0;
+    while (!m.tryLock()) {
+        if (waited >= ms) return false;
+        sys.sleepMs(1);
+        waited += 1;
+    }
+    return true;
+}
+
+/// Writes `bytes` whole without waiting; false when the peer cannot take them now, all of
+/// them, or left. A line cut short is never finished: the caller ends the connection.
 fn sendNow(fd: Fd, bytes: []const u8) bool {
     var done: usize = 0;
-    var spins: u32 = 0;
     while (done < bytes.len) {
         const n = c.send(fd, bytes[done..].ptr, bytes.len - done, c.MSG.DONTWAIT | nosignal);
         if (n > 0) {
@@ -254,12 +280,6 @@ fn sendNow(fd: Fd, bytes: []const u8) bool {
         }
         switch (c.errno(n)) {
             .INTR => continue,
-            // A line already begun is finished, briefly, so the peer never reads half of one.
-            .AGAIN => {
-                if (done == 0 or spins >= 100) return false;
-                spins += 1;
-                sys.sleepMs(1);
-            },
             else => return false,
         }
     }

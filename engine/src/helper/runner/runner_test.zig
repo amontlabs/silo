@@ -12,6 +12,7 @@ const signin = @import("signin");
 const managed = @import("managed.zig");
 const prep = @import("prep.zig");
 const serve = @import("serve.zig");
+const signin_mod = @import("managed_signin.zig");
 
 const c = std.c;
 const sys = io.sys;
@@ -589,6 +590,10 @@ fn readBlock(path: [:0]const u8, block: u64, out: *[storage.ext4.block_size]u8) 
 fn monitor(r: *managed.Runner) !*control.Client {
     const cl = try client(r);
     errdefer closeClient(cl);
+    try cl.send(.ping);
+    try expectOk(try cl.next());
+    // A connection is a monitor once its ping's answer is sent, a moment after the peer may
+    // read it: the answer to a second ping, from the same thread, comes after that moment.
     try cl.send(.ping);
     try expectOk(try cl.next());
     return cl;
@@ -1191,4 +1196,112 @@ test "the lifeline the engine gave at launch ends gvproxy, and the next one is t
     try testing.expect(r.requestStop());
     r.deinit();
     try lib.close();
+}
+
+test "a secret whose attach timed out is held at the boundary, and a detach of it takes it out there" {
+    var w = try World.make(1, try limited(1, &.{"api.anthropic.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    run.r.net.test_fault = error.TimedOut;
+    run.r.net.test_faults = 1;
+    try expectErr(.failed, try ask(run.r, .{ .attach_secret = .{ .id = 8, .hosts = &.{"api.anthropic.com"}, .value = "value-eight-0123456789" } }));
+    // In force at the boundary, not acknowledged: the helper never took it.
+    try testing.expect(heldValue(run.r, 8) == null);
+    try testing.expectEqualStrings("value-eight-0123456789", boundaryValue(run.r, "silo-secret-0000000000000008").?);
+    // The engine detaches it: the boundary lets go of the value before the answer.
+    try expectOk(try ask(run.r, .{ .detach_secret = .{ .id = 8 } }));
+    try testing.expect(boundaryValue(run.r, "silo-secret-0000000000000008") == null);
+    // Once it is out, a detach again has nothing to do.
+    try expectOk(try ask(run.r, .{ .wipe_secret = .{ .id = 8 } }));
+    try run.stop();
+}
+
+/// A server on a socket of `dir`, answering every command ok.
+const Plain = struct {
+    fn command(_: *anyopaque, _: *serve.Conn, _: *const control.Command) control.Reply {
+        return .ok;
+    }
+    fn connect(_: *anyopaque, _: u16) ?sys.Fd {
+        return null;
+    }
+};
+
+fn elapsedMs(since: u64) u64 {
+    const now = sys.tryAwakeNs() catch return std.math.maxInt(u64);
+    return (now - since) / std.time.ns_per_ms;
+}
+
+test "a monitor that does not read, or whose reply is still being written, never holds up an event or the server's stop" {
+    const dir = try daemon.lock.TestDir.make();
+    defer removeTree(dir.path());
+    var ctx: u8 = 0;
+    var b: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&b, "{s}/m.sock", .{dir.path()});
+    var s: serve.Server = .{
+        .gpa = gpa,
+        .listener = try control.Listener.open(path),
+        .target = .{ .ctx = &ctx, .command_fn = Plain.command, .connect_fn = Plain.connect },
+        .uid = sys.geteuid(),
+    };
+    try s.start();
+    const stalled = try gpa.create(control.Client);
+    defer gpa.destroy(stalled);
+    try stalled.open(path, sys.geteuid(), 5000);
+    try stalled.send(.ping);
+    try expectOk(try stalled.next());
+    // It reads nothing more: events fill its socket until the helper can write no more.
+    var url: [4000]u8 = undefined;
+    @memcpy(url[0..20], "https://example.com/");
+    @memset(url[20..], 'a');
+    const t0 = try sys.tryAwakeNs();
+    for (0..2000) |_| s.push(.{ .link_requested = .{ .url = &url } });
+    try testing.expect(elapsedMs(t0) < 2000);
+    // A second monitor whose own reply holds its connection: the event does not wait for it.
+    const busy = try gpa.create(control.Client);
+    defer gpa.destroy(busy);
+    try busy.open(path, sys.geteuid(), 5000);
+    try busy.send(.ping);
+    try expectOk(try busy.next());
+    const held = blk: {
+        s.mutex.lock();
+        defer s.mutex.unlock();
+        for (s.slots) |slot| {
+            const conn = slot orelse continue;
+            if (conn.monitor.load(.acquire) and !conn.done.load(.acquire) and conn.write_mutex.tryLock()) break :blk conn;
+        }
+        return error.TestUnexpectedResult;
+    };
+    const t1 = try sys.tryAwakeNs();
+    s.push(.{ .port_finished = .{ .port_id = 1 } });
+    try testing.expect(elapsedMs(t1) < 1000);
+    held.write_mutex.unlock();
+    // Both were ended rather than waited on, and the server stops at once.
+    try testing.expectError(error.Closed, busy.next());
+    const t2 = try sys.tryAwakeNs();
+    s.stop();
+    try testing.expect(elapsedMs(t2) < 2000);
+    stalled.close();
+    busy.close();
+}
+
+test "a callback port opened after the ports closed is refused, and holds nothing" {
+    const dir = try daemon.lock.TestDir.make();
+    defer removeTree(dir.path());
+    var server: serve.Server = undefined;
+    var ports: signin_mod.Ports = undefined;
+    try ports.init(gpa, &server, dir.path());
+    ports.closeAll();
+    var rnd: [2]u8 = undefined;
+    try sys.randomBytes(&rnd);
+    const port: u16 = 40000 + std.mem.readInt(u16, &rnd, .little) % 20000;
+    var link_buf: [256]u8 = undefined;
+    const link = try std.fmt.bufPrint(&link_buf, "https://example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A{d}%2Fcallback&state=abc", .{port});
+    try testing.expectError(error.Closed, ports.open(3, link));
+    try testing.expect(!ports.isOpen(3));
+    // The port was never bound: another program may take it.
+    const fd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    defer sys.close(fd);
+    var addr: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    try testing.expectEqual(@as(c_int, 0), c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
 }

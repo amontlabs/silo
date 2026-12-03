@@ -195,6 +195,8 @@ pub const Ports = struct {
     callback_len: usize = 0,
     mutex: sys.Mutex = .{},
     slots: [ports_max]?*Port = @splat(null),
+    /// `closeAll` began: no port opens any more, so none outlives the ports.
+    closed: bool = false,
 
     pub fn init(p: *Ports, gpa: std.mem.Allocator, server: *serve.Server, dir: []const u8) error{NameTooLong}!void {
         p.* = .{ .gpa = gpa, .server = server };
@@ -206,7 +208,7 @@ pub const Ports = struct {
         return p.callback_buf[0..p.callback_len];
     }
 
-    pub const OpenError = error{ BadLink, BadId, InUse, Full, OpenFailed, OutOfMemory, ThreadFailed };
+    pub const OpenError = error{ BadLink, BadId, InUse, Full, OpenFailed, OutOfMemory, ThreadFailed, Closed };
 
     /// Opens the callback port `link_text`'s `redirect_uri` names, as port `id`.
     pub fn open(p: *Ports, id: u64, link_text: []const u8) OpenError!void {
@@ -214,6 +216,7 @@ pub const Ports = struct {
         const id32 = std.math.cast(u32, id) orelse return error.BadId;
         p.mutex.lock();
         defer p.mutex.unlock();
+        if (p.closed) return error.Closed;
         var free: ?usize = null;
         for (p.slots, 0..) |slot, i| {
             const s = slot orelse {
@@ -271,8 +274,11 @@ pub const Ports = struct {
         return false;
     }
 
-    /// Closes every port.
+    /// Closes every port, and refuses every open from now on.
     pub fn closeAll(p: *Ports) void {
+        p.mutex.lock();
+        p.closed = true;
+        p.mutex.unlock();
         for (0..ports_max) |i| {
             const port = blk: {
                 p.mutex.lock();

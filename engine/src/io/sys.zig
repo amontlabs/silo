@@ -756,6 +756,15 @@ pub const Mutex = struct {
             else => @panic("pthread_mutex_unlock"),
         }
     }
+
+    /// Takes the lock when it is free: false, at once, when another thread holds it.
+    pub fn tryLock(m: *Mutex) bool {
+        return switch (c.pthread_mutex_trylock(&m.inner)) {
+            .SUCCESS => true,
+            .BUSY => false,
+            else => @panic("pthread_mutex_trylock"),
+        };
+    }
 };
 
 /// A wait between threads, under a `Mutex`: `wait` lets the mutex go while it waits and takes it
