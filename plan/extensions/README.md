@@ -7,8 +7,9 @@ Extensions: rules, a computer, or both, that someone made and you add to Silo.
 To let people look at a lot of agent work in their own way, and hold what they choose at the
 boundary, beyond the rules they set themselves. Proposed in `mechanism-or-use`, still to decide:
 Silo's core holds no view on what is good or bad, and a use that does is an extension. Some ship
-with Silo, and people write their own. What an extension executes can never grant or
-destroy anything, and the rules it adds are shown before they are switched on.
+with Silo, and people write their own. An extension runs whatever it is coded for inside its own
+computer, while no Silo tool it can use grants access or destroys state, and any rules it adds are
+shown before they are switched on.
 
 ## Why it is so
 
