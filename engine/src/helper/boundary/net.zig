@@ -377,8 +377,9 @@ pub const Datagram = struct { n: usize, from: Address };
 
 /// `recvFrom`, ended by `cancel` as `waitOr` is.
 pub fn recvFromOr(fd: Fd, buf: []u8, timeout_ms: i32, cancel: Fd) Error!Datagram {
+    const deadline = deadlineIn(timeout_ms);
     while (true) {
-        try waitOr(fd, true, timeout_ms, cancel);
+        try waitUntil(fd, true, deadline, cancel);
         var storage = std.mem.zeroes(c.sockaddr.storage);
         var len: c.socklen_t = @sizeOf(c.sockaddr.storage);
         const rc = c.recvfrom(fd, buf.ptr, buf.len, 0, @ptrCast(&storage), &len);
@@ -421,8 +422,10 @@ pub const UnixListener = struct {
         defer net_close(l.fd);
         var z: [unix_path_max + 1]u8 = undefined;
         if (path.len > unix_path_max) return;
+        // Without the lock, removing the path could remove a newer server's socket: left.
         const lock = lockDirOf(path);
-        defer if (lock >= 0) net_close(lock);
+        if (lock < 0) return;
+        defer net_close(lock);
         @memcpy(z[0..path.len], path);
         z[path.len] = 0;
         const pz: [*:0]const u8 = @ptrCast(&z);
@@ -496,6 +499,9 @@ pub fn listenUnix(path: []const u8) UnixListenError!UnixListener {
     const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
     if (fd < 0) return error.ListenFailed;
     errdefer close(fd);
+    // Not blocking: a connection that goes away between `poll` and `accept` makes `accept` fail
+    // at once rather than wait for the next.
+    setNonBlocking(fd);
     if (c.bind(fd, @ptrCast(&temp_sa), @sizeOf(c.sockaddr.un)) != 0) return error.ListenFailed;
     errdefer _ = c.unlink(temp_z);
     if (c.chmod(temp_z, 0o600) != 0) return error.ListenFailed;
@@ -507,8 +513,16 @@ pub fn listenUnix(path: []const u8) UnixListenError!UnixListener {
         if (lock < 0) return error.ListenFailed;
         defer close(lock);
         try publish(&sa, path_z, temp_z);
+        // The socket is at `path` now, and at its own path still. Nothing else knows that one:
+        // gone already is fine; still there, the listener is not started, and `path` is put back.
+        if (c.unlink(temp_z) != 0) switch (c.errno(-1)) {
+            .NOENT => {},
+            else => {
+                _ = c.unlink(path_z);
+                return error.ListenFailed;
+            },
+        };
     }
-    _ = c.unlink(temp_z);
     return .{ .fd = fd, .dev = st.dev, .ino = st.ino };
 }
 
@@ -538,9 +552,13 @@ fn checkFree(sa: *const c.sockaddr.un, path_z: [*:0]const u8) UnixListenError!vo
     const probe = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
     if (probe < 0) return error.ListenFailed;
     defer close(probe);
+    // Not blocking, so a server too busy to take it cannot hold the directory's lock: busy is
+    // taken as live.
+    setNonBlocking(probe);
     if (c.connect(probe, @ptrCast(sa), @sizeOf(c.sockaddr.un)) == 0) return error.InUse;
     switch (c.errno(-1)) {
         .NOENT => return,
+        .AGAIN, .INPROGRESS => return error.InUse,
         .CONNREFUSED => {},
         .NOTSOCK => return error.NotASocket,
         else => return error.ListenFailed,
@@ -646,12 +664,32 @@ pub fn wait(fd: Fd, for_read: bool, timeout_ms: i32) Error!void {
 /// whose write end the server closes when it stops, so every wait of every connection it serves
 /// ends at once, whatever it waits for. -1 for none (`poll` skips it).
 pub fn waitOr(fd: Fd, for_read: bool, timeout_ms: i32, cancel: Fd) Error!void {
+    return waitUntil(fd, for_read, deadlineIn(timeout_ms), cancel);
+}
+
+/// The monotonic deadline `timeout_ms` from now; a negative limit is none.
+pub fn deadlineIn(timeout_ms: i32) i64 {
+    if (timeout_ms < 0) return std.math.maxInt(i64);
+    return monotonicMs() + timeout_ms;
+}
+
+/// What `poll` is given for `deadline`: the milliseconds left, read again at every call, so that
+/// neither an interrupted wait nor progress made since can stretch it.
+fn pollLeft(deadline: i64) Error!i32 {
+    if (deadline == std.math.maxInt(i64)) return -1;
+    const left = deadline - monotonicMs();
+    if (left <= 0) return error.TimedOut;
+    return @intCast(@min(left, std.math.maxInt(i32)));
+}
+
+/// `waitOr`, by an absolute `deadline` on the monotonic clock.
+pub fn waitUntil(fd: Fd, for_read: bool, deadline: i64, cancel: Fd) Error!void {
     var fds = [2]c.pollfd{
         .{ .fd = fd, .events = if (for_read) c.POLL.IN else c.POLL.OUT, .revents = 0 },
         .{ .fd = cancel, .events = c.POLL.IN, .revents = 0 },
     };
     while (true) {
-        const rc = c.poll(&fds, 2, timeout_ms);
+        const rc = c.poll(&fds, 2, try pollLeft(deadline));
         if (rc > 0) {
             if (fds[1].revents != 0) return error.Closed;
             return;
@@ -693,6 +731,7 @@ pub const Stream = struct {
 
     /// Reads at most `buf.len` bytes. 0 says the other side ended the stream.
     pub fn read(s: *Stream, buf: []u8, timeout_ms: i32) Error!usize {
+        const deadline = deadlineIn(timeout_ms);
         while (true) {
             if (s.conn) |conn| {
                 const rc = tls.stls_read(conn, buf.ptr, @intCast(@min(buf.len, 1 << 30)));
@@ -702,8 +741,8 @@ pub const Stream = struct {
                 }
                 switch (rc) {
                     tls.io_end => return 0,
-                    tls.io_want_read => try waitOr(s.fd, true, timeout_ms, s.cancel),
-                    tls.io_want_write => try waitOr(s.fd, false, timeout_ms, s.cancel),
+                    tls.io_want_read => try waitUntil(s.fd, true, deadline, s.cancel),
+                    tls.io_want_write => try waitUntil(s.fd, false, deadline, s.cancel),
                     else => {
                         // A host that closes without saying so in TLS ends the stream all the same.
                         var f: tls.Fail = undefined;
@@ -720,7 +759,7 @@ pub const Stream = struct {
                 }
                 if (rc == 0) return 0;
                 switch (c.errno(rc)) {
-                    .AGAIN => try waitOr(s.fd, true, timeout_ms, s.cancel),
+                    .AGAIN => try waitUntil(s.fd, true, deadline, s.cancel),
                     .INTR => {},
                     else => return error.Closed,
                 }
@@ -728,7 +767,9 @@ pub const Stream = struct {
         }
     }
 
+    /// Writes all of `bytes` within `timeout_ms` in all, however much each wait lets through.
     pub fn writeAll(s: *Stream, bytes: []const u8, timeout_ms: i32) Error!void {
+        const deadline = deadlineIn(timeout_ms);
         var done: usize = 0;
         while (done < bytes.len) {
             if (s.conn) |conn| {
@@ -738,8 +779,8 @@ pub const Stream = struct {
                     continue;
                 }
                 switch (rc) {
-                    tls.io_want_read => try waitOr(s.fd, true, timeout_ms, s.cancel),
-                    tls.io_want_write => try waitOr(s.fd, false, timeout_ms, s.cancel),
+                    tls.io_want_read => try waitUntil(s.fd, true, deadline, s.cancel),
+                    tls.io_want_write => try waitUntil(s.fd, false, deadline, s.cancel),
                     else => return error.Closed,
                 }
             } else {
@@ -750,7 +791,7 @@ pub const Stream = struct {
                     continue;
                 }
                 switch (c.errno(rc)) {
-                    .AGAIN => try waitOr(s.fd, false, timeout_ms, s.cancel),
+                    .AGAIN => try waitUntil(s.fd, false, deadline, s.cancel),
                     .INTR => {},
                     else => return error.Closed,
                 }
@@ -761,12 +802,13 @@ pub const Stream = struct {
 
     /// Runs the TLS handshake to its end.
     pub fn handshake(s: *Stream, timeout_ms: i32) Error!void {
+        const deadline = deadlineIn(timeout_ms);
         const conn = s.conn orelse return error.Closed;
         while (true) {
             switch (tls.stls_handshake(conn)) {
                 tls.done => return,
-                tls.want_read => try waitOr(s.fd, true, timeout_ms, s.cancel),
-                tls.want_write => try waitOr(s.fd, false, timeout_ms, s.cancel),
+                tls.want_read => try waitUntil(s.fd, true, deadline, s.cancel),
+                tls.want_write => try waitUntil(s.fd, false, deadline, s.cancel),
                 else => return error.Closed,
             }
         }
@@ -795,8 +837,9 @@ pub fn waitEither(a: *const Stream, b: *const Stream, timeout_ms: i32) Error!Rea
         .{ .fd = b.fd, .events = c.POLL.IN, .revents = 0 },
         .{ .fd = if (a.cancel >= 0) a.cancel else b.cancel, .events = c.POLL.IN, .revents = 0 },
     };
+    const deadline = deadlineIn(timeout_ms);
     while (true) {
-        const rc = c.poll(&fds, 3, timeout_ms);
+        const rc = c.poll(&fds, 3, try pollLeft(deadline));
         if (rc > 0) {
             if (fds[2].revents != 0) return error.Closed;
             return if (fds[0].revents != 0) .first else .second;
@@ -859,4 +902,50 @@ test "a stream's waits end as soon as its cancel pipe is closed, whatever they w
     try std.testing.expectError(error.Closed, waitEither(&s, &other, 60_000));
     try std.testing.expectError(error.Closed, peek(a[0], &buf, 60_000, pipe[0]));
     try std.testing.expect(monotonicMs() - t0 < 1000);
+}
+
+test "a write that keeps making a little progress still ends at its limit" {
+    var pair: [2]Fd = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
+    defer close(pair[1]);
+    setNonBlocking(pair[0]);
+    if (@hasDecl(c.SO, "NOSIGPIPE")) {
+        const one: c_int = 1;
+        _ = c.setsockopt(pair[0], c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+    }
+    // The other side takes a kilobyte every 20 ms, for two seconds.
+    const Reader = struct {
+        fn run(fd: Fd) void {
+            var buf: [1024]u8 = undefined;
+            for (0..100) |_| {
+                var ts: c.timespec = .{ .sec = 0, .nsec = 20_000_000 };
+                _ = c.nanosleep(&ts, null);
+                _ = c.read(fd, &buf, buf.len);
+            }
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Reader.run, .{pair[1]});
+    defer t.join();
+    var s: Stream = .{ .fd = pair[0] };
+    defer close(pair[0]);
+    const big = try std.testing.allocator.alloc(u8, 8 * 1024 * 1024);
+    defer std.testing.allocator.free(big);
+    @memset(big, 'x');
+    const t0 = monotonicMs();
+    try std.testing.expectError(error.TimedOut, s.writeAll(big, 300));
+    try std.testing.expect(monotonicMs() - t0 < 800);
+}
+
+test "a Unix listener does not block: accept with nothing to take fails at once" {
+    var buf: [128]u8 = undefined;
+    const dir = if (c.getenv("TMPDIR")) |d| std.mem.trimEnd(u8, std.mem.span(d), "/") else "/tmp";
+    var rnd: [4]u8 = undefined;
+    entropy(&rnd);
+    const path = try std.fmt.bufPrint(&buf, "{s}/silo-nb-{x}.sock", .{ dir, std.mem.readInt(u32, &rnd, .little) });
+    const l = try listenUnix(path);
+    defer l.close(path);
+    try std.testing.expect(c.fcntl(l.fd, c.F.GETFL) & @as(c_int, @bitCast(c.O{ .NONBLOCK = true })) != 0);
+    const t0 = monotonicMs();
+    try std.testing.expect(accept(l.fd) == null);
+    try std.testing.expect(monotonicMs() - t0 < 100);
 }

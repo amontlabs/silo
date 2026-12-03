@@ -19,6 +19,7 @@
 //! Every socket to the upstream resolver is bound to the default route (`egress.zig`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const net = @import("net.zig");
 const egress = @import("egress.zig");
 const policy = @import("policy.zig");
@@ -953,6 +954,8 @@ pub const Server = struct {
     /// Its write end is closed when the server stops: every wait of every query, on the computer
     /// or on the upstream, ends at once.
     cancel_pipe: [2]net.Fd = .{ -1, -1 },
+    /// Tests only: the TCP loop's thread cannot be started.
+    test_no_tcp_thread: bool = false,
 
     /// Queries over UDP answered at once; past it a query is dropped, and the computer asks
     /// again. TCP connections have a limit of their own, so slow ones never hold UDP's places.
@@ -965,7 +968,7 @@ pub const Server = struct {
     pub fn start(s: *Server) !void {
         if (c.pipe(&s.cancel_pipe) != 0) return error.NoPipe;
         errdefer for (&s.cancel_pipe) |*fd| {
-            net.close(fd.*);
+            if (fd.* >= 0) net.close(fd.*);
             fd.* = -1;
         };
         var tries: usize = 0;
@@ -977,6 +980,8 @@ pub const Server = struct {
                 if (tries < 8) continue;
                 return error.ListenFailed;
             };
+            // Not blocking: a connection gone between `poll` and `accept` does not hold the loop.
+            net.setNonBlocking(tcp);
             s.udp = udp;
             s.tcp = tcp;
             s.port = port;
@@ -984,10 +989,19 @@ pub const Server = struct {
         }
         errdefer s.closeSockets();
         s.udp_thread = try std.Thread.spawn(.{}, udpLoop, .{s});
-        s.tcp_thread = std.Thread.spawn(.{}, tcpLoop, .{s}) catch |err| {
+        const spawned = if (builtin.is_test and s.test_no_tcp_thread) error.SystemResources else std.Thread.spawn(.{}, tcpLoop, .{s});
+        s.tcp_thread = spawned catch |err| {
+            // As `stop` does: every wait ends, the UDP loop is joined and each query it took has
+            // been answered, before the sockets and the pipe are closed.
             s.stopping.store(true, .release);
+            net.close(s.cancel_pipe[1]);
+            s.cancel_pipe[1] = -1;
             if (s.udp_thread) |t| t.join();
             s.udp_thread = null;
+            while (s.udp_inflight.load(.acquire) > 0) {
+                var ts: c.timespec = .{ .sec = 0, .nsec = 2_000_000 };
+                _ = c.nanosleep(&ts, null);
+            }
             return err;
         };
     }
@@ -1946,4 +1960,24 @@ test "the resolver stops at once, even while its upstream says nothing" {
     server.stop();
     stopped = true;
     try testing.expect(net.monotonicMs() - t0 < 1000);
+}
+
+test "a resolver that cannot start its TCP loop ends its UDP loop and closes everything first" {
+    var p = try TestPolicy.init(
+        \\{"computer":"c1","mode":"open","roots":"r"}
+    );
+    defer p.deinit();
+    const cache = try testing.allocator.create(ResolvedCache);
+    defer testing.allocator.destroy(cache);
+    cache.* = .{};
+    var r: Resolver = .{ .policy = p.of(), .upstream = .{ .address = net.Address.loopback(1), .dial = .{ .test_unchecked = true } }, .cache = cache };
+    var server: Server = .{ .resolver = &r, .test_no_tcp_thread = true };
+    const t0 = net.monotonicMs();
+    try testing.expectError(error.SystemResources, server.start());
+    try testing.expect(net.monotonicMs() - t0 < 1000);
+    try testing.expectEqual(@as(u32, 0), server.udp_inflight.load(.acquire));
+    try testing.expectEqual(@as(net.Fd, -1), server.udp);
+    try testing.expectEqual(@as(net.Fd, -1), server.tcp);
+    try testing.expectEqual([2]net.Fd{ -1, -1 }, server.cancel_pipe);
+    try testing.expect(server.udp_thread == null);
 }

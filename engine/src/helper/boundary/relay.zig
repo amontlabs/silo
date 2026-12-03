@@ -609,9 +609,9 @@ pub const HandoffListener = struct {
         l.* = .{ .shared = shared, .listener = listener, .limit = options.max_workers, .cancel_pipe = pipe };
         @memcpy(l.path_buf[0..path.len], path);
         l.path_len = path.len;
+        // The pipe is closed by the `errdefer` above, once.
         l.thread = std.Thread.spawn(.{}, loop, .{l}) catch |err| {
             l.listener.close(l.socketPath());
-            for (pipe) |fd| net.close(fd);
             return err;
         };
     }
@@ -623,12 +623,12 @@ pub const HandoffListener = struct {
     /// Stops taking connections, cuts those under way, waits for them to end, and removes the
     /// socket if it is still this one.
     pub fn stop(l: *HandoffListener) void {
+        // Every wait ends at once, the accept loop's and every connection's, whatever it waits
+        // for; the program's side of each is shut down besides.
         l.stopping.store(true, .release);
+        net.close(l.cancel_pipe[1]);
         if (l.thread) |t| t.join();
         l.thread = null;
-        // Every wait of every connection ends, whatever it waits for, and the program's side is
-        // shut down besides.
-        net.close(l.cancel_pipe[1]);
         l.workers.cancel();
         l.workers.wait();
         net.close(l.cancel_pipe[0]);
@@ -637,7 +637,7 @@ pub const HandoffListener = struct {
 
     fn loop(l: *HandoffListener) void {
         while (!l.stopping.load(.acquire)) {
-            net.wait(l.listener.fd, true, poll_ms) catch |err| switch (err) {
+            net.waitOr(l.listener.fd, true, poll_ms, l.cancel_pipe[0]) catch |err| switch (err) {
                 error.TimedOut => continue,
                 error.Closed => return,
             };
