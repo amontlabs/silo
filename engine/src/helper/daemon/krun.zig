@@ -16,7 +16,9 @@
 //!   not;
 //! - a builder step that fails (`krun_vmm_builder_vcpus`, `krun_vmm_builder_ram_mib`) consumes
 //!   the builder and writes null into the caller's slot;
-//! - `krun_net_device_new_unixgram_fd` takes its descriptor, made into a device or not;
+//! - `krun_net_device_new_unixgram_fd` keeps its descriptor as a bare number, closed by
+//!   nothing until the network worker starts once the machine runs: for a machine that never
+//!   runs, `Vm.build` and `Vm.deinit` close it;
 //! - `krun_vmm_run` consumes the machine; the handle from `krun_vmm_handle` is the caller's;
 //! - an error written to `err_out` is the caller's, freed with `krun_error_destroy`.
 //!
@@ -149,7 +151,7 @@ pub const Syms = struct {
     krun_mmio_device_manager_destroy: *const fn (handle: KrunMmioDeviceManager) callconv(.c) void,
 
     krun_console_device_builder: *const fn () callconv(.c) KrunConsoleBuilder,
-    krun_console_builder_add_inout_port: *const fn (handle: KrunConsoleBuilder, name: KrunStr, input_fd: c_int, output_fd: c_int, result: *u32, err_out: *KrunError) callconv(.c) KrunResult,
+    krun_console_builder_add_default_console: *const fn (handle: KrunConsoleBuilder, stdin: c_int, stdout: c_int, stderr: c_int, err_out: *KrunError) callconv(.c) KrunResult,
     krun_console_builder_build: *const fn (handle: KrunConsoleBuilder, err_out: *KrunError) callconv(.c) KrunConsoleDevice,
     krun_console_builder_destroy: *const fn (handle: KrunConsoleBuilder) callconv(.c) void,
     krun_console_device_destroy: *const fn (handle: KrunConsoleDevice) callconv(.c) void,
@@ -262,6 +264,7 @@ const diag_vtable: KrunPushStrVtable = .{
 
 pub const CallError = error{Krun};
 pub const OpenError = error{ OpenFailed, MissingSymbol };
+pub const CloseError = error{StillInUse};
 
 fn str(s: []const u8) KrunStr {
     return .{ .data = s.ptr, .len = s.len };
@@ -273,6 +276,8 @@ pub const Lib = struct {
     /// The `dlopen` handle; null for a table a test made.
     dl: ?*anyopaque,
     syms: Syms,
+    /// Machines and handles not yet freed: each runs, or may run, libkrun's code.
+    refs: std.atomic.Value(usize) = .init(0),
 
     /// Opens libkrun at `path` (an explicit path, or `@executable_path/../Frameworks/libkrun.dylib`)
     /// and resolves every symbol of `Syms`. A missing symbol closes the library again and is
@@ -298,10 +303,20 @@ pub const Lib = struct {
         return .{ .dl = null, .syms = syms };
     }
 
-    /// Closes the library. Only once no machine it built runs: its threads run libkrun's code.
-    pub fn close(lib: *Lib) void {
+    /// Closes the library, refused while a machine or a handle it made is not freed: their
+    /// threads and calls run libkrun's code.
+    pub fn close(lib: *Lib) CloseError!void {
+        if (lib.refs.load(.acquire) != 0) return error.StillInUse;
         if (lib.dl) |dl| _ = std.c.dlclose(dl);
         lib.dl = null;
+    }
+
+    fn retain(lib: *Lib) void {
+        _ = lib.refs.fetchAdd(1, .acq_rel);
+    }
+
+    fn release(lib: *Lib) void {
+        _ = lib.refs.fetchSub(1, .acq_rel);
     }
 
     /// Sends libkrun's log to descriptor `fd` at `level`, uncoloured, ignoring `RUST_LOG`.
@@ -430,20 +445,24 @@ pub const Disk = struct {
     hook: ?*const BlockHook = null,
 };
 
-pub const Console = struct {
-    /// The console's port name in the guest. The first port is hvc0.
-    name: []const u8 = "console",
-    /// What the guest writes to hvc0 goes here, as it is; the helper's `console` reads it.
-    /// libkrun keeps a duplicate: the caller keeps its own descriptor.
-    output_fd: c_int,
-    /// -1: the guest's console reads nothing.
-    input_fd: c_int = -1,
+/// The guest's console, hvc0. libkrun makes port 0 the console port, the one `console=hvc0`
+/// names, only through `krun_console_builder_add_default_console`, and gives it a terminal
+/// there; a port added by `krun_console_builder_add_inout_port` has none and is never hvc0.
+pub const Console = union(enum) {
+    /// What the guest writes to hvc0 goes to libkrun's log, escaped and bounded (patch 0018).
+    log,
+    /// hvc0 is this terminal, the slave end of a pty the helper opened: what the guest writes
+    /// reaches it as it is, and the helper reads the master end into its `console`. libkrun
+    /// keeps a duplicate and sets the terminal raw when the machine starts. A descriptor that is
+    /// not a terminal is refused: libkrun would send hvc0 to its log instead, unseen.
+    pty: c_int,
 };
 
 pub const Net = struct {
     id: []const u8 = "net0",
     /// One end of a datagram socketpair; gvproxy has the other. `Vm.build` owns it from the
-    /// call on, built or not: libkrun takes it, or the build closes it.
+    /// call on: a failed build closes it, a built machine holds it until `run`, where libkrun's
+    /// network worker takes it, or `deinit`, which closes it.
     fd: c_int,
     mac: [6]u8,
     features: u32 = silo_net_features,
@@ -475,6 +494,9 @@ pub const VmConfig = struct {
     console: ?Console = null,
     /// The root disk first.
     disks: []const Disk,
+    /// Made last of the devices: libkrun holds its descriptor as a bare number until the
+    /// network worker starts, so `Vm.build` and `Vm.deinit` close it for a machine that never
+    /// ran.
     net: ?Net = null,
     vsock: ?Vsock = null,
     /// Free pages given back to the Mac, in the mode named, or no balloon.
@@ -486,9 +508,13 @@ pub const VmConfig = struct {
     ring_bytes: usize = 0,
 };
 
-pub const BuildError = error{ Krun, BadConfig };
+pub const BuildError = error{ Krun, BadConfig, ConsoleNotATty };
 pub const RingError = error{ NoRing, Unaligned, TooSmall, TooLarge };
-pub const RunError = error{AlreadyRun};
+pub const RunError = error{
+    AlreadyRun,
+    /// `krun_vmm_run` returned: it does only when the event loop failed. The machine is gone.
+    EventLoopExited,
+};
 pub const WaitError = error{
     /// The timeout passed before the machine took the request; it is withdrawn and the machine
     /// is as it was (patch 0022).
@@ -503,18 +529,23 @@ pub const WaitError = error{
 };
 
 pub const Vm = struct {
-    lib: *const Lib,
+    lib: *Lib,
     /// Null once `run` took it.
     vmm: KrunVmm,
     handle_ptr: *anyopaque,
+    /// The network descriptor while libkrun holds it as a bare number: until `run`.
+    net_fd: ?c_int,
     ring_address: u64,
     ring_size: u64,
 
     /// Builds the machine `cfg` describes. On a failure, every handle made is freed, every
-    /// error libkrun gave is freed, and `diag` names the call.
-    pub fn build(lib: *const Lib, cfg: *const VmConfig, diag: ?*Diag) BuildError!Vm {
-        var net_fd: ?c_int = if (cfg.net) |n| n.fd else null;
-        defer if (net_fd) |fd| {
+    /// error libkrun gave is freed, the network descriptor is closed, and `diag` names the
+    /// call.
+    pub fn build(lib: *Lib, cfg: *const VmConfig, diag: ?*Diag) BuildError!Vm {
+        const net_fd: ?c_int = if (cfg.net) |n| n.fd else null;
+        // libkrun closes nothing it was handed before the network worker starts, and a machine
+        // not built never starts it.
+        errdefer if (net_fd) |fd| {
             _ = std.c.close(fd);
         };
         try validate(cfg);
@@ -534,9 +565,12 @@ pub const Vm = struct {
                 lib.record(error_vmm_resource_alloc, &err, "krun_console_device_builder", diag);
                 return error.Krun;
             };
-            var port: u32 = 0;
-            const r = s.krun_console_builder_add_inout_port(cb, str(con.name), con.input_fd, con.output_fd, &port, &err);
-            lib.check(r, &err, "krun_console_builder_add_inout_port", diag) catch |e| {
+            const out: c_int = switch (con) {
+                .log => -1,
+                .pty => |fd| fd,
+            };
+            const r = s.krun_console_builder_add_default_console(cb, -1, out, -1, &err);
+            lib.check(r, &err, "krun_console_builder_add_default_console", diag) catch |e| {
                 s.krun_console_builder_destroy(cb);
                 return e;
             };
@@ -566,15 +600,6 @@ pub const Vm = struct {
             s.krun_mmio_device_manager_add(manager, dev);
         }
 
-        if (cfg.net) |n| {
-            const mac: KrunBytes = .{ .data = &n.mac, .len = n.mac.len };
-            const fd = n.fd;
-            // libkrun owns the descriptor from here, whatever the call returns.
-            net_fd = null;
-            const dev = try lib.checkHandle(s.krun_net_device_new_unixgram_fd(str(n.id), fd, mac, n.features, n.flags, &err), &err, "krun_net_device_new_unixgram_fd", diag);
-            s.krun_mmio_device_manager_add(manager, dev);
-        }
-
         if (cfg.balloon) |mode| {
             const dev = try lib.checkHandle(s.krun_balloon_device_new(&err), &err, "krun_balloon_device_new", diag);
             s.krun_balloon_device_set_free_page_reporting_mode(dev, mode);
@@ -593,6 +618,13 @@ pub const Vm = struct {
             diag,
         );
         errdefer if (payload) |h| s.krun_payload_destroy(h);
+
+        // The network last of the devices: what could fail before it has.
+        if (cfg.net) |n| {
+            const mac: KrunBytes = .{ .data = &n.mac, .len = n.mac.len };
+            const dev = try lib.checkHandle(s.krun_net_device_new_unixgram_fd(str(n.id), n.fd, mac, n.features, n.flags, &err), &err, "krun_net_device_new_unixgram_fd", diag);
+            s.krun_mmio_device_manager_add(manager, dev);
+        }
 
         var builder: KrunVmmBuilder = s.krun_vmm_builder_new();
         errdefer if (builder) |h| s.krun_vmm_builder_destroy(h);
@@ -617,20 +649,25 @@ pub const Vm = struct {
 
         // Taken before `run`, which consumes the machine.
         const handle_ptr = try lib.checkHandle(s.krun_vmm_handle(vmm, &err), &err, "krun_vmm_handle", diag);
+        lib.retain();
         return .{
             .lib = lib,
             .vmm = vmm,
             .handle_ptr = handle_ptr,
+            .net_fd = net_fd,
             .ring_address = s.krun_vmm_silo_ring_address(vmm),
             .ring_size = s.krun_vmm_silo_ring_size(vmm),
         };
     }
 
-    fn validate(cfg: *const VmConfig) error{BadConfig}!void {
+    fn validate(cfg: *const VmConfig) error{ BadConfig, ConsoleNotATty }!void {
         if (cfg.vcpus == 0 or cfg.ram_mib == 0 or cfg.disks.len == 0) return error.BadConfig;
         // A `KrunStr` must be UTF-8.
         if (!utf8(cfg.kernel_path) or !utf8(cfg.initrd_path) or !utf8(cfg.cmdline)) return error.BadConfig;
-        if (cfg.console) |con| if (!utf8(con.name)) return error.BadConfig;
+        if (cfg.console) |con| switch (con) {
+            .log => {},
+            .pty => |fd| if (std.c.isatty(fd) != 1) return error.ConsoleNotATty,
+        };
         for (cfg.disks) |d| if (!utf8(d.id) or !utf8(d.path)) return error.BadConfig;
         if (cfg.net) |n| if (!utf8(n.id) or n.fd < 0) return error.BadConfig;
         if (cfg.vsock) |v| for (v.ports) |p| if (!utf8(p.path)) return error.BadConfig;
@@ -653,30 +690,50 @@ pub const Vm = struct {
         return base[0..size];
     }
 
-    /// The machine's handle, usable from any thread until `deinit`.
+    /// The machine's handle, usable from any thread until `Vm.deinit`, which frees libkrun's
+    /// handle. Each one taken is let go with `Handle.deinit`; the library stays open until
+    /// every one is.
     pub fn handle(vm: *const Vm) Handle {
+        vm.lib.retain();
         return .{ .lib = vm.lib, .ptr = vm.handle_ptr };
     }
 
     /// Runs the machine on this thread until the guest stops it; libkrun then ends the process.
+    /// It returns only when the event loop failed: the machine and its ring are gone, and the
+    /// network worker may have taken the descriptor.
     pub fn run(vm: *Vm) RunError!void {
         const vmm = vm.vmm orelse return error.AlreadyRun;
         vm.vmm = null;
+        vm.net_fd = null;
         vm.lib.syms.krun_vmm_run(vmm);
+        vm.ring_address = 0;
+        vm.ring_size = 0;
+        return error.EventLoopExited;
     }
 
-    /// Frees the machine, unless `run` took it, and its handle.
+    /// Frees the machine, unless `run` took it, its network descriptor if it never ran, and
+    /// its handle. Once.
     pub fn deinit(vm: *Vm) void {
         if (vm.vmm) |vmm| vm.lib.syms.krun_vmm_destroy(vmm);
         vm.vmm = null;
+        if (vm.net_fd) |fd| _ = std.c.close(fd);
+        vm.net_fd = null;
+        vm.ring_address = 0;
+        vm.ring_size = 0;
         vm.lib.syms.krun_vmm_handle_destroy(vm.handle_ptr);
+        vm.lib.release();
     }
 };
 
 /// A running machine's handle: pause, resume and stop, from any thread.
 pub const Handle = struct {
-    lib: *const Lib,
+    lib: *Lib,
     ptr: *anyopaque,
+
+    /// Lets go of the handle: the library may close once the machine is freed too. Once.
+    pub fn deinit(h: Handle) void {
+        h.lib.release();
+    }
 
     /// Pauses the machine and returns once every vCPU is paused (patches 0004, 0022, 0023).
     pub fn pauseWait(h: Handle, timeout_ms: u32, diag: ?*Diag) WaitError!void {
@@ -747,6 +804,10 @@ const Mock = struct {
     var ring_address: u64 = 0;
     var ring_size: u64 = 0;
     var console_out: c_int = -2;
+    /// Whether port 0 is the guest's console, hvc0: only `add_default_console` makes it one.
+    var hvc0: bool = false;
+    /// The network descriptor libkrun holds as a bare number until its worker starts.
+    var net_fd_held: c_int = -1;
     var runs: u32 = 0;
     var log_level: u32 = 99;
 
@@ -775,6 +836,8 @@ const Mock = struct {
         ring_address = 0;
         ring_size = 0;
         console_out = -2;
+        hvc0 = false;
+        net_fd_held = -1;
         runs = 0;
         log_level = 99;
     }
@@ -864,13 +927,15 @@ const Mock = struct {
     fn console_builder() callconv(.c) KrunConsoleBuilder {
         return new();
     }
-    fn console_add_inout(b: KrunConsoleBuilder, name: KrunStr, in: c_int, out: c_int, result: *u32, err_out: *KrunError) callconv(.c) KrunResult {
+    fn console_add_default(b: KrunConsoleBuilder, in: c_int, out: c_int, err: c_int, err_out: *KrunError) callconv(.c) KrunResult {
         _ = b;
-        _ = name;
         _ = in;
+        _ = err;
         console_out = out;
-        result.* = 0;
-        return if (failing("krun_console_builder_add_inout_port", err_out)) fail_result else result_success;
+        if (failing("krun_console_builder_add_default_console", err_out)) return fail_result;
+        // Port 0 gets a terminal, the descriptor's or a fixed size: it is hvc0.
+        hvc0 = true;
+        return result_success;
     }
     fn console_build(b: KrunConsoleBuilder, err_out: *KrunError) callconv(.c) KrunConsoleDevice {
         free(b);
@@ -906,8 +971,8 @@ const Mock = struct {
     }
     fn net_new(id: KrunStr, fd: c_int, mac: KrunBytes, features: u32, flags: u32, err_out: *KrunError) callconv(.c) KrunNetDevice {
         _ = id;
-        // libkrun takes the descriptor, made into a device or not.
-        _ = std.c.close(fd);
+        // libkrun keeps the number and closes nothing until the network worker starts.
+        net_fd_held = fd;
         if (failing("krun_net_device_new_unixgram_fd", err_out)) return null;
         net_features = features;
         net_flags = flags;
@@ -1009,8 +1074,12 @@ const Mock = struct {
         _ = v;
         return ring_size;
     }
+    /// The network worker starts and owns the descriptor; the event loop then fails and the
+    /// call returns, as `krun_vmm_run` does only on a fatal error.
     fn vmm_run(v: KrunVmm) callconv(.c) void {
         runs += 1;
+        if (net_fd_held >= 0) _ = std.c.close(net_fd_held);
+        net_fd_held = -1;
         free(v);
     }
     fn pause_wait(h: KrunVmmHandle, timeout_ms: u32, err_out: *KrunError) callconv(.c) KrunResult {
@@ -1039,7 +1108,7 @@ const Mock = struct {
         .krun_mmio_device_manager_add = manager_add,
         .krun_mmio_device_manager_destroy = destroy,
         .krun_console_device_builder = console_builder,
-        .krun_console_builder_add_inout_port = console_add_inout,
+        .krun_console_builder_add_default_console = console_add_default,
         .krun_console_builder_build = console_build,
         .krun_console_builder_destroy = destroy,
         .krun_console_device_destroy = destroy,
@@ -1165,13 +1234,16 @@ test "a library not on disk, or one without libkrun's symbols, is refused and cl
     try testing.expectEqualStrings("krun_init_log", diag.step);
 }
 
+extern "c" fn openpty(master: *c_int, slave: *c_int, name: ?[*]u8, termp: ?*const anyopaque, winp: ?*const anyopaque) c_int;
+
 /// Disks, a hook and descriptors for a machine with every device, as a test builds it.
 const Fixture = struct {
     seen: HookLog = .{},
     hook: BlockHook = undefined,
     disks: [2]Disk = undefined,
     net: [2]c_int = .{ -1, -1 },
-    console: [2]c_int = .{ -1, -1 },
+    /// The master and the slave of a pty: the slave is hvc0.
+    pty: [2]c_int = .{ -1, -1 },
 
     const ports = [_]VsockPort{ .{ .port = 22, .path = "/run/silo/ssh.sock" }, .{ .port = 1024, .path = "/run/silo/agent.sock" } };
 
@@ -1183,7 +1255,7 @@ const Fixture = struct {
             .{ .id = "seed", .path = "/d/seed.iso", .read_only = true, .sync_mode = sync_mode_none },
         };
         f.net = try testPipe();
-        f.console = try testPipe();
+        if (openpty(&f.pty[0], &f.pty[1], null, null, null) != 0) return error.Openpty;
     }
 
     fn config(f: *const Fixture) VmConfig {
@@ -1191,7 +1263,7 @@ const Fixture = struct {
             .vcpus = 4,
             .ram_mib = 4096,
             .kernel_path = "/k/Image",
-            .console = .{ .output_fd = f.console[1] },
+            .console = .{ .pty = f.pty[1] },
             .disks = &f.disks,
             .net = .{ .fd = f.net[0], .mac = .{ 0x5a, 0x94, 0xef, 0xe4, 0x0c, 0x01 } },
             .vsock = .{ .ports = &ports },
@@ -1200,16 +1272,16 @@ const Fixture = struct {
     }
 
     fn deinit(f: *Fixture) void {
-        for ([_]c_int{ f.net[1], f.console[0], f.console[1] }) |fd| _ = std.c.close(fd);
+        for ([_]c_int{ f.net[1], f.pty[0], f.pty[1] }) |fd| _ = std.c.close(fd);
     }
 };
 
-test "a machine with every device builds, runs, pauses, resumes and stops, and frees all it made" {
+test "a machine with every device builds, runs until its event loop fails, and frees all it made" {
     Mock.reset();
     var ring: [ring_drain.data_off_min]u8 align(8) = @splat(0);
     Mock.ring_address = @intFromPtr(&ring);
     Mock.ring_size = ring.len;
-    const lib = Lib.fromTable(Mock.table);
+    var lib = Lib.fromTable(Mock.table);
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1232,10 +1304,12 @@ test "a machine with every device builds, runs, pauses, resumes and stops, and f
     try testing.expectEqual(silo_net_features, Mock.net_features);
     try testing.expectEqual(net_flags_vfkit, Mock.net_flags);
     try testing.expectEqual([6]u8{ 0x5a, 0x94, 0xef, 0xe4, 0x0c, 0x01 }, Mock.net_mac);
-    try testing.expectEqual(f.console[1], Mock.console_out);
+    // hvc0 is the pty's slave.
+    try testing.expect(Mock.hvc0);
+    try testing.expectEqual(f.pty[1], Mock.console_out);
     try testing.expectEqual(1 << 20, Mock.ring_bytes);
-    // libkrun took the network descriptor.
-    try testing.expect(!isOpen(f.net[0]));
+    // libkrun holds the network descriptor, open, until its worker starts.
+    try testing.expect(isOpen(f.net[0]));
 
     const region = try vm.ringSlice();
     try testing.expectEqual(@intFromPtr(&ring), @intFromPtr(region.ptr));
@@ -1247,44 +1321,101 @@ test "a machine with every device builds, runs, pauses, resumes and stops, and f
     try h.pauseWait(5000, null);
     try h.resumeWait(5000, null);
     try h.shutdown(null);
-    try vm.run();
+    h.deinit();
+    try testing.expectError(error.EventLoopExited, vm.run());
     try testing.expectEqual(1, Mock.runs);
+    // The network worker took the descriptor; the ring went with the machine.
+    try testing.expect(!isOpen(f.net[0]));
+    try testing.expectError(error.NoRing, vm.ringSlice());
     try testing.expectError(error.AlreadyRun, vm.run());
+    try testing.expectError(error.StillInUse, lib.close());
     vm.deinit();
+    try lib.close();
     try testing.expectEqual(0, Mock.live());
     try testing.expectEqual(0, Mock.bad_frees);
 }
 
-test "a machine never run is freed with all it holds" {
+test "a machine never run is freed with all it holds, its network descriptor closed" {
     Mock.reset();
-    const lib = Lib.fromTable(Mock.table);
+    var lib = Lib.fromTable(Mock.table);
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
     const cfg = f.config();
     var vm = try Vm.build(&lib, &cfg, null);
     try testing.expectError(error.NoRing, vm.ringSlice());
+    try testing.expect(isOpen(f.net[0]));
     vm.deinit();
+    try testing.expect(!isOpen(f.net[0]));
     try testing.expectEqual(0, Mock.live());
     try testing.expectEqual(0, Mock.bad_frees);
+    try lib.close();
+}
+
+test "the library stays open while a machine or a handle it made is not freed" {
+    Mock.reset();
+    var lib = Lib.fromTable(Mock.table);
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const cfg = f.config();
+    var vm = try Vm.build(&lib, &cfg, null);
+    try testing.expectError(error.StillInUse, lib.close());
+    const h = vm.handle();
+    try testing.expectError(error.StillInUse, lib.close());
+    vm.deinit();
+    // The handle still holds it.
+    try testing.expectError(error.StillInUse, lib.close());
+    h.deinit();
+    try lib.close();
+    try testing.expectEqual(0, Mock.live());
+}
+
+test "hvc0 is libkrun's log or a pty, and a console that is not a terminal is refused" {
+    Mock.reset();
+    var lib = Lib.fromTable(Mock.table);
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    var to_log = f.config();
+    to_log.net = null;
+    to_log.console = .log;
+    var vm = try Vm.build(&lib, &to_log, null);
+    try testing.expect(Mock.hvc0);
+    try testing.expectEqual(-1, Mock.console_out);
+    vm.deinit();
+
+    Mock.reset();
+    const pipe = try testPipe();
+    defer for (pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    var not_tty = f.config();
+    not_tty.console = .{ .pty = pipe[1] };
+    try testing.expectError(error.ConsoleNotATty, Vm.build(&lib, &not_tty, null));
+    try testing.expectEqual(0, Mock.next);
+    try testing.expect(!Mock.hvc0);
+    try testing.expect(!isOpen(f.net[0]));
+    try lib.close();
 }
 
 test "every call that fails leaves nothing behind: no handle, no error, no descriptor" {
     const steps = [_][]const u8{
-        "krun_console_builder_add_inout_port", "krun_console_builder_build",
-        "krun_block_device_new",               "krun_block_device_set_write_hook",
-        "krun_block_device_set_written_hook",  "krun_vsock_device_new",
-        "krun_net_device_new_unixgram_fd",     "krun_balloon_device_new",
-        "krun_rng_device_new",                 "krun_payload_load_external",
-        "krun_vmm_builder_vcpus",              "krun_vmm_builder_ram_mib",
-        "krun_vmm_builder_build",              "krun_vmm_handle",
+        "krun_console_builder_add_default_console", "krun_console_builder_build",
+        "krun_block_device_new",                    "krun_block_device_set_write_hook",
+        "krun_block_device_set_written_hook",       "krun_vsock_device_new",
+        "krun_balloon_device_new",                  "krun_rng_device_new",
+        "krun_payload_load_external",               "krun_net_device_new_unixgram_fd",
+        "krun_vmm_builder_vcpus",                   "krun_vmm_builder_ram_mib",
+        "krun_vmm_builder_build",                   "krun_vmm_handle",
     };
     for (steps) |step| {
         Mock.reset();
         Mock.fail_name = step;
         Mock.fail_result = error_vmm_invalid_param;
         Mock.fail_message = "invalid parameter: the mock says no";
-        const lib = Lib.fromTable(Mock.table);
+        var lib = Lib.fromTable(Mock.table);
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -1296,14 +1427,15 @@ test "every call that fails leaves nothing behind: no handle, no error, no descr
         try testing.expectEqualStrings("invalid parameter: the mock says no", diag.message());
         try testing.expectEqual(0, Mock.live());
         try testing.expectEqual(0, Mock.bad_frees);
-        // The network descriptor is closed whether or not the build reached it.
+        // The network descriptor is closed whether or not libkrun was handed it.
         try testing.expect(!isOpen(f.net[0]));
+        try lib.close();
     }
 }
 
 test "a configuration libkrun cannot take is refused before any call, its descriptor closed" {
     Mock.reset();
-    const lib = Lib.fromTable(Mock.table);
+    var lib = Lib.fromTable(Mock.table);
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -1323,7 +1455,7 @@ test "a log that cannot start is reported and its error freed" {
     Mock.reset();
     Mock.fail_name = "krun_init_log";
     Mock.fail_message = "logger already set";
-    const lib = Lib.fromTable(Mock.table);
+    var lib = Lib.fromTable(Mock.table);
     var diag: Diag = .{};
     try testing.expectError(error.Krun, lib.initLog(2, log_level_info, &diag));
     try testing.expectEqualStrings("krun_init_log", diag.step);
@@ -1332,8 +1464,8 @@ test "a log that cannot start is reported and its error freed" {
 }
 
 test "a ring at no address, off its alignment, too small or past the address space is refused" {
-    const lib = Lib.fromTable(Mock.table);
-    var vm: Vm = .{ .lib = &lib, .vmm = null, .handle_ptr = &Mock.tokens[0], .ring_address = 0, .ring_size = 1 << 20 };
+    var lib = Lib.fromTable(Mock.table);
+    var vm: Vm = .{ .lib = &lib, .vmm = null, .handle_ptr = &Mock.tokens[0], .net_fd = null, .ring_address = 0, .ring_size = 1 << 20 };
     try testing.expectError(error.NoRing, vm.ringSlice());
     vm.ring_address = 0x10000;
     vm.ring_size = 0;
@@ -1369,7 +1501,7 @@ test "a waited pause or resume tells what it left the machine in, and frees its 
         Mock.fail_name = case.step;
         Mock.fail_result = case.result;
         Mock.fail_message = case.message;
-        const lib = Lib.fromTable(Mock.table);
+        var lib = Lib.fromTable(Mock.table);
         const h: Handle = .{ .lib = &lib, .ptr = &Mock.tokens[0] };
         const got = if (std.mem.eql(u8, case.step, "krun_vmm_handle_pause_wait"))
             h.pauseWait(1000, null)
@@ -1385,7 +1517,7 @@ test "a waited pause or resume tells what it left the machine in, and frees its 
     Mock.reset();
     Mock.fail_name = "krun_vmm_handle_pause_wait";
     Mock.fail_message = "pause: timed out and withdrawn; it will not happen";
-    const lib = Lib.fromTable(Mock.table);
+    var lib = Lib.fromTable(Mock.table);
     var diag: Diag = .{};
     try testing.expectError(error.Withdrawn, (Handle{ .lib = &lib, .ptr = &Mock.tokens[0] }).pauseWait(1, &diag));
     try testing.expectEqualStrings("krun_vmm_handle_pause_wait", diag.step);
