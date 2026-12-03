@@ -88,6 +88,17 @@ pub const Fs = struct {
         self.orphans.deinit(self.gpa);
     }
 
+    /// Whether inode `ino` is marked in use in its group's inode bitmap.
+    fn allocated(self: *Fs, ino: u32) Error!bool {
+        const g = (ino - 1) / self.geo.ipg;
+        if (g >= self.geo.groups.len) return false;
+        if (self.geo.groups[g].flags & ext4.bg_inode_uninit != 0) return false;
+        var bitmap: Block = undefined;
+        try self.reader.get(self.geo.groups[g].ibitmap, &bitmap);
+        const i = (ino - 1) % self.geo.ipg;
+        return bitmap[i / 8] & (@as(u8, 1) << @intCast(i % 8)) != 0;
+    }
+
     fn lastOrphan(self: *const Fs) u32 {
         return ext4.le32(&self.sb, 0xE8);
     }
@@ -317,7 +328,11 @@ pub const Fs = struct {
             if (ino == 0) return;
             if (ino > self.geo.inodes_count) return error.Orphans;
             if ((try seen.getOrPut(self.gpa, ino)).found_existing) return error.Orphans;
+            // An orphan is an inode in use: allocated in its group's bitmap, with a mode. A free
+            // one names no file, and its deletion time is no next.
+            if (!try self.allocated(ino)) return error.Orphans;
             const f = try self.load(ino, &raw);
+            if (f.inode.mode == 0) return error.Orphans;
             const from = if (f.inode.links == 0) 0 else f.inode.size / block_size + @intFromBool(f.inode.size % block_size != 0);
             switch (f.inode.kind()) {
                 .file, .dir => try self.punchFrom(&f.inode, from),

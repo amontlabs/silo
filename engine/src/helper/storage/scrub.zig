@@ -715,3 +715,18 @@ test "a private key with no end past 256 KiB fails the scrub" {
     try bigFile(d, text.items[0 .. 72 * block_size]);
     try testing.expectError(error.Pem, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
 }
+
+test "an orphan list that names a free inode fails the scrub" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    // Inode 27 is free: not in the inode bitmap, all zeros.
+    std.mem.writeInt(u32, d[1024 + 0xE8 ..][0..4], 27, .little);
+    try testing.expectError(error.Orphans, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+    // In the bitmap, but with no mode: as free.
+    var sim2 = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim2.deinit();
+    image.setInodeUsed(d, 27, true);
+    try testing.expectError(error.Orphans, scrubbed(&sim2, d, &.{"SILOTOKEN-"}));
+}
