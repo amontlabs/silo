@@ -273,6 +273,11 @@ const Fake = struct {
     /// gvproxy's guard does.
     gives_lifeline: bool = true,
     line_read: ?sys.Fd = null,
+    /// Asks for a lifeline it refuses first, as while its gvproxy starts again.
+    refuse_lifelines: u32 = 0,
+    /// Lines handed over, and those of them the engine ended that were replaced since.
+    lines_given: usize = 0,
+    lines_ended: usize = 0,
 
     // What the helper was asked.
     counts: std.EnumArray(CommandTag, usize) = .initFill(0),
@@ -469,16 +474,27 @@ const Fake = struct {
         }
     }
 
-    /// Hands the write end of a new lifeline over `fd`, or refuses with one byte.
+    /// Hands the write end of a new lifeline over `fd`, or refuses with one byte. A line is
+    /// handed over once; once the engine ended it, gvproxy starts again on a fresh one, which
+    /// is handed over in its turn.
     fn giveLifeline(f: *Fake, fd: sys.Fd) void {
         f.mutex.lock();
         defer f.mutex.unlock();
         f.counts.getPtr(.lifeline).* += 1;
-        if (!f.gives_lifeline or f.line_read != null) {
-            socket.sendAll(fd, "x") catch |err| switch (err) {
-                error.SendFailed => f.troubles += 1,
-            };
-            return;
+        if (f.refuse_lifelines > 0) f.refuse_lifelines -= 1 else if (f.gives_lifeline) {
+            const free = if (f.line_read) |old| lineDone(old) else true;
+            if (free) return f.handOver(fd);
+        }
+        socket.sendAll(fd, "x") catch |err| switch (err) {
+            error.SendFailed => f.troubles += 1,
+        };
+    }
+
+    fn handOver(f: *Fake, fd: sys.Fd) void {
+        if (f.line_read) |old| {
+            sys.close(old);
+            f.line_read = null;
+            f.lines_ended += 1;
         }
         var pipe: [2]sys.Fd = undefined;
         if (c.pipe(&pipe) != 0) {
@@ -495,18 +511,39 @@ const Fake = struct {
             },
         };
         f.line_read = pipe[0];
+        f.lines_given += 1;
     }
 
-    /// Whether the engine closed the lifeline it took: its read end sees the end.
-    fn lineEnded(f: *Fake, wait_ms: i32) bool {
-        f.mutex.lock();
-        const fd = f.line_read;
-        f.mutex.unlock();
-        const read_end = fd orelse return false;
-        const ready = socket.pollReadable(read_end, wait_ms) catch return false;
+    /// Whether the line whose read end is `fd` ended: the engine closed its end.
+    fn lineDone(fd: sys.Fd) bool {
+        const ready = socket.pollReadable(fd, 0) catch return false;
         if (!ready) return false;
         var b: [1]u8 = undefined;
-        return c.read(read_end, &b, 1) == 0;
+        return c.read(fd, &b, 1) == 0;
+    }
+
+    /// How many lines the engine ended, waiting up to `wait_ms` for there to be `want`.
+    fn linesEnded(f: *Fake, want: usize, wait_ms: u32) usize {
+        var waited: u32 = 0;
+        while (true) : (waited += 5) {
+            f.mutex.lock();
+            const now = f.lines_ended + @intFromBool(if (f.line_read) |fd| lineDone(fd) else false);
+            f.mutex.unlock();
+            if (now >= want or waited >= wait_ms) return now;
+            sys.sleepMs(5);
+        }
+    }
+
+    /// How many lines were handed over, waiting up to `wait_ms` for there to be `want`.
+    fn linesGiven(f: *Fake, want: usize, wait_ms: u32) usize {
+        var waited: u32 = 0;
+        while (true) : (waited += 5) {
+            f.mutex.lock();
+            const now = f.lines_given;
+            f.mutex.unlock();
+            if (now >= want or waited >= wait_ms) return now;
+            sys.sleepMs(5);
+        }
     }
 
     fn forgetEvents(f: *Fake, fd: sys.Fd) void {
@@ -1270,12 +1307,12 @@ test "on a Mac: a launchd helper's job is written and bootstrapped through launc
     try testing.expect(holds(log, "bootstrap gui/"));
     // The start took the helper's lifeline before it was done.
     try testing.expectEqual(@as(usize, 1), f.asked(.lifeline));
-    try testing.expect(!f.lineEnded(50));
+    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
     // A narrowing the helper fails: the engine closes the lifeline, so gvproxy's guard sees its
     // end (GvKill), and the helper is neither killed nor stopped.
     f.apply_reply = .{ .err = .{ .code = .failed } };
     try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
-    try testing.expect(f.lineEnded(1000));
+    try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 1000));
     try testing.expect(f.isUp());
     try testing.expectEqual(@as(usize, 0), f.asked(.stop));
     {
@@ -1359,4 +1396,80 @@ test "on a Mac: a launchd helper that gives no lifeline is not started: the engi
     try testing.expect(!l.run);
     try testing.expect(l.fence_effect != 0);
     try testing.expect(b.driver.watching(1) == null);
+}
+
+/// A launchd helper, running and held by the engine as running, whose lifeline the monitor
+/// takes once the engine hands the driver its view, as after a restart.
+fn adoptLaunchd(b: *Bench, f: *Fake) !void {
+    try b.setUp(1, "main", .limited);
+    try b.fake(f, 1);
+    b.computerRow(0).state = .running;
+    b.computerRow(0).helper_gen = 1;
+    b.driver.driver().setView(b.world.view());
+}
+
+test "after a narrowing ended its lifeline, the fresh line of the restarted gvproxy is taken, and the next narrowing ends it" {
+    var b: Bench = undefined;
+    try b.make(.{ .launch_mode = .launchd, .lifeline_retry_ms = 10 });
+    defer b.deinit();
+    var f: Fake = undefined;
+    try adoptLaunchd(&b, &f);
+    defer f.stop();
+    try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
+    f.apply_reply = .{ .err = .{ .code = .failed } };
+    try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
+    try testing.expectEqual(@as(usize, 1), f.linesEnded(1, 1_000));
+    // gvproxy started again on a fresh line: the monitor takes it.
+    try testing.expectEqual(@as(usize, 2), f.linesGiven(2, 5_000));
+    try testing.expectEqual(@as(usize, 1), f.linesEnded(2, 50));
+    // The next narrowing that fails ends that one too, and the helper runs on.
+    try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 3, .narrowing = true } }));
+    try testing.expectEqual(@as(usize, 2), f.linesEnded(2, 1_000));
+    try testing.expect(f.isUp());
+    try testing.expectEqual(@as(usize, 0), f.asked(.stop));
+}
+
+test "a narrowing that fails while the engine holds no lifeline takes the fresh one and ends it at once" {
+    var b: Bench = undefined;
+    // The monitor waits long between asks: the cut alone takes the line.
+    try b.make(.{ .launch_mode = .launchd, .lifeline_retry_ms = 60_000 });
+    defer b.deinit();
+    var f: Fake = undefined;
+    try b.setUp(1, "main", .limited);
+    try b.fake(&f, 1);
+    defer f.stop();
+    // Refused while gvproxy starts again: the monitor's one ask gets nothing.
+    f.mutex.lock();
+    f.refuse_lifelines = 1;
+    f.mutex.unlock();
+    b.computerRow(0).state = .running;
+    b.computerRow(0).helper_gen = 1;
+    b.driver.driver().setView(b.world.view());
+    var waited: u32 = 0;
+    while (f.asked(.lifeline) < 1 and waited < 5_000) : (waited += 5) sys.sleepMs(5);
+    try testing.expectEqual(@as(usize, 0), f.linesGiven(1, 0));
+    f.apply_reply = .{ .err = .{ .code = .failed } };
+    try testing.expectEqual(failed, try b.run(.{ .update_network_mode = .{ .change = .{ .computer = cid(1), .mode = .closed }, .epoch = 2, .narrowing = true } }));
+    // The cut took the line and ended it; the monitor may take the next fresh one since.
+    try testing.expect(f.linesGiven(1, 0) >= 1);
+    try testing.expect(f.linesEnded(1, 1_000) >= 1);
+}
+
+test "a helper adopted after a restart that refuses its lifeline while gvproxy starts again is asked again, and its line taken" {
+    var b: Bench = undefined;
+    try b.make(.{ .launch_mode = .launchd, .lifeline_retry_ms = 10 });
+    defer b.deinit();
+    var f: Fake = undefined;
+    try b.setUp(1, "main", .limited);
+    try b.fake(&f, 1);
+    defer f.stop();
+    f.mutex.lock();
+    f.refuse_lifelines = 2;
+    f.mutex.unlock();
+    b.computerRow(0).state = .running;
+    b.computerRow(0).helper_gen = 1;
+    b.driver.driver().setView(b.world.view());
+    try testing.expectEqual(@as(usize, 1), f.linesGiven(1, 5_000));
+    try testing.expect(f.asked(.lifeline) >= 3);
+    try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
 }

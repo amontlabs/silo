@@ -110,7 +110,9 @@ pub const Command = union(enum) {
     checkpoint: struct { id: u64 },
     restore: struct { checkpoint_id: u64 },
     /// A fork of the computer from its checkpoint `target_id`, its disk made in the fork's own
-    /// folder `dest_dir`.
+    /// folder `dest_dir`. The helper clones the checkpoint's disk, lays its deltas over it and
+    /// scrubs it of logins, and only then names it `dest_dir/disk.raw`: a fork stopped part way
+    /// leaves no disk there, and one asked again once made is answered `ok` and made once.
     fork: struct { target_id: u64, dest_dir: []const u8 },
     open_port: struct { port_id: u64, link_url: []const u8 },
     close_port: struct { port_id: u64 },

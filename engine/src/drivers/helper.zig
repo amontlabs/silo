@@ -92,6 +92,11 @@ pub const Config = struct {
     start_timeout_ms: u32 = 60_000,
     /// How long one command, or a stop, waits for its helper.
     cmd_timeout_ms: u32 = 10_000,
+    /// How long a fork made by a running source's helper may take: a clone, its deltas laid
+    /// over it and the login scrub of the whole disk.
+    fork_timeout_ms: u32 = 120_000,
+    /// How often a launchd helper whose lifeline the engine does not hold is asked for one.
+    lifeline_retry_ms: u32 = 500,
     /// How often a wait looks again.
     poll_ms: u32 = 50,
     /// Worker threads, from 1 to `workers_max`.
@@ -179,8 +184,10 @@ const Watched = struct {
     /// The write end of the helper's lifeline: once closed, gvproxy ends (`GvKill`). The engine
     /// makes it for a helper it spawns, and takes it from a launchd helper over its socket.
     lifeline: ?sys.Fd = null,
-    /// Whether the monitor asked the helper of this generation for its lifeline: once.
-    lifeline_asked: bool = false,
+    /// The awake time before which the monitor does not ask the helper for its lifeline again.
+    /// A helper hands over a fresh one each time it starts gvproxy, after a line that ended, so
+    /// one it refused while gvproxy started is asked again.
+    lifeline_next_ns: u64 = 0,
     /// The monitor's connection, opened with `ping`, and what it read of a line so far.
     fd: ?sys.Fd = null,
     len: usize = 0,
@@ -1229,7 +1236,7 @@ pub const HelperDriver = struct {
         if (!exists(disk)) {
             // A running or paused source's store is its helper's: the helper makes the fork's
             // disk in the fork's folder. A stopped source's is made here.
-            const by_helper: ?Outcome = switch (try self.ask(client, source, .{ .fork = .{ .target_id = @backingInt(e.checkpoint), .dest_dir = dst } })) {
+            const by_helper: ?Outcome = switch (try self.askWithin(client, source, .{ .fork = .{ .target_id = @backingInt(e.checkpoint), .dest_dir = dst } }, self.config.fork_timeout_ms)) {
                 .ok => null,
                 .err, .status => failed,
                 .absent, .lost => switch (self.life(source)) {
@@ -1329,17 +1336,22 @@ pub const HelperDriver = struct {
     /// Sends `cmd` on a connection of its own and reads its reply. What the helper says unasked
     /// meanwhile reaches the sink.
     fn ask(self: *HelperDriver, client: *control.Client, id: u64, cmd: control.Command) Stopping!Asked {
+        return self.askWithin(client, id, cmd, self.config.cmd_timeout_ms);
+    }
+
+    /// As `ask`, with `timeout_ms` for the command in place of `cmd_timeout_ms`.
+    fn askWithin(self: *HelperDriver, client: *control.Client, id: u64, cmd: control.Command, timeout_ms: u32) Stopping!Asked {
         if (self.stopped()) return error.Stopping;
         var buf: [socket.path_len_max + 1]u8 = undefined;
         const path = control.socketPath(&buf, self.config.data_dir, id) catch return .absent;
-        client.open(path, sys.geteuid(), self.config.cmd_timeout_ms) catch |err| return switch (err) {
+        client.open(path, sys.geteuid(), timeout_ms) catch |err| return switch (err) {
             error.Unreachable => .absent,
             error.WrongPeer, error.SendFailed, error.TooLong, error.BadText, error.Closed, error.RecvFailed, error.BadReply => .lost,
         };
         defer client.close();
         client.send(cmd) catch return .lost;
         // A helper that says things unasked without end never holds the command past its time.
-        const deadline = deadlineIn(self.config.cmd_timeout_ms);
+        const deadline = deadlineIn(timeout_ms);
         while (true) {
             if (self.stopped()) return error.Stopping;
             if (passed(deadline)) return .lost;
@@ -1524,12 +1536,31 @@ pub const HelperDriver = struct {
     /// Ends the computer's gvproxy: its lifeline is closed (`GvKill`), in either launch mode,
     /// and never the helper.
     fn cutLifeline(self: *HelperDriver, id: u64) void {
-        self.watch_mutex.lock();
-        defer self.watch_mutex.unlock();
-        for (&self.watched) |*w| if (w.used and w.computer == id) if (w.lifeline) |fd| {
-            sys.close(fd);
-            w.lifeline = null;
-        };
+        // Claims and cuts take turns: a line being claimed is cut once it is held.
+        self.lifeline_mutex.lock();
+        defer self.lifeline_mutex.unlock();
+        var cut = false;
+        {
+            self.watch_mutex.lock();
+            defer self.watch_mutex.unlock();
+            for (&self.watched) |*w| if (w.used and w.computer == id) {
+                if (w.lifeline) |fd| {
+                    sys.close(fd);
+                    w.lifeline = null;
+                    cut = true;
+                }
+                // The fresh line of the gvproxy the helper starts again is claimed at once.
+                w.lifeline_next_ns = 0;
+            };
+        }
+        switch (self.config.launch_mode) {
+            .direct => {},
+            // A launchd helper's fresh line not yet claimed, as while its gvproxy started
+            // again, is taken and closed now: no narrowing cut ever skips one.
+            .launchd => if (!cut) {
+                if (self.claimLifeline(id)) |line| sys.close(line);
+            },
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1555,7 +1586,7 @@ pub const HelperDriver = struct {
                     if (w.lifeline) |fd| sys.close(fd);
                     w.lifeline = null;
                     w.generation = gen;
-                    w.lifeline_asked = false;
+                    w.lifeline_next_ns = 0;
                 }
                 // The same helper watched again keeps its lifeline unless it is given a new one.
                 if (lifeline) |new| {
@@ -1600,18 +1631,21 @@ pub const HelperDriver = struct {
         var connected: [watch_max]?sys.Fd = undefined;
         var lives: [watch_max]Life = undefined;
         while (!self.stopped()) {
-            // Who is watched, and who has no connection yet.
+            // Who is watched, and who has no connection yet. A clock that does not read asks for
+            // no lifeline this turn.
+            const now: ?u64 = sys.tryAwakeNs() catch null;
             var m: usize = 0;
             self.watch_mutex.lock();
             for (&self.watched, 0..) |*w, i| {
                 if (!w.used) continue;
-                // A launchd helper the engine did not start in this run, after its restart, is
-                // asked for its lifeline once.
+                // A launchd helper whose lifeline the engine does not hold, adopted after a
+                // restart or whose line a narrowing ended, is asked for a fresh one, at most once
+                // every `lifeline_retry_ms`.
                 const claim = switch (self.config.launch_mode) {
                     .direct => false,
-                    .launchd => w.lifeline == null and !w.lifeline_asked,
+                    .launchd => if (now) |t| w.lifeline == null and t >= w.lifeline_next_ns else false,
                 };
-                if (claim) w.lifeline_asked = true;
+                if (claim) w.lifeline_next_ns = (now orelse w.lifeline_next_ns) + @as(u64, self.config.lifeline_retry_ms) * std.time.ns_per_ms;
                 places[m] = .{ .at = i, .computer = w.computer, .generation = w.generation, .claim = claim };
                 connected[m] = if (w.fd) |fd| fd else null;
                 m += 1;
