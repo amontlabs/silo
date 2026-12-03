@@ -1,6 +1,6 @@
 //! The CRC32C checksums ext4's `metadata_csum` and jbd2's checksum v2/v3 keep over the metadata
-//! the scrub rewrites: the ext4 superblock, an inode, a directory block's tail, and the jbd2
-//! superblock. Each is the bare CRC32C update of `crc.raw`, as the kernel's `ext4_chksum` and
+//! the scrub rewrites or reads: the ext4 superblock, an inode, a directory block's tail, a block
+//! of the orphan file, and the jbd2 superblock. Each is the bare CRC32C update of `crc.raw`, as the kernel's `ext4_chksum` and
 //! `jbd2_chksum` compute it. A block rewritten without its checksum makes the filesystem refuse
 //! to mount, or mark it in error.
 
@@ -98,6 +98,25 @@ pub fn dirBlockOk(dir_seed: u32, block: []const u8) bool {
     return le32(block, n + 8) == crc.raw(dir_seed, block[0..n]);
 }
 
+/// The checksum of one block of the orphan file, at `pblk` on the disk: over the block's number
+/// and its inode numbers, seeded by the orphan file's inode, as the kernel's
+/// `ext4_orphan_file_block_csum` computes it. It sits in the block's last 4 bytes, after the
+/// magic.
+fn orphanBlockSum(fs_seed: u32, ino: u32, gen: u32, pblk: u64, block: []const u8) u32 {
+    var nr: [8]u8 = undefined;
+    std.mem.writeInt(u64, &nr, pblk, .little);
+    const c = crc.raw(inodeSeed(fs_seed, ino, gen), &nr);
+    return crc.raw(c, block[0 .. block.len - 8]);
+}
+
+pub fn sealOrphanBlock(fs_seed: u32, ino: u32, gen: u32, pblk: u64, block: []u8) void {
+    std.mem.writeInt(u32, block[block.len - 4 ..][0..4], orphanBlockSum(fs_seed, ino, gen, pblk, block), .little);
+}
+
+pub fn orphanBlockOk(fs_seed: u32, ino: u32, gen: u32, pblk: u64, block: []const u8) bool {
+    return le32(block, block.len - 4) == orphanBlockSum(fs_seed, ino, gen, pblk, block);
+}
+
 /// Writes the jbd2 superblock's checksum, at 0xFC, over its 1024 bytes with the field zero.
 pub fn sealJournalSuper(jsb: []u8) void {
     std.mem.writeInt(u32, jsb[0xFC..0x100], 0, .big);
@@ -126,4 +145,10 @@ test "a sealed block reads as sealed, and any change breaks it" {
     try std.testing.expect(journalSuperOk(&jsb));
     jsb[0x1C] ^= 1;
     try std.testing.expect(!journalSuperOk(&jsb));
+    var ob: [4096]u8 = @splat(0);
+    std.mem.writeInt(u32, ob[0..4], 27, .little);
+    sealOrphanBlock(7, 12, 3, 57, &ob);
+    try std.testing.expect(orphanBlockOk(7, 12, 3, 57, &ob));
+    try std.testing.expect(!orphanBlockOk(7, 12, 3, 58, &ob));
+    try std.testing.expect(!orphanBlockOk(7, 12, 4, 57, &ob));
 }

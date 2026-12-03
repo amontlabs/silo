@@ -6,7 +6,8 @@
 //!   list, every checksum written again. The fork's kernel deletes them at mount, or empties a
 //!   file another hard link still names. The fork makes its own host keys and signs in on its
 //!   own (`fork-identity`, `SiloLoginIsolation`'s `RemoveFile`);
-//! - the files on the orphan list, open after their last name went, have their blocks punched;
+//! - the files on the orphan list or in the orphan file, open after their last name went, have
+//!   their blocks punched;
 //!   a file being truncated has those past its end punched. The list stays: the fork's kernel
 //!   finishes the deletions at mount and frees the blocks;
 //! - every regular file is read in the order of its own blocks, so a token or a private key split
@@ -30,14 +31,17 @@ const dir_blocks_max = 4096;
 const file_extents_max = 4096;
 /// The most homes under `/home` scrubbed; a disk with more fails the scrub.
 const homes_max = 1024;
-/// The most inodes followed on the orphan list.
+/// The most inodes followed on the orphan list and named by the orphan file, together.
 const orphans_max = 65536;
+/// The most blocks of the orphan file read; mke2fs makes it a few hundred at most.
+const orphan_blocks_max = 4096;
 pub const root_ino = 2;
 
 pub const Error = io_mod.Error || ext4.Error || error{
     OutOfMemory,
     TooMany,
-    /// The orphan list loops, names no inode, or is longer than any filesystem's.
+    /// The orphan list loops, names no inode, or is longer than any filesystem's; or the orphan
+    /// file is not a file, has a block with no magic, or names an inode past the filesystem.
     Orphans,
     /// A private key with no end runs past `pem_cap`.
     Pem,
@@ -318,14 +322,14 @@ pub const Fs = struct {
         }
     }
 
-    /// Punches the blocks of the files on the orphan list: all of a file with no name left,
-    /// those past the end of a file being truncated.
+    /// Punches the blocks of the files on the orphan list, then of those the orphan file names:
+    /// all of a file with no name left, those past the end of a file being truncated.
     pub fn emptyOrphans(self: *Fs) Error!void {
         const seen = &self.orphans;
         var ino = self.lastOrphan();
         var raw: Block = undefined;
         for (0..orphans_max) |_| {
-            if (ino == 0) return;
+            if (ino == 0) return if (self.geo.orphan_present) self.emptyOrphanFile();
             if (ino > self.geo.inodes_count) return error.Orphans;
             if ((try seen.getOrPut(self.gpa, ino)).found_existing) return error.Orphans;
             // An orphan is an inode in use: allocated in its group's bitmap, with a mode. A free
@@ -344,6 +348,51 @@ pub const Fs = struct {
         return error.Orphans;
     }
 
+    /// Punches the blocks of the files the orphan file names, as `emptyOrphans` does for the
+    /// list. The orphan file is left as it is: the fork's kernel finishes those deletions at
+    /// mount. Its entries are written outside the journal, so one can still name an inode whose
+    /// deletion the journal replayed: a free inode is passed over.
+    fn emptyOrphanFile(self: *Fs) Error!void {
+        var raw: Block = undefined;
+        const of = try self.load(self.geo.orphan_ino, &raw);
+        if (!try self.allocated(self.geo.orphan_ino) or of.inode.mode == 0) return error.Orphans;
+        switch (of.inode.kind()) {
+            .file => {},
+            .dir, .link, .other => return error.Orphans,
+        }
+        // The extents are copied out: punching an orphan reads its own into `self.exts`.
+        const exts = try self.gpa.dupe(ext4.Extent, try self.extentsOf(&of.inode));
+        defer self.gpa.free(exts);
+        var blocks: u64 = 0;
+        var ob: Block = undefined;
+        for (exts) |e| {
+            for (0..e.len) |k| {
+                blocks += 1;
+                if (blocks > orphan_blocks_max) return error.Orphans;
+                const pblk = e.pblk + k;
+                try self.reader.get(pblk, &ob);
+                if (ext4.le32(&ob, ext4.orphan_block_magic_at) != ext4.orphan_block_magic) return error.Orphans;
+                if (self.sums and !meta_csum.orphanBlockOk(self.seed, self.geo.orphan_ino, of.inode.generation, pblk, &ob)) return error.Checksum;
+                for (0..ext4.orphan_block_slots) |slot| {
+                    const ino = ext4.le32(&ob, slot * 4);
+                    if (ino == 0) continue;
+                    if (ino > self.geo.inodes_count) return error.Orphans;
+                    if (self.orphans.contains(ino)) continue;
+                    if (self.orphans.count() >= orphans_max) return error.Orphans;
+                    if (!try self.allocated(ino)) continue;
+                    const f = try self.load(ino, &raw);
+                    if (f.inode.mode == 0) continue;
+                    try self.orphans.put(self.gpa, ino, {});
+                    const from = if (f.inode.links == 0) 0 else f.inode.size / block_size + @intFromBool(f.inode.size % block_size != 0);
+                    switch (f.inode.kind()) {
+                        .file, .dir => try self.punchFrom(&f.inode, from),
+                        .link, .other => {},
+                    }
+                }
+            }
+        }
+    }
+
     /// Reads every regular file in the order of its blocks and overwrites each token and private
     /// key in it, also those that run from one block into another wherever on the disk the two
     /// lie. It runs before the pass over the disk in its own order, which would cut a token at the
@@ -359,6 +408,8 @@ pub const Fs = struct {
             for (0..self.geo.ipg) |i| {
                 if (bitmap[i / 8] & (@as(u8, 1) << @intCast(i % 8)) == 0) continue;
                 const ino: u32 = @intCast(gi * self.geo.ipg + i + 1);
+                // The orphan file's blocks hold inode numbers under a checksum, and no token.
+                if (ino == self.geo.orphan_ino) continue;
                 const f = try self.load(ino, &raw);
                 switch (f.inode.kind()) {
                     .file => {},

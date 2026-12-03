@@ -1589,3 +1589,12 @@ test "a ca.sock reader that never closes is cut at the send's time in all, and n
     try testing.expect((try sys.tryAwakeNs()) - start < 250 * std.time.ns_per_ms);
     try run.stop();
 }
+
+test "a fork of a running computer is scrubbed of every login token a fork of a stopped one is" {
+    // The engine's driver scrubs a stopped computer's fork with the same list.
+    for ([_][]const u8{ "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "sk-ant-", "xoxb-", "xoxp-", "ya29." }) |prefix| {
+        var found = false;
+        for (managed.login_token_prefixes) |p| found = found or std.mem.eql(u8, p, prefix);
+        try testing.expect(found);
+    }
+}

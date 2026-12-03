@@ -63,8 +63,9 @@ pub const ring_bytes: usize = 2 * 1024 * 1024;
 pub const root_devs = [_]u32{ 254 << 8, 253 << 8 };
 /// How long a waited pause or resume may take.
 pub const pause_timeout_ms: u32 = 5000;
-/// Login tokens a fork's scrub overwrites, by the prefix each program gives them.
-pub const login_token_prefixes = [_][]const u8{ "sk-ant-oat01-", "sk-ant-ort01-", "ya29." };
+/// Login tokens a fork's scrub overwrites, by the prefix each program gives them: the storage's
+/// one list, which a fork of a stopped computer is scrubbed of too.
+pub const login_token_prefixes = storage.scrub.login_token_prefixes;
 
 pub const Options = struct {
     computer: u64,

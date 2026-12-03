@@ -60,6 +60,13 @@ const DiskReader = struct {
     }
 };
 
+/// The prefixes of the login tokens a fork's disk is scrubbed of (`KScrub`): the tokens of the
+/// programs agents sign in with, which a fork must not carry from its source. A fork of a stopped
+/// computer and one of a running computer are scrubbed of the same.
+pub const login_token_prefixes = [_][]const u8{
+    "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "sk-ant-", "xoxb-", "xoxp-", "ya29.",
+};
+
 pub fn scrub(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, tokens: []const []const u8) Error!void {
     for (tokens) |t| if (t.len == 0 or t.len > prefix_max) return error.Journal;
     const size = try s.size(h);
@@ -505,13 +512,84 @@ test "an orphan list that loops or names no inode fails the scrub" {
     }
 }
 
-test "a filesystem with an orphan file the scrub does not read is refused" {
+test "orphan_present on a filesystem with no orphan file is refused" {
     var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
     defer sim.deinit();
     const d = try testImage();
     defer testing.allocator.free(d);
-    std.mem.writeInt(u32, d[1024 + 0x64 ..][0..4], ext4.le32(d[1024..2048], 0x64) | 0x10000, .little);
+    std.mem.writeInt(u32, d[1024 + 0x64 ..][0..4], ext4.le32(d[1024..2048], 0x64) | ext4.ro_orphan_present, .little);
     try testing.expectError(error.Feature, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+}
+
+/// The orphan file's inode and its one block, as mke2fs places them: inode 12 of generation 5.
+const orphan_ino = 12;
+const orphan_gen = 5;
+const orphan_block = 57;
+
+/// A disk with an orphan file whose entries are `slots`, its block's magic `magic`, and, when
+/// `csum`, metadata checksums with the block's own, which is broken when `bad_sum`. Inode 27, a
+/// login file renamed over while a program held it open, is on the orphan file alone.
+fn orphanFileDisk(d: []u8, slots: []const u32, magic: u32, csum: bool, bad_sum: bool) void {
+    const sb = d[1024..2048];
+    std.mem.writeInt(u32, sb[0x5C..0x60], ext4.le32(sb, 0x5C) | ext4.compat_orphan_file, .little);
+    std.mem.writeInt(u32, sb[0x64..0x68], ext4.le32(sb, 0x64) | ext4.ro_orphan_present, .little);
+    std.mem.writeInt(u32, sb[0x280..0x284], orphan_ino, .little);
+    image.writeInode(d, orphan_ino, 0x8180, block_size, 1, orphan_block, 1, orphan_gen);
+    image.setInodeUsed(d, orphan_ino, true);
+    image.setBlockUsed(d, orphan_block, true);
+    image.writeInode(d, 27, 0x8180, 20, 0, 56, 1, 1);
+    image.setInodeUsed(d, 27, true);
+    image.setBlockUsed(d, 56, true);
+    @memcpy(d[56 * block_size ..][0..20], "{\"r\":\"orphansecret\"}");
+    const ob = d[orphan_block * block_size ..][0..block_size];
+    @memset(ob, 0);
+    for (slots, 0..) |ino, i| std.mem.writeInt(u32, ob[i * 4 ..][0..4], ino, .little);
+    std.mem.writeInt(u32, ob[ext4.orphan_block_magic_at..][0..4], magic, .little);
+    if (csum) {
+        image.sealChecksums(d);
+        meta_csum.sealOrphanBlock(meta_csum.seed(sb), orphan_ino, orphan_gen, orphan_block, ob);
+        if (bad_sum) ob[block_size - 1] ^= 1;
+        meta_csum.sealSuper(sb);
+    }
+}
+
+test "the scrub empties the blocks of files on the orphan file alone, and its checksums hold" {
+    for ([_]bool{ false, true }) |csum| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        // Slot 3 names 30, a free inode: the orphan file is written outside the journal and can
+        // still name a file whose deletion the journal replayed.
+        orphanFileDisk(d, &.{ 0, 0, 27, 30 }, ext4.orphan_block_magic, csum, false);
+        const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+        try testing.expect(std.mem.indexOf(u8, out, "orphansecret") == null);
+        try testing.expect(!image.blockUsed(out, 56) or std.mem.allEqual(u8, out[56 * block_size ..][0..block_size], 0));
+        // The orphan file is left for the fork's kernel, as it was.
+        try testing.expectEqualSlices(u8, d[orphan_block * block_size ..][0..block_size], out[orphan_block * block_size ..][0..block_size]);
+        if (csum) {
+            const sb = out[1024..2048];
+            try testing.expect(meta_csum.superOk(sb));
+            try testing.expect(meta_csum.orphanBlockOk(meta_csum.seed(sb), orphan_ino, orphan_gen, orphan_block, out[orphan_block * block_size ..][0..block_size]));
+        }
+    }
+}
+
+test "an orphan file with a wrong magic, a wrong checksum or an inode past the filesystem fails the scrub" {
+    const Case = struct { slots: []const u32, magic: u32, csum: bool, bad_sum: bool, err: anyerror };
+    const cases = [_]Case{
+        .{ .slots = &.{27}, .magic = 0x0b10ca05, .csum = false, .bad_sum = false, .err = error.Orphans },
+        .{ .slots = &.{27}, .magic = ext4.orphan_block_magic, .csum = true, .bad_sum = true, .err = error.Checksum },
+        .{ .slots = &.{ 27, 9999 }, .magic = ext4.orphan_block_magic, .csum = false, .bad_sum = false, .err = error.Orphans },
+    };
+    for (cases) |c| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        orphanFileDisk(d, c.slots, c.magic, c.csum, c.bad_sum);
+        try testing.expectError(c.err, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+    }
 }
 
 /// A file of two blocks, 53 and 55, with block 54 between them another file's.

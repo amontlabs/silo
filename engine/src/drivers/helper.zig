@@ -117,11 +117,8 @@ const stripes_len = 64;
 const line_max = 16 * 1024;
 const secret_value_max = @typeInfo(@FieldType(api.SecretValue, "bytes")).array.len;
 
-/// The prefixes of login tokens a fork's disk is scrubbed of (`KScrub`): the tokens of the
-/// programs agents sign in with, which a fork must not carry from its source.
-pub const scrub_tokens = [_][]const u8{
-    "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "sk-ant-", "xoxb-", "xoxp-",
-};
+/// The prefixes of login tokens a fork's disk is scrubbed of: the storage's one list.
+pub const scrub_tokens = storage.scrub.login_token_prefixes;
 
 /// A computer's mode and hosts, as the engine holds them with an effect's change in.
 const PolicyCopy = struct {
