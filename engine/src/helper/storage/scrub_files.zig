@@ -39,6 +39,9 @@ pub const Error = io_mod.Error || ext4.Error || error{
     TooMany,
     /// The orphan list loops, names no inode, or is longer than any filesystem's.
     Orphans,
+    /// On a filesystem that keeps metadata checksums, a block to change has no checksum or a
+    /// wrong one: the scrub does not seal what it cannot trust.
+    Checksum,
 };
 
 /// The login files of the agents Silo knows, under a home.
@@ -215,6 +218,15 @@ pub const Fs = struct {
         const b = f.block orelse return;
         var block: Block = undefined;
         try self.reader.get(b, &block);
+        // On a checksummed filesystem the block must carry its tail and a checksum that holds:
+        // a block sealed again after a change would otherwise turn a broken one into a valid one.
+        var dir_seed: u32 = 0;
+        if (self.sums) {
+            var raw: Block = undefined;
+            const d = try self.load(dir, &raw);
+            dir_seed = meta_csum.inodeSeed(self.seed, dir, d.inode.generation);
+            if (!meta_csum.hasDirTail(&block) or !meta_csum.dirBlockOk(dir_seed, &block)) return error.Checksum;
+        }
         // The record goes to the one before it, as ext4 deletes; the first of a block is marked
         // unused with inode 0.
         var at: usize = 0;
@@ -239,11 +251,7 @@ pub const Fs = struct {
             at += rec;
         } else false;
         if (!removed) return;
-        if (self.sums and meta_csum.hasDirTail(&block)) {
-            var raw: Block = undefined;
-            const d = try self.load(dir, &raw);
-            meta_csum.sealDirBlock(meta_csum.inodeSeed(self.seed, dir, d.inode.generation), &block);
-        }
+        if (self.sums) meta_csum.sealDirBlock(dir_seed, &block);
         try self.s.pwrite(self.h, &block, b * block_size);
     }
 

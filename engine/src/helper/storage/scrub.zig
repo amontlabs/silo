@@ -628,3 +628,45 @@ test "secrets are removed as ext4 removes files, and every checksum holds" {
     while (try it2.next()) |e| kept = kept or std.mem.eql(u8, e.name, "backup.json");
     try testing.expect(kept);
 }
+
+/// A `metadata_csum` disk with `/root/.claude.json`; its directory block's tail is as `tail` says.
+const Tail = enum { none, good, bad };
+
+fn checksummedLogin(d: []u8, tail: Tail) !void {
+    try image.makeDir(d, 17, 44, image.root_ino, image.root_block, "root");
+    try image.makeFile(d, 20, 47, 44, ".claude.json", "claudesecret");
+    image.sealChecksums(d);
+    const seed = meta_csum.seed(d[1024..2048]);
+    const blk = d[44 * block_size ..][0..block_size];
+    switch (tail) {
+        .none => {},
+        .good, .bad => {
+            addDirTail(d, 44);
+            meta_csum.sealDirBlock(meta_csum.inodeSeed(seed, 17, 1), blk);
+        },
+    }
+    switch (tail) {
+        .bad => blk[block_size - 4] ^= 1,
+        .none, .good => {},
+    }
+    for (1..30) |i| meta_csum.sealInode(seed, @intCast(i), inodeBytes(d, @intCast(i)));
+    meta_csum.sealSuper(d[1024..2048]);
+}
+
+test "on a checksummed filesystem, a directory block with no checksum tail or a bad one fails the scrub" {
+    for ([_]Tail{ .none, .bad }) |tail| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        try checksummedLogin(d, tail);
+        try testing.expectError(error.Checksum, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+    }
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    try checksummedLogin(d, .good);
+    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    try testing.expect(std.mem.indexOf(u8, out, "claudesecret") == null);
+}
