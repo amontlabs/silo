@@ -1,0 +1,542 @@
+//! The parts of a fork's scrub that read ext4's files (`scrub.zig`):
+//!
+//! - main's private SSH host keys (`/etc/ssh/ssh_host_*_key`) and the login files of the agents
+//!   Silo knows, under `/root` and every `/home/*`, are removed as ext4 removes a file: their
+//!   blocks punched, their name dropped, one link fewer, no size, and the inode on the orphan
+//!   list, every checksum written again. The fork's kernel deletes them at mount, or empties a
+//!   file another hard link still names. The fork makes its own host keys and signs in on its
+//!   own (`fork-identity`, `SiloLoginIsolation`'s `RemoveFile`);
+//! - the files on the orphan list, open after their last name went, have their blocks punched;
+//!   a file being truncated has those past its end punched. The list stays: the fork's kernel
+//!   finishes the deletions at mount and frees the blocks;
+//! - every regular file is read in the order of its own blocks, so a token or a private key split
+//!   across blocks that are not next to each other on the disk is overwritten on every side.
+//!
+//! Every directory, inode and extent tree is the guest's: each walk is bounded, a path has a
+//! fixed length, and a structure the reader refuses fails the scrub.
+
+const std = @import("std");
+const io_mod = @import("io.zig");
+const ext4 = @import("ext4.zig");
+const meta_csum = @import("csum.zig");
+
+const StorageIo = io_mod.StorageIo;
+const block_size = ext4.block_size;
+const Block = ext4.Block;
+
+/// The most blocks of one directory read.
+const dir_blocks_max = 4096;
+/// The most extents of one file read.
+const file_extents_max = 4096;
+/// The most homes under `/home` scrubbed; a disk with more fails the scrub.
+const homes_max = 1024;
+/// The most inodes followed on the orphan list.
+const orphans_max = 65536;
+pub const root_ino = 2;
+
+pub const Error = io_mod.Error || ext4.Error || error{
+    OutOfMemory,
+    TooMany,
+    /// The orphan list loops, names no inode, or is longer than any filesystem's.
+    Orphans,
+    /// A private key with no end runs past `pem_cap`.
+    Pem,
+    /// On a filesystem that keeps metadata checksums, a block to change has no checksum or a
+    /// wrong one: the scrub does not seal what it cannot trust.
+    Checksum,
+};
+
+/// The login files of the agents Silo knows, under a home.
+const login_files = [_][]const []const u8{
+    &.{ ".codex", "auth.json" },
+    &.{ ".claude", ".credentials.json" },
+    &.{".claude.json"},
+    &.{ ".gemini", "oauth_creds.json" },
+};
+
+pub const Fs = struct {
+    gpa: std.mem.Allocator,
+    s: StorageIo,
+    h: io_mod.Handle,
+    geo: *const ext4.Geo,
+    reader: ext4.Reader,
+    /// The filesystem keeps metadata checksums, from this seed.
+    sums: bool,
+    seed: u32,
+    exts: []ext4.Extent,
+    /// The superblock as the scrub leaves it: the orphan list grows as files are removed.
+    sb: [1024]u8,
+    /// The inodes on the orphan list.
+    orphans: std.AutoHashMapUnmanaged(u32, void) = .empty,
+
+    pub fn init(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo, reader: ext4.Reader, sb: []const u8) Error!Fs {
+        return .{
+            .gpa = gpa,
+            .s = s,
+            .h = h,
+            .geo = geo,
+            .reader = reader,
+            .sums = meta_csum.metadataCsum(sb),
+            .seed = meta_csum.seed(sb),
+            .exts = try gpa.alloc(ext4.Extent, file_extents_max),
+            .sb = sb[0..1024].*,
+        };
+    }
+
+    pub fn deinit(self: *Fs) void {
+        self.gpa.free(self.exts);
+        self.orphans.deinit(self.gpa);
+    }
+
+    /// Whether inode `ino` is marked in use in its group's inode bitmap.
+    fn allocated(self: *Fs, ino: u32) Error!bool {
+        const g = (ino - 1) / self.geo.ipg;
+        if (g >= self.geo.groups.len) return false;
+        if (self.geo.groups[g].flags & ext4.bg_inode_uninit != 0) return false;
+        var bitmap: Block = undefined;
+        try self.reader.get(self.geo.groups[g].ibitmap, &bitmap);
+        const i = (ino - 1) % self.geo.ipg;
+        return bitmap[i / 8] & (@as(u8, 1) << @intCast(i % 8)) != 0;
+    }
+
+    fn lastOrphan(self: *const Fs) u32 {
+        return ext4.le32(&self.sb, 0xE8);
+    }
+
+    /// Puts `ino` at the head of the orphan list, its next in its deletion time, and writes the
+    /// superblock with its checksum.
+    fn addOrphan(self: *Fs, ino: u32, inode: []u8) Error!void {
+        std.mem.writeInt(u32, inode[20..24], self.lastOrphan(), .little);
+        std.mem.writeInt(u32, self.sb[0xE8..0xEC], ino, .little);
+        if (self.sums) meta_csum.sealSuper(&self.sb);
+        try self.s.pwrite(self.h, &self.sb, 1024);
+        try self.orphans.put(self.gpa, ino, {});
+    }
+
+    const Loaded = struct { inode: ext4.Inode, block: u64, off: usize };
+
+    fn load(self: *Fs, ino: u32, raw: *Block) Error!Loaded {
+        const loc = try self.geo.inodeLoc(ino);
+        try self.reader.get(loc.block, raw);
+        return .{ .inode = try ext4.Inode.parse(raw[loc.off..][0..self.geo.inode_size]), .block = loc.block, .off = loc.off };
+    }
+
+    /// The extents of `inode`, in the order of its blocks.
+    fn extentsOf(self: *Fs, inode: *const ext4.Inode) Error![]const ext4.Extent {
+        var tree: [64]u64 = undefined;
+        const got = try ext4.extents(self.geo, inode, self.reader, self.exts, &tree);
+        return self.exts[0..got.extents];
+    }
+
+    /// Calls `visit` with each live entry of directory `dir`, and the block that holds it,
+    /// until it returns true.
+    fn entries(self: *Fs, dir: u32, ctx: anytype, comptime visit: fn (@TypeOf(ctx), u64, ext4.Dirent) Error!bool) Error!void {
+        var raw: Block = undefined;
+        const d = try self.load(dir, &raw);
+        switch (d.inode.kind()) {
+            .dir => {},
+            .file, .link, .other => return,
+        }
+        var tree: [64]u64 = undefined;
+        var exts: [64]ext4.Extent = undefined;
+        const got = try ext4.extents(self.geo, &d.inode, self.reader, &exts, &tree);
+        var seen: usize = 0;
+        var block: Block = undefined;
+        for (exts[0..got.extents]) |e| {
+            for (0..e.len) |k| {
+                seen += 1;
+                if (seen > dir_blocks_max) return error.TooMany;
+                try self.reader.get(e.pblk + k, &block);
+                var it: ext4.Dirents = .{ .block = &block };
+                while (try it.next()) |entry| {
+                    if (try visit(ctx, e.pblk + k, entry)) return;
+                }
+            }
+        }
+    }
+
+    /// The inode named `name` in directory `dir`, or null.
+    pub fn lookup(self: *Fs, dir: u32, name: []const u8) Error!?u32 {
+        const Find = struct {
+            name: []const u8,
+            found: ?u32 = null,
+            fn visit(f: *@This(), _: u64, e: ext4.Dirent) Error!bool {
+                if (!std.mem.eql(u8, e.name, f.name)) return false;
+                f.found = e.ino;
+                return true;
+            }
+        };
+        var f: Find = .{ .name = name };
+        try self.entries(dir, &f, Find.visit);
+        return f.found;
+    }
+
+    /// The inode at `path` under `dir`, or null when a part is missing.
+    fn walk(self: *Fs, dir: u32, path: []const []const u8) Error!?u32 {
+        var at = dir;
+        for (path) |part| at = (try self.lookup(at, part)) orelse return null;
+        return at;
+    }
+
+    /// Punches every block of `inode` from logical block `from` on.
+    fn punchFrom(self: *Fs, inode: *const ext4.Inode, from: u64) Error!void {
+        for (try self.extentsOf(inode)) |e| {
+            const end = @as(u64, e.lblk) + e.len;
+            if (end <= from) continue;
+            const skip = if (from > e.lblk) from - e.lblk else 0;
+            try self.s.punch(self.h, (e.pblk + skip) * block_size, (e.len - skip) * block_size);
+        }
+    }
+
+    /// Removes the name `name` of file `ino` in directory `dir` as ext4 removes a file: its blocks
+    /// punched, its size 0, one link fewer, and the inode on the orphan list. The fork's kernel
+    /// finishes at mount: it deletes an inode with no link left, and truncates one that keeps
+    /// another name, which reads as an empty file. Inode, directory block and superblock keep
+    /// their checksums.
+    fn remove(self: *Fs, dir: u32, ino: u32, name: []const u8) Error!void {
+        var raw: Block = undefined;
+        const f = try self.load(ino, &raw);
+        switch (f.inode.kind()) {
+            .file => {},
+            .dir, .link, .other => return,
+        }
+        try self.punchFrom(&f.inode, 0);
+        try self.dropName(dir, ino, name);
+        // The block may have been rewritten by the name's removal: read it again.
+        try self.reader.get(f.block, &raw);
+        const b = raw[f.off..][0..self.geo.inode_size];
+        const links = std.mem.readInt(u16, b[26..28], .little);
+        std.mem.writeInt(u16, b[26..28], if (links > 0) links - 1 else 0, .little);
+        std.mem.writeInt(u32, b[4..8], 0, .little);
+        std.mem.writeInt(u32, b[108..112], 0, .little);
+        if (!self.orphans.contains(ino)) try self.addOrphan(ino, b);
+        if (self.sums) meta_csum.sealInode(self.seed, ino, b);
+        try self.s.pwrite(self.h, &raw, f.block * block_size);
+    }
+
+    /// Removes the entry `name` of `ino` from directory `dir`.
+    fn dropName(self: *Fs, dir: u32, ino: u32, name: []const u8) Error!void {
+        const Find = struct {
+            name: []const u8,
+            ino: u32,
+            block: ?u64 = null,
+            fn visit(f: *@This(), b: u64, e: ext4.Dirent) Error!bool {
+                if (e.ino != f.ino or !std.mem.eql(u8, e.name, f.name)) return false;
+                f.block = b;
+                return true;
+            }
+        };
+        var f: Find = .{ .name = name, .ino = ino };
+        try self.entries(dir, &f, Find.visit);
+        const b = f.block orelse return;
+        var block: Block = undefined;
+        try self.reader.get(b, &block);
+        // On a checksummed filesystem the block must carry its tail and a checksum that holds:
+        // a block sealed again after a change would otherwise turn a broken one into a valid one.
+        var dir_seed: u32 = 0;
+        if (self.sums) {
+            var raw: Block = undefined;
+            const d = try self.load(dir, &raw);
+            dir_seed = meta_csum.inodeSeed(self.seed, dir, d.inode.generation);
+            if (!meta_csum.hasDirTail(&block) or !meta_csum.dirBlockOk(dir_seed, &block)) return error.Checksum;
+        }
+        // The record goes to the one before it, as ext4 deletes; the first of a block is marked
+        // unused with inode 0.
+        var at: usize = 0;
+        var prev: ?usize = null;
+        const removed = for (0..block_size / 8) |_| {
+            if (at + 8 > block_size) break false;
+            const rec = std.mem.readInt(u16, block[at + 4 ..][0..2], .little);
+            const nl = block[at + 6];
+            if (rec < 8 or at + rec > block_size or 8 + @as(usize, nl) > rec) return error.Dirent;
+            if (ext4.le32(&block, at) == ino and std.mem.eql(u8, block[at + 8 ..][0..nl], name)) {
+                if (prev) |p| {
+                    const prec = std.mem.readInt(u16, block[p + 4 ..][0..2], .little);
+                    std.mem.writeInt(u16, block[p + 4 ..][0..2], prec + rec, .little);
+                    @memset(block[at..][0 .. 8 + @as(usize, nl)], 0);
+                } else {
+                    std.mem.writeInt(u32, block[at..][0..4], 0, .little);
+                    @memset(block[at + 8 ..][0..nl], 0);
+                }
+                break true;
+            }
+            prev = at;
+            at += rec;
+        } else false;
+        if (!removed) return;
+        if (self.sums) meta_csum.sealDirBlock(dir_seed, &block);
+        try self.s.pwrite(self.h, &block, b * block_size);
+    }
+
+    /// Removes main's private host keys and its agents' login files.
+    pub fn removeSecrets(self: *Fs) Error!void {
+        if (try self.walk(root_ino, &.{ "etc", "ssh" })) |ssh| try self.removeHostKeys(ssh);
+        if (try self.lookup(root_ino, "root")) |home| try self.removeLogins(home);
+        const homes = (try self.lookup(root_ino, "home")) orelse return;
+        var list: std.ArrayList(u32) = .empty;
+        defer list.deinit(self.gpa);
+        const Homes = struct {
+            fs: *Fs,
+            list: *std.ArrayList(u32),
+            fn visit(h: *@This(), _: u64, e: ext4.Dirent) Error!bool {
+                if (h.list.items.len == homes_max) return error.TooMany;
+                try h.list.append(h.fs.gpa, e.ino);
+                return false;
+            }
+        };
+        var hv: Homes = .{ .fs = self, .list = &list };
+        try self.entries(homes, &hv, Homes.visit);
+        for (list.items) |home| try self.removeLogins(home);
+    }
+
+    fn removeHostKeys(self: *Fs, ssh: u32) Error!void {
+        // Names first, then the removals: a removal rewrites the block being read.
+        var found: [64]struct { ino: u32, name: [256]u8, len: usize } = undefined;
+        const Keys = struct {
+            found: @TypeOf(&found),
+            n: usize = 0,
+            fn visit(k: *@This(), _: u64, e: ext4.Dirent) Error!bool {
+                if (!std.mem.startsWith(u8, e.name, "ssh_host_") or !std.mem.endsWith(u8, e.name, "_key")) return false;
+                if (k.n == k.found.len) return error.TooMany;
+                k.found[k.n] = .{ .ino = e.ino, .name = undefined, .len = e.name.len };
+                @memcpy(k.found[k.n].name[0..e.name.len], e.name);
+                k.n += 1;
+                return false;
+            }
+        };
+        var keys: Keys = .{ .found = &found };
+        try self.entries(ssh, &keys, Keys.visit);
+        for (found[0..keys.n]) |*k| try self.remove(ssh, k.ino, k.name[0..k.len]);
+    }
+
+    fn removeLogins(self: *Fs, home: u32) Error!void {
+        for (login_files) |path| {
+            const dir = (try self.walk(home, path[0 .. path.len - 1])) orelse continue;
+            const name = path[path.len - 1];
+            const ino = (try self.lookup(dir, name)) orelse continue;
+            try self.remove(dir, ino, name);
+        }
+    }
+
+    /// Punches the blocks of the files on the orphan list: all of a file with no name left,
+    /// those past the end of a file being truncated.
+    pub fn emptyOrphans(self: *Fs) Error!void {
+        const seen = &self.orphans;
+        var ino = self.lastOrphan();
+        var raw: Block = undefined;
+        for (0..orphans_max) |_| {
+            if (ino == 0) return;
+            if (ino > self.geo.inodes_count) return error.Orphans;
+            if ((try seen.getOrPut(self.gpa, ino)).found_existing) return error.Orphans;
+            // An orphan is an inode in use: allocated in its group's bitmap, with a mode. A free
+            // one names no file, and its deletion time is no next.
+            if (!try self.allocated(ino)) return error.Orphans;
+            const f = try self.load(ino, &raw);
+            if (f.inode.mode == 0) return error.Orphans;
+            const from = if (f.inode.links == 0) 0 else f.inode.size / block_size + @intFromBool(f.inode.size % block_size != 0);
+            switch (f.inode.kind()) {
+                .file, .dir => try self.punchFrom(&f.inode, from),
+                .link, .other => {},
+            }
+            // An orphan's next is kept in its deletion time.
+            ino = f.inode.dtime;
+        }
+        return error.Orphans;
+    }
+
+    /// Reads every regular file in the order of its blocks and overwrites each token and private
+    /// key in it, also those that run from one block into another wherever on the disk the two
+    /// lie. It runs before the pass over the disk in its own order, which would cut a token at the
+    /// end of a block and leave its rest in the file's next block.
+    pub fn fileOrderPass(self: *Fs, tokens: []const []const u8) Error!void {
+        var bitmap: Block = undefined;
+        var raw: Block = undefined;
+        const stream = try self.gpa.create(Stream);
+        defer self.gpa.destroy(stream);
+        for (self.geo.groups, 0..) |g, gi| {
+            if (g.flags & ext4.bg_inode_uninit != 0) continue;
+            try self.reader.get(g.ibitmap, &bitmap);
+            for (0..self.geo.ipg) |i| {
+                if (bitmap[i / 8] & (@as(u8, 1) << @intCast(i % 8)) == 0) continue;
+                const ino: u32 = @intCast(gi * self.geo.ipg + i + 1);
+                const f = try self.load(ino, &raw);
+                switch (f.inode.kind()) {
+                    .file => {},
+                    .dir, .link, .other => continue,
+                }
+                if (!f.inode.inUse()) continue;
+                stream.n = 0;
+                stream.carry = .{};
+                var next: u64 = 0;
+                for (try self.extentsOf(&f.inode)) |e| {
+                    for (0..e.len) |k| {
+                        const lblk = @as(u64, e.lblk) + k;
+                        // A hole ends what reads on: the bytes before it are scanned to their end.
+                        if (stream.n > 0 and lblk != next) try self.flush(stream, tokens, true);
+                        if (stream.n == stream_blocks) try self.flush(stream, tokens, false);
+                        try self.reader.get(e.pblk + k, stream.block(stream.n));
+                        stream.pblk[stream.n] = e.pblk + k;
+                        stream.n += 1;
+                        next = lblk + 1;
+                    }
+                }
+                try self.flush(stream, tokens, true);
+            }
+        }
+    }
+
+    /// Scans the blocks of `stream` for what starts in them, all of them when `all`, else all but
+    /// the last few, which a key that starts earlier can still run into; writes those it changed
+    /// and keeps the rest at the front.
+    fn flush(self: *Fs, stream: *Stream, tokens: []const []const u8, all: bool) Error!void {
+        const keep: usize = if (all) 0 else @min(stream.n, look_blocks);
+        const done = stream.n - keep;
+        var dirty: [stream_blocks]bool = @splat(false);
+        _ = try scrubWindow(stream.bytes[0 .. stream.n * block_size], done * block_size, tokens, dirty[0..stream.n], &stream.carry, all);
+        // A key that runs on goes on in the next window, which starts `done` blocks later; a
+        // hole or the file's end ends it.
+        if (all) {
+            stream.carry = .{};
+        } else if (stream.carry.active) {
+            stream.carry.at -= done * block_size;
+        }
+        for (0..done) |b| {
+            if (dirty[b]) try self.s.pwrite(self.h, stream.block(b), stream.pblk[b] * block_size);
+        }
+        for (0..keep) |b| {
+            stream.block(b).* = stream.block(done + b).*;
+            stream.pblk[b] = stream.pblk[done + b];
+            // A block kept and already changed is written when it leaves.
+            if (dirty[done + b]) try self.s.pwrite(self.h, stream.block(b), stream.pblk[b] * block_size);
+        }
+        stream.n = keep;
+    }
+};
+
+/// The longest token overwritten past its prefix.
+pub const token_span_max = 512;
+/// The longest prefix of a token.
+pub const prefix_max = 64;
+/// How far past a block a key that starts in it is read before the window moves on.
+pub const pem_max = 16384;
+/// The blocks a key that starts in a block can run into.
+const look_blocks = pem_max / block_size + 1;
+/// The blocks of a file read at once in its own order.
+const stream_blocks = 64;
+
+const Stream = struct {
+    bytes: [stream_blocks * block_size]u8,
+    pblk: [stream_blocks]u64,
+    n: usize,
+    carry: Carry,
+
+    fn block(self: *Stream, i: usize) *Block {
+        return self.bytes[i * block_size ..][0..block_size];
+    }
+};
+
+/// Zeros `window[i..end]` and marks the 4 KiB blocks it touches in `dirty`.
+fn wipe(window: []u8, i: usize, end: usize, dirty: []bool) void {
+    @memset(window[i..end], 0);
+    if (end == i) return;
+    for (i / block_size..(end - 1) / block_size + 1) |b| {
+        if (b < dirty.len) dirty[b] = true;
+    }
+}
+
+/// The longest private key wiped with no `-----END` line: past it the scrub fails.
+pub const pem_cap = 256 * 1024;
+/// The bytes a window keeps unwiped at its end while a key runs on, so the next window reads
+/// an end line split across the two whole.
+const pem_line = 80;
+
+/// A private key that runs past the end of a window into the next.
+pub const Carry = struct {
+    active: bool = false,
+    /// Where the wipe stopped, in the window it stopped in; the caller moves it into the next.
+    at: usize = 0,
+    /// The bytes of the key wiped so far.
+    wiped: usize = 0,
+};
+
+/// Wipes the private key from `from` through its `-----END ... PRIVATE KEY-----` line, whatever
+/// lies between: base64, header lines, comments, punctuation. With no end line in the window's
+/// usable part, it wipes that part and `carry` says where to go on; in the last window, it wipes
+/// to the end. Returns where the wipe ended. A key wiped past `pem_cap` with no end fails.
+fn wipePem(window: []u8, from: usize, final: bool, dirty: []bool, carry: *Carry) error{Pem}!usize {
+    const end_marker = "-----END ";
+    const tail = "PRIVATE KEY-----";
+    const limit = if (final or window.len < pem_line) window.len else window.len - pem_line;
+    carry.active = false;
+    var found: ?usize = null;
+    var search = from;
+    // Each turn looks at one "-----END " past the last: at most one per byte of the window.
+    while (search < limit) {
+        // Searched in the whole window: an end line that starts before the cut and runs across it
+        // is read whole here. One that starts after the cut is left, unwiped, to the next window.
+        const e = std.mem.indexOfPos(u8, window, search, end_marker) orelse break;
+        if (e >= limit) break;
+        const line = window[e..@min(window.len, e + pem_line)];
+        const line_end = std.mem.indexOfScalar(u8, line, '\n') orelse line.len;
+        if (std.mem.indexOf(u8, line[0..line_end], tail)) |t| {
+            found = e + t + tail.len;
+            break;
+        }
+        search = e + end_marker.len;
+    }
+    const end = found orelse limit;
+    if (found == null and !final) {
+        carry.active = true;
+        carry.at = limit;
+    }
+    if (end > from) {
+        carry.wiped += end - from;
+        wipe(window, from, end, dirty);
+    }
+    if (carry.wiped > pem_cap) return error.Pem;
+    return end;
+}
+
+/// Overwrites every token and private key that starts in `window[0..starts]`, reading what
+/// follows up to the window's end, and first the rest of a key `carry` says runs on into it.
+/// `final` says no window follows. Marks the blocks it changed in `dirty`; returns whether any.
+pub fn scrubWindow(window: []u8, starts: usize, tokens: []const []const u8, dirty: []bool, carry: *Carry, final: bool) error{Pem}!bool {
+    var any = false;
+    var from: usize = 0;
+    if (carry.active) {
+        from = try wipePem(window, carry.at, final, dirty, carry);
+        any = true;
+    }
+    for (tokens) |t| {
+        var at: usize = 0;
+        while (at < starts) {
+            const i = std.mem.indexOfPos(u8, window, at, t) orelse break;
+            if (i >= starts) break;
+            var end = i + t.len;
+            while (end < window.len and end - i < t.len + token_span_max and tokenChar(window[end])) end += 1;
+            wipe(window, i, end, dirty);
+            any = true;
+            at = end;
+        }
+    }
+    const begin = "-----BEGIN ";
+    while (from < starts and !carry.active) {
+        const i = std.mem.indexOfPos(u8, window, from, begin) orelse break;
+        if (i >= starts) break;
+        // A key's first line names it: "-----BEGIN ... PRIVATE KEY-----".
+        const line_end = std.mem.indexOfScalarPos(u8, window, i, '\n') orelse window.len;
+        if (std.mem.indexOf(u8, window[i..@min(line_end, i + pem_line)], "PRIVATE KEY-----") == null) {
+            from = i + begin.len;
+            continue;
+        }
+        carry.wiped = 0;
+        from = try wipePem(window, i, final, dirty, carry);
+        any = true;
+    }
+    return any;
+}
+
+/// Whether `c` can be part of a token after its prefix.
+pub fn tokenChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.';
+}

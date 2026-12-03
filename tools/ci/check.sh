@@ -188,7 +188,8 @@ zig_engine() {
       "$zig" build sim &&
       "$zig" build sim-tiny &&
       "$zig" build loop-sim &&
-      "$zig" build matcher-sim
+      "$zig" build matcher-sim &&
+      "$zig" build storage-sim
   )
 }
 
