@@ -7,7 +7,8 @@
   --ws-radius: 3px;
 }
 
-/* Fill remaining height in .page-shell so footer sits at the bottom. */
+/* The Workshop's content keeps the page's wide measure and fills the height, so the footer sits at the bottom. */
+main.workshop { display: flex; flex-direction: column; width: 100%; max-width: var(--wide); margin: 0 auto; }
 #workshop-root, .ws { flex: 1 0 auto; display: flex; flex-direction: column; }
 .ws {
   padding: 0 var(--gutter) 28px;
@@ -326,7 +327,7 @@ textarea.ws-field { resize: vertical; font-family: var(--sans); line-height: 1.4
 .ws-map-svg .w-opinion { fill: none; stroke: var(--opinion); stroke-width: 1.4; stroke-dasharray: 5 4; }
 .ws-map-svg .w-arr-opinion { fill: var(--opinion); }
 .ws-map-svg .w-mark-opinion { fill: var(--paper); stroke: var(--opinion); stroke-width: 1.5; }
-.ws-map-svg .w-lbl { font-family: var(--mono); font-size: 12px; fill: var(--muted); }
+.ws-map-svg .w-lbl { font-family: var(--mono); font-size: 12px; fill: var(--muted); paint-order: stroke; stroke: var(--paper); stroke-width: 5px; stroke-linejoin: round; }
 .ws-map-svg .w-lbl-fact { fill: var(--ink); }
 .ws-map-svg .ext-box { fill: var(--paper); stroke: var(--line); stroke-width: 1.2; }
 

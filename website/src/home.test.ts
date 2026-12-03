@@ -6,17 +6,8 @@ import { VIDEO_ORDER, VIDEOS, formatClock, mountStage, videoFromQuery } from './
 const read = (file: string) => readFileSync(join(process.cwd(), file), 'utf8');
 const html = read('index.html');
 const css = read('src/style.css');
-const script = [
-  'src/home.ts',
-  'src/instruments/index.ts',
-  'src/instruments/runtime.ts',
-  'src/instruments/draw.ts',
-  'src/instruments/shift.ts',
-  'src/instruments/primitives.ts',
-  'src/instruments/extensions.ts',
-]
-  .map(read)
-  .join('\n');
+const script = read('src/home.ts');
+const journey = read('src/trilogy/sculpture/journey.ts');
 const theme = read('public/theme.js');
 const workshop = read('workshop/index.html');
 const filmSources = [
@@ -53,23 +44,15 @@ describe('the home page', () => {
     expect(doc.querySelector('meta[property="og:title"]')?.getAttribute('content')).toBe('Silo');
   });
 
-  it('orders the hero stage, shift, features, extensions, closing and notice, with no promo strip above the hero', () => {
+  it('is one journey: the hero stage and every card in one section, then the notice, with no promo strip', () => {
     const blocks = [...doc.querySelectorAll('main > *')].map((node) => `${node.tagName}.${node.className.split(' ')[0]}`);
-    expect(blocks).toEqual([
-      'SECTION.hero',
-      'SECTION.band',
-      'SECTION.band',
-      'SECTION.band',
-      'SECTION.band',
-      'DIV.notice',
-    ]);
-    expect([...doc.querySelectorAll('main > section[id]')].map((el) => el.id)).toEqual([
-      'model',
-      'features',
-      'extensions',
-      'deeper',
-    ]);
-    expect(doc.querySelector('main > a.strip, .strip')).toBeNull();
+    expect(blocks).toEqual(['SECTION.hero', 'DIV.notice']);
+    expect(doc.querySelector('.strip, .band, [data-instrument], .axis')).toBeNull();
+    // The cards live inside the stage, after its pinned frame and its controls, so the same canvas stays beside them.
+    const stage = doc.querySelector('[data-video-stage]')!;
+    expect([...stage.children].map((el) => el.className.split(' ')[0])).toEqual(['stage-pin', 'stage-dock', 'steps']);
+    expect(stage.querySelector('.stage-pin [data-stage-viewport]')).not.toBeNull();
+    expect(stage.querySelector('.stage-dock [data-stage-controls]')).not.toBeNull();
     expect([...doc.querySelectorAll('script[type="module"]')].map((node) => node.getAttribute('src'))).toEqual(['/src/home.ts']);
   });
 
@@ -87,40 +70,39 @@ describe('the home page', () => {
   });
 
   it('keeps domain policy like spend budgets and package age in the extensions band, not the core rules card', () => {
-    const featCards = [...doc.querySelectorAll('.prim-list > li.prim')];
-    const rulesCardText = featCards[2]?.textContent ?? '';
+    const rulesCardText = doc.querySelector('[data-step="5"]')?.textContent ?? '';
     expect(rulesCardText).not.toMatch(/spend|package age|\$25/i);
-    const extLead = doc.querySelector('#extensions .band-lead')?.textContent ?? '';
+    const extLead = doc.querySelector('[data-step="7"] .step-body')?.textContent ?? '';
     expect(extLead).toMatch(/spend budgets/i);
     expect(extLead).toMatch(/package-age/i);
     expect(doc.querySelector('main')?.textContent ?? '').not.toMatch(/\bjbd2\b|boundary TLS/i);
   });
 
-  it('presents the shift, four primitives, three example extensions, each beside its live instrument, and one closing action', () => {
-    expect(text('.state-label')).toEqual(['today · inside the environment', 'silo · outside the computer']);
-    expect(text('.prim-list .card-tag')).toEqual([
+  it('tells the story in eight short cards that each name one state of the sculpture, and ends on one action', () => {
+    expect([...doc.querySelectorAll('[data-journey-steps] > [data-step]')].map((el) => el.getAttribute('data-step'))).toEqual([
+      '1', '2', '3', '4', '5', '6', '7', '8',
+    ]);
+    expect(text('.step-tag')).toEqual([
+      'today · inside the environment',
+      'silo · outside the computer',
       'computers',
       'outside record',
       'boundary',
       'rewind & forks',
-    ]);
-    expect(doc.querySelectorAll('.prim-list > li.prim')).toHaveLength(4);
-
-    expect(text('.ext-subhead')).toEqual(['Example extensions built upon the primitives']);
-    expect(text('.ext-grid .ext-badge')).toEqual(['example 01', 'example 02', 'example 03']);
-    expect(text('.ext-grid h3')).toEqual(['Auto-mode, inverted', 'Claims vs. facts', 'Deploy guard']);
-
-    // One instrument per band, decorative to assistive technology: the text beside it says the same.
-    expect([...doc.querySelectorAll('[data-instrument]')].map((el) => el.getAttribute('data-instrument'))).toEqual([
-      'shift',
-      'primitives',
       'extensions',
+      'workshop',
     ]);
-    for (const el of doc.querySelectorAll('[data-instrument]')) expect(el.getAttribute('aria-hidden')).toBe('true');
-
-    // The closing band has one action; the films are reached from the stage, not repeated here.
-    expect(text('#deeper .button span')).toEqual(['Open Workshop']);
+    // Each card is at most two sentences, so the page stays short.
+    for (const body of text('.step-body')) expect((body ?? '').split(/(?<=\.)\s/).length).toBeLessThanOrEqual(2);
+    // Every card but the last can be clicked to bring its state into view.
+    expect([...doc.querySelectorAll('[data-step-go]')].map((el) => el.getAttribute('data-step-go'))).toEqual(['1', '2', '3', '4', '5', '6', '7']);
+    expect(text('.step-examples b')).toEqual(['Auto-mode, inverted', 'Claims vs. facts', 'Deploy guard']);
+    expect(doc.querySelector('.step-examples')?.getAttribute('aria-label')).toBe('Example extensions built upon the primitives');
+    expect(text('[data-step="8"] .button span')).toEqual(['Open Workshop']);
     expect(doc.querySelector('[data-jump-video]')).toBeNull();
+    // The journey draws one state per card, and the close is the mark.
+    expect(journey).toMatch(/export const JOURNEY_LAST = 8;/);
+    expect(journey).toMatch(/paintBrackets/);
   });
 
   it('has the shared header and footer navigation', () => {
@@ -140,6 +122,7 @@ describe('the home page', () => {
     const mainMarkup = html.slice(html.indexOf('<main'));
     expect(mainMarkup).not.toMatch(/(?:fill|stroke|style)="[^"]*#[0-9a-f]{3,8}/i);
     expect(script).not.toMatch(/#[0-9a-f]{3,8}\b/i);
+    expect(journey).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(/i);
     expect(css.replace(/\/\*[\s\S]*?\*\//g, '')).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i);
     for (const src of filmSources) {
       expect(src).not.toMatch(/(?:fill|stroke|color|background|stop-color|border[^:]*)\s*[:=]\s*["']?[^"']*#[0-9a-f]{3,8}\b|rgba?\(/i);

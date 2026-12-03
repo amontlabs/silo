@@ -5,7 +5,7 @@ import './trilogy/trilogy.css';
 import { PlaybackClock } from './trilogy/clock';
 import { TrilogyEngine, activeSubtitleAt, activeTheme } from './trilogy/engine';
 import { FILM_MODULES, FILM_ORDER, FILMS, type FilmCatalogEntry } from './trilogy/registry';
-import { mountHomeInstruments } from './instruments';
+import { JOURNEY_LAST, extensionActAt } from './trilogy/sculpture/journey';
 import type { FilmId, FilmModule } from './trilogy/types';
 
 export type VideoId = FilmId;
@@ -25,6 +25,8 @@ type FullscreenDocument = Document & {
 type FullscreenElement = HTMLElement & {
   webkitRequestFullscreen?: () => Promise<void> | void;
 };
+
+const smoothstep = (u: number) => u * u * (3 - 2 * u);
 
 export function videoFromQuery(search: string): FilmId {
   const param = new URLSearchParams(search).get('watch');
@@ -823,8 +825,11 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     });
   };
 
-  const select = (id: FilmId, { autoplay = false, syncUrl = true }: { autoplay?: boolean; syncUrl?: boolean } = {}) => {
-    if (initialized && id === current && !autoplay) return;
+  const select = (
+    id: FilmId,
+    { autoplay = false, syncUrl = true, force = false }: { autoplay?: boolean; syncUrl?: boolean; force?: boolean } = {},
+  ) => {
+    if (initialized && id === current && !autoplay && !force) return;
 
     const entry = FILMS[id];
     const mod = FILM_MODULES[id];
@@ -926,6 +931,8 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   viewport.addEventListener('click', (event) => {
     const target = event.target as HTMLElement | null;
     if (target?.closest('[data-video-ended], [data-video-play]')) return;
+    // Beside the cards the canvas shows the journey, not a film to start.
+    if (state === 'idle' && journeyOn()) return;
     togglePlay();
   });
 
@@ -938,6 +945,10 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
   viewport.addEventListener('pointermove', (event) => {
     if (state !== 'idle' || reducedMotion || event.pointerType === 'touch') return;
+    if (journeyOn()) {
+      engine.setIdlePointer(null);
+      return;
+    }
     const rect = engine.root.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
     engine.setIdlePointer({
@@ -1315,7 +1326,7 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   }
 
   const handleShortcut = (event: KeyboardEvent, target: HTMLElement | null) => {
-    if (target?.closest('[role="tablist"], [role="menu"]')) return;
+    if (target?.closest('[role="tablist"], [role="menu"], [data-journey-steps]')) return;
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     const key = event.key.toLowerCase();
     if ((key === ' ' && target?.tagName !== 'BUTTON' && target?.tagName !== 'A') || key === 'k') {
@@ -1373,7 +1384,159 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     });
   }
 
-  const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => updateScale()) : null;
+  // ---------- The scroll journey: the idle poster carried beside each card ----------
+  // s is 0 at the top of the page and k when card k's middle reaches the reading line; it chases the
+  // scroll position like a critically damped spring. On desktop the page also moves and scales the
+  // pinned frame beside the cards (--g); on narrow windows the frame stays a band at the top.
+  const pin = stage.querySelector<HTMLElement>('[data-stage-pin]');
+  const stepEls = [...stage.querySelectorAll<HTMLElement>('[data-journey-steps] > [data-step]')];
+  const exampleEls = [...stage.querySelectorAll<HTMLElement>('[data-journey-steps] [data-ext]')];
+  let journeyShown = 0;
+  let journeyVel = 0;
+  let journeyRaf = 0;
+  let journeyLastPerf = Number.NaN;
+  let activeStep = -1;
+  let actingExample = -1;
+  let glide = { wide: false, jx: 0, jy: 0, js: 1 };
+  const journeyOn = () => journeyShown > 0.12;
+
+  const measureGlide = () => {
+    const wide = window.innerWidth >= 900 && Boolean(pin) && stepEls.length > 0;
+    const vpW = viewport.offsetWidth;
+    const vpH = viewport.offsetHeight;
+    if (!wide || !pin || vpW <= 0 || vpH <= 0) {
+      glide = { wide: false, jx: 0, jy: 0, js: 1 };
+      return;
+    }
+    const pinRect = pin.getBoundingClientRect();
+    const header = parseFloat(getComputedStyle(pin).top) || 0;
+    const left = stepEls[0].getBoundingClientRect().right + 40;
+    const right = document.documentElement.clientWidth - 24;
+    const js = Math.max(0.4, Math.min(1, (right - left) / vpW));
+    const availH = window.innerHeight - header;
+    const jx = right - js * (vpW + viewport.offsetLeft) - pinRect.left;
+    const jy = Math.max(0, (availH - js * vpH) / 2) - js * viewport.offsetTop;
+    glide = { wide: true, jx, jy, js };
+    stage.style.setProperty('--jx', `${jx.toFixed(1)}px`);
+    stage.style.setProperty('--jy', `${jy.toFixed(1)}px`);
+    stage.style.setProperty('--js', js.toFixed(4));
+  };
+
+  const journeyTarget = () => {
+    if (!stepEls.length || stage.classList.contains('is-fullscreen')) return 0;
+    const vh = window.innerHeight;
+    const y = window.scrollY;
+    let line = vh * 0.5;
+    if (!glide.wide && pin) {
+      const top = parseFloat(getComputedStyle(pin).top) || 0;
+      const band = top + pin.offsetHeight;
+      line = band + (vh - band) * 0.42;
+    }
+    const anchors = [0];
+    for (const el of stepEls) {
+      const r = el.getBoundingClientRect();
+      anchors.push(Math.max(anchors[anchors.length - 1] + 1, r.top + y + r.height / 2 - line));
+    }
+    if (y <= anchors[1]) return Math.max(0, y / anchors[1]);
+    for (let k = 1; k < anchors.length - 1; k++) {
+      if (y < anchors[k + 1]) return k + (y - anchors[k]) / (anchors[k + 1] - anchors[k]);
+    }
+    return JOURNEY_LAST;
+  };
+
+  /** Where the page would be scrolled for card k to sit on the reading line. */
+  const scrollForStep = (k: number) => {
+    const el = stepEls[k - 1];
+    if (!el) return null;
+    const vh = window.innerHeight;
+    let line = vh * 0.5;
+    if (!glide.wide && pin) {
+      const top = parseFloat(getComputedStyle(pin).top) || 0;
+      const band = top + pin.offsetHeight;
+      line = band + (vh - band) * 0.42;
+    }
+    const r = el.getBoundingClientRect();
+    return Math.max(0, r.top + window.scrollY + r.height / 2 - line);
+  };
+
+  const applyJourney = (now: number) => {
+    const s = journeyShown;
+    const g = glide.wide ? smoothstep(Math.min(1, s / 0.85)) : 0;
+    stage.style.setProperty('--g', g.toFixed(4));
+    const dockOut = Math.min(1, Math.max(0, window.scrollY / 140));
+    stage.style.setProperty('--dock-out', dockOut.toFixed(3));
+    stage.classList.toggle('is-journey', journeyOn());
+    stage.classList.toggle('is-docked-out', dockOut >= 0.99);
+    const k = s >= 0.5 ? Math.min(JOURNEY_LAST, Math.round(s)) : -1;
+    if (k !== activeStep) {
+      activeStep = k;
+      stepEls.forEach((el, i) => el.classList.toggle('is-active', i + 1 === k));
+    }
+    const acting = k === 7 && state === 'idle' ? extensionActAt(idleClock(now)) : -1;
+    if (acting !== actingExample) {
+      actingExample = acting;
+      exampleEls.forEach((el, i) => el.classList.toggle('is-acting', i === acting));
+    }
+    const vpScale = viewport.offsetWidth / 1920;
+    engine.setJourney(s, vpScale * (1 + g * (glide.js - 1)));
+    // A film that has ended gives the canvas back to the journey once the reader moves on.
+    if (state === 'ended' && s > 0.6) select(current, { autoplay: false, force: true });
+  };
+
+  const journeyFrame = (now: number) => {
+    journeyRaf = 0;
+    if (destroyed) return;
+    const dt = Number.isNaN(journeyLastPerf) ? 1 / 60 : Math.min(0.05, Math.max(0, (now - journeyLastPerf) / 1000));
+    journeyLastPerf = now;
+    const target = journeyTarget();
+    if (reducedMotion) {
+      journeyShown = target;
+      journeyVel = 0;
+    } else {
+      const w = 9;
+      journeyVel += (w * w * (target - journeyShown) - 2 * w * journeyVel) * dt;
+      journeyShown += journeyVel * dt;
+      if (Math.abs(target - journeyShown) < 0.0006 && Math.abs(journeyVel) < 0.004) {
+        journeyShown = target;
+        journeyVel = 0;
+      }
+    }
+    applyJourney(now);
+    // The ambient loop repaints the poster every frame; when it is off (reduced motion, a hidden tab), paint once.
+    if (state === 'idle' && !rafId) engine.renderIdle(idleClock(now));
+    const moving = journeyShown !== target || journeyVel !== 0 || (journeyShown >= 6.5 && journeyShown <= 7.5 && state === 'idle');
+    if (moving && !document.hidden) journeyRaf = requestAnimationFrame(journeyFrame);
+    else journeyLastPerf = Number.NaN;
+  };
+  const wakeJourney = () => {
+    if (!journeyRaf && !destroyed) journeyRaf = requestAnimationFrame(journeyFrame);
+  };
+  const onJourneyResize = () => {
+    measureGlide();
+    wakeJourney();
+  };
+  window.addEventListener('scroll', wakeJourney, { passive: true });
+  window.addEventListener('resize', onJourneyResize);
+
+  stepEls.forEach((el, i) => {
+    el.addEventListener('click', (event) => {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('a')) return;
+      const k = i + 1;
+      // Reading a card wants its picture: a film in progress hands the canvas back.
+      if (state !== 'idle' && k < JOURNEY_LAST) select(current, { autoplay: false, force: true });
+      const top = scrollForStep(k);
+      if (top !== null) window.scrollTo({ top, behavior: reducedMotion ? 'auto' : 'smooth' });
+    });
+  });
+
+  const resizeObserver =
+    typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(() => {
+          updateScale();
+          onJourneyResize();
+        })
+      : null;
   resizeObserver?.observe(viewport);
   window.addEventListener('resize', updateScale);
 
@@ -1421,6 +1584,8 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   syncSpeedUi();
   syncMuteUi();
   select(current, { autoplay: false, syncUrl: false });
+  measureGlide();
+  wakeJourney();
 
   return {
     select,
@@ -1447,11 +1612,13 @@ export function mountStage(root: HTMLElement = document.body): StageController |
       document.removeEventListener('pointerdown', onDocPointerDown);
       document.removeEventListener('keydown', onDocKeyDown);
       document.removeEventListener('visibilitychange', onVisibility);
+      if (journeyRaf) cancelAnimationFrame(journeyRaf);
+      window.removeEventListener('scroll', wakeJourney);
+      window.removeEventListener('resize', onJourneyResize);
     },
   };
 }
 
 if (typeof document !== 'undefined' && document.querySelector('[data-video-stage]')) {
   mountStage(document.body);
-  mountHomeInstruments(document);
 }

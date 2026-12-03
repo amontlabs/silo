@@ -1,6 +1,8 @@
 import type { StageCanvasController, StageCanvasOptions, StagePointer, ThemeMode } from '../types';
 import { SwarmPointerState, paintPointerField, reactSwarmToPointer } from './interactive';
 import { angDiff, clamp, eIO, eO, lerp, seg, TAU, type Pt } from './math';
+import { COL_CORE, paintCore } from './collimator';
+import { Journey } from './journey';
 import { Flex } from './membrane';
 import { Painter, STAGE_H, STAGE_W, buildField } from './paint';
 import { NP, assignByX, type SwarmSeeds } from './swarm';
@@ -436,6 +438,11 @@ export function createSculptureStage(
 
   let transition: ActiveTransition | null = null;
   let lastMorphedPose: SculpturePose | null = null;
+
+  // The home page's scroll journey over the idle poster: 0 is the poster itself.
+  const journey = new Journey();
+  let journeyS = 0;
+  let journeyScale = 0.5;
 
   const resetPointer = () => {
     rawPtr = null;
@@ -1204,6 +1211,77 @@ export function createSculptureStage(
     return true;
   };
 
+  /**
+   * The idle poster carried through the scroll journey: the same agents, boundary and control as the
+   * live poster, blended into the journey's states as s grows from 0 and back again as it returns.
+   */
+  const drawJourney = (motionT: number): boolean => {
+    if (!film.evalPosterPose || !film.drawPosterChrome) return false;
+    // Lines and points keep their on-screen weight however far the page has scaled the stage down.
+    painter.begin(pal, k, journeyScale);
+    const meta = film.evalPosterPose(motionT, toX, toY);
+    const s = journeyS;
+    const w = eIO(clamp(s));
+    const f = journey.compose(s, motionT, meta.seeds, journeyScale, reduced);
+
+    for (let i = 0; i < NP; i++) {
+      curX[i] = lerp(toX[i], f.x[i], w);
+      curY[i] = lerp(toY[i], f.y[i], w);
+      curSize[i] = lerp(1, f.size[i], w);
+    }
+    const jm = f.mems[0];
+    const geo = { x: lerp(meta.mem.x, jm.x, w), y: lerp(meta.mem.y, jm.y, w), R: lerp(meta.mem.R, jm.R, w) };
+    const ctrl = {
+      x: lerp(meta.amber.x, f.ctrl.x, w),
+      y: lerp(meta.amber.y, f.ctrl.y, w),
+      r: lerp(meta.amber.r, f.ctrl.r, w),
+      a: lerp(1, f.ctrl.a, w),
+    };
+
+    const moats = [{ x: geo.x, y: geo.y, r: lerp(meta.primaryMoatR, jm.R + 26, w), a: lerp(1, clamp(jm.a), w) }];
+    for (let j = 1; j < f.moats.length; j++) moats.push({ ...f.moats[j], a: f.moats[j].a * w });
+    paintFieldWithMoats(painter, field, lerp(1, f.field, w), moats);
+
+    // the poster's own primitives leave as the first card arrives
+    const outP = 1 - eO(seg(s, 0, 0.55));
+    if (outP > 0.004) film.drawPosterChrome(painter, motionT, { progress: outP, dir: 'out', geo, amber: ctrl, controlFocus: 0 });
+
+    journey.paintUnder(painter, f, w);
+    paintSwarmDots(painter, curX, curY, meta.seeds.sn, curSize, 1, 0);
+    // agents caught in a fault, before the rewind
+    const c = painter.ctx;
+    c.beginPath();
+    let hot = 0;
+    for (let i = 0; i < NP; i++) {
+      if (f.hot[i] < 0.05 || curSize[i] < 0.05) continue;
+      const r = painter.PR * meta.seeds.sn[i] * curSize[i] * 1.15;
+      c.moveTo(curX[i] + r, curY[i]);
+      c.arc(curX[i], curY[i], r, 0, TAU);
+      hot = Math.max(hot, f.hot[i]);
+    }
+    if (hot > 0) {
+      c.globalAlpha = clamp(hot * w);
+      c.fillStyle = css(pal.bad);
+      c.fill();
+      c.globalAlpha = 1;
+    }
+
+    // the primary boundary: the poster's ring becoming the journey's
+    f.mems[0] = { ...jm, x: geo.x, y: geo.y, R: geo.R, a: lerp(1, jm.a, w), dash: jm.dash * w, dbl: jm.dbl * w, hull: jm.hull * w };
+    journey.paintMems(painter, f, w);
+    const lblA = 1 - seg(s, 0, 0.4);
+    if (lblA > 0.004) {
+      painter.text(meta.label.text, geo.x, geo.y - geo.R + meta.label.yOff, { align: 'center', color: pal.muted, alpha: lblA });
+    }
+    journey.paintOver(painter, f, w);
+
+    if (ctrl.a > 0.004 && ctrl.r > 0.05) {
+      paintCore(painter, ctrl.x, ctrl.y, ctrl.r, COL_CORE * 5.4, f.ctrl.morph * w, pal.accent, ctrl.a);
+    }
+    lastMorphedPose = null;
+    return true;
+  };
+
   const trProgress = (tr: ActiveTransition) => (tr.dur <= 0 ? 1 : clamp((nowSec() - tr.startSec) / tr.dur));
 
   const paint = () => {
@@ -1243,6 +1321,7 @@ export function createSculptureStage(
     }
 
     if (last.poster) {
+      if (journeyS > 0.0005 && !options.exportMode && drawJourney(last.motionT)) return;
       film.drawPoster(painter, last.motionT, field, stepPointer(last.motionT), pointerState);
     } else {
       film.draw(painter, last.t, field, last.motionT);
@@ -1516,6 +1595,13 @@ export function createSculptureStage(
         resetPointer();
       }
       paint();
+    },
+    setJourney(s: number, scale: number) {
+      const next = Number.isFinite(s) ? Math.max(0, s) : 0;
+      const nextScale = Number.isFinite(scale) && scale > 0 ? scale : viewScale;
+      if (next === journeyS && nextScale === journeyScale) return;
+      journeyS = next;
+      journeyScale = nextScale;
     },
     setViewScale(scale: number) {
       const next = Number.isFinite(scale) && scale > 0 ? scale : 1;

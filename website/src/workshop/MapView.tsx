@@ -129,8 +129,8 @@ export function MapView({
 
             {/* WIRES: what runs where, what crosses the boundary, and how facts, reports and opinions travel */}
             <path className="w-line" d="M192 106 H212" /><polygon className="w-arr" points="216,106 209,102 209,110" />
-            <path className="w-line" d="M382 106 H426" /><polygon className="w-arr" points="430,106 423,102 423,110" />
-            <text className="w-lbl" x="398" y="124" textAnchor="middle">runs</text>
+            <path className="w-line" d="M372 106 H426" /><polygon className="w-arr" points="430,106 423,102 423,110" />
+            <text className="w-lbl" x="394" y="96" textAnchor="middle">runs</text>
             <path className="w-line" d="M628 90 H672" /><polygon className="w-arr" points="676,90 669,86 669,94" />
             <path className="w-line" d="M628 172 H672" /><polygon className="w-arr" points="676,172 669,168 669,176" />
             <circle className="w-ctrl" cx="664" cy="90" r="4.5" />
@@ -162,11 +162,11 @@ export function MapView({
             </g>
 
             <g className={nodeClass('engine')} data-part="engine" role="button" tabIndex={0} aria-pressed={selectedPart === 'engine'} onClick={() => onSelectPart('engine')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('engine'))}>
-              <rect className="nbox" x="216" y="64" width="166" height="86" rx="3" />
+              <rect className="nbox" x="216" y="64" width="156" height="86" rx="3" />
               <text className="n-title" x="228" y="87">The engine</text>
               <text className="n-role" x="228" y="105">{MAP_ROLES.engine}</text>
-              <rect className="n-bar-bg" x="228" y="119" width="142" height="4" rx="2" />
-              {barWidth(p('engine'), 142) > 0 ? <rect className="n-bar-fg" x="228" y="119" width={barWidth(p('engine'), 142)} height="4" rx="2" /> : null}
+              <rect className="n-bar-bg" x="228" y="119" width="132" height="4" rx="2" />
+              {barWidth(p('engine'), 132) > 0 ? <rect className="n-bar-fg" x="228" y="119" width={barWidth(p('engine'), 132)} height="4" rx="2" /> : null}
               <text className="n-stat" x="228" y="138">{nodeStat(p('engine'))}</text>
             </g>
 

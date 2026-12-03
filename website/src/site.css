@@ -223,67 +223,24 @@ svg.go {
   top: 10px;
 }
 
-/* The frame: two inner lines with an outer rail beside each, the full height of the window. */
-.page-shell {
-  max-width: 1136px;
-  /* At least as tall as the window (on a phone, the window under its toolbars), so the footer is always the last row. */
+/* Every page: header, content, footer, on open mineral paper. The header and footer follow the wide
+   measure, so the brand and the links sit in the same place on every page. */
+.site {
   min-height: 100vh;
   min-height: 100dvh;
   display: flex;
   flex-direction: column;
-  /* Room under the last row, so its diamonds never touch the window's edge. */
-  padding-bottom: 32px;
-  margin: 0 auto;
-  border-left: 1px solid var(--line);
-  border-right: 1px solid var(--line);
-  position: relative;
 }
-/* The content takes what the window leaves over. */
-.page-shell > main {
+.site > main {
   flex: 1 0 auto;
-  display: flex;
-  flex-direction: column;
 }
-.page-shell:before,
-.page-shell:after {
-  content: "";
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 1px;
-  background: var(--line);
-  pointer-events: none;
-}
-.page-shell:before {
-  left: -25px;
-}
-.page-shell:after {
-  right: -25px;
-}
-/* A row of the frame: a line under it, with a small ring where that line meets each side (a hollow
-   diamond would read as an opinion). */
-.joint {
-  position: relative;
+.site > .site-header {
   border-bottom: 1px solid var(--line);
 }
-.joint:before,
-.joint:after {
-  content: "";
-  position: absolute;
-  width: 7px;
-  height: 7px;
-  border: 1px solid var(--wire);
-  border-radius: 50%;
-  background: var(--paper);
-  bottom: -4px;
-  z-index: 2;
-  pointer-events: none;
-}
-.joint:before {
-  left: -4px;
-}
-.joint:after {
-  right: -4px;
+.site > .site-header,
+.site > .site-footer {
+  padding-left: max(var(--gutter), (100% - var(--wide)) / 2 + var(--gutter));
+  padding-right: max(var(--gutter), (100% - var(--wide)) / 2 + var(--gutter));
 }
 
 /* Footer: one short row of links, the same on every page */
@@ -316,12 +273,6 @@ svg.go {
   background: color-mix(in srgb, var(--paper) 96%, transparent);
   backdrop-filter: blur(12px);
   z-index: 10;
-  /* Over the frame's lines and a little beyond, so a row's diamonds scrolling under it never show half. */
-  box-shadow:
-    -1px 0 0 var(--line),
-    1px 0 0 var(--line),
-    -6px 0 0 var(--paper),
-    6px 0 0 var(--paper);
 }
 .brand {
   display: inline-flex;
@@ -485,39 +436,10 @@ svg.go {
   visibility: visible;
 }
 
-@media (max-width: 1220px) {
-  .page-shell {
-    margin: 0 40px;
-  }
-  .page-shell:before {
-    left: -20px;
-  }
-  .page-shell:after {
-    right: -20px;
-  }
-}
-@media (max-width: 900px) {
-  .page-shell {
-    margin: 0 25px;
-  }
-  .page-shell:before {
-    left: -13px;
-  }
-  .page-shell:after {
-    right: -13px;
-  }
-}
 @media (max-width: 640px) {
   :root {
     --gutter: 16px;
     --header-height: 61px;
-  }
-  .page-shell {
-    margin: 0 15px;
-  }
-  .page-shell:before,
-  .page-shell:after {
-    display: none;
   }
   .site-header {
     gap: 20px;

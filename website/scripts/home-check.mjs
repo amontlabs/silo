@@ -140,7 +140,8 @@ try {
   // 1. Above-the-fold check on desktop screens
   for (const screen of ABOVE_FOLD) {
     const { page, close } = await open(screen);
-    const stageBottom = await page.evaluate(() => document.querySelector('[data-video-stage]').getBoundingClientRect().bottom);
+    // The stage element runs on beside the cards; its hero part (frame, controls, tabs) is what must fit.
+    const stageBottom = await page.evaluate(() => document.querySelector('[data-stage-dock]').getBoundingClientRect().bottom);
     if (stageBottom > screen[1] + 2) {
       problems.add(`${screen.join('x')}: stage ends at ${Math.round(stageBottom)}px, below ${screen[1]}px fold`);
     }
