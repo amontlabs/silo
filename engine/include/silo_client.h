@@ -1,5 +1,5 @@
 /*
- * silo_client.h: the C interface of Silo's engine client, protocol v2.
+ * silo_client.h: the C interface of Silo's engine client, protocol v3.
  *
  * The app links libsilo_client and calls these functions; the engine runs as its own program
  * and the client speaks to it on its Unix socket.

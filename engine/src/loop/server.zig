@@ -801,6 +801,17 @@ pub const Engine = struct {
     /// Once an input is durable and its caller answered: the events to every follower and the
     /// effects to the driver.
     fn publish(self: *Engine, outputs: *const core.Outputs) void {
+        // A computer dropped no longer keeps a place for its helper's exit in the sink.
+        if (outputs.events) |range| {
+            var seq = range.first;
+            while (seq <= range.last) : (seq += 1) {
+                const record = self.rt.state().ring.get(seq) orelse continue;
+                switch (record.event) {
+                    .computer_dropped => |d| self.sink.forget(d.computer),
+                    else => {},
+                }
+            }
+        }
         for (&self.conns) |*c| {
             if (c.live() and c.follow != null) self.pushEvents(c);
         }

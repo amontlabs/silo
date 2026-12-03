@@ -390,21 +390,32 @@ pub fn callbackPort(url: []const u8) ValidationError!?u16 {
     var seen = false;
     while (params.next()) |param| {
         const eq = std.mem.indexOfScalar(u8, param, '=') orelse param.len;
+        // Every parameter's name and value decode and hold no control byte, whatever its name:
+        // what a browser and the engine read of the query is then the same text.
         var name_buf: [api.Url.capacity]u8 = undefined;
         const name = percentDecode(param[0..eq], &name_buf) orelse return error.InvalidInput;
+        var buf: [api.Url.capacity]u8 = undefined;
+        const value = if (eq == param.len) "" else percentDecode(param[eq + 1 ..], &buf) orelse return error.InvalidInput;
+        if (holdsControl(name) or holdsControl(value)) return error.InvalidInput;
         if (!std.mem.eql(u8, name, "redirect_uri")) continue;
         // Two `redirect_uri` would let the browser and the engine read different ones.
         if (seen) return error.InvalidInput;
         seen = true;
         if (eq == param.len) return error.InvalidInput;
-        var buf: [api.Url.capacity]u8 = undefined;
-        const value = percentDecode(param[eq + 1 ..], &buf) orelse return error.InvalidInput;
         for (value) |c| {
             if (c <= 0x20 or c > 0x7e) return error.InvalidInput;
         }
         found = try loopbackPort(value);
     }
     return found;
+}
+
+/// Whether `bytes` holds a control byte: one below a space, or delete.
+fn holdsControl(bytes: []const u8) bool {
+    for (bytes) |c| {
+        if (c < 0x20 or c == 0x7f) return true;
+    }
+    return false;
 }
 
 /// The port of `uri` when it is `http` to `localhost`, `127.0.0.1` or `[::1]`; null for a URI to
@@ -589,4 +600,16 @@ test "a callback port is read only from the query, by the decoded name, and only
             return err;
         };
     }
+}
+
+test "a control byte is refused in any parameter of the query, named redirect_uri or not" {
+    for ([_][]const u8{ "?foo%00bar=1", "?foo%0abar=1", "?foo=a%0db", "?foo=%7f", "?x%1f=1&redirect_uri=http://localhost:8085/" }) |query| {
+        var buf: [256]u8 = undefined;
+        const url = try std.fmt.bufPrint(&buf, "https://auth.example.com/a{s}", .{query});
+        std.testing.expectError(error.InvalidInput, callbackPort(url)) catch |err| {
+            std.debug.print("taken: {s}\n", .{query});
+            return err;
+        };
+    }
+    try std.testing.expectEqual(@as(?u16, null), try callbackPort("https://auth.example.com/a?foo=bar%20baz"));
 }

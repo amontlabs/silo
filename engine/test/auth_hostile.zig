@@ -218,6 +218,8 @@ test "the client checks the engine's user before it sends a byte" {
     try r.stop(gpa);
 }
 
+// The welcome's own nonce, echoed exactly, from a peer whose audit token is another: refused by
+// the token alone, as `Challenge.accepts` compares it.
 test "a message is taken only from the peer the welcome was sent to: one that became another process is refused" {
     var tmp = try support.TmpDir.make("auth-challenge");
     defer tmp.remove();
@@ -253,10 +255,12 @@ test "a message is taken only from the peer the welcome was sent to: one that be
     try r.stop(gpa);
 }
 
-/// The child's side of the test below: it connects, is welcomed, hands its nonce to its parent
+/// The child's side of the test below: it connects to its parent's socket `probe`, so the parent
+/// reads its audit token, then to the engine; it is welcomed, hands its nonce to its parent
 /// through `out`, waits for a byte on `in`, then registers echoing that nonce. It exits 0 when
 /// registered. It allocates nothing: the process it was forked from has other threads.
-fn registerAsChild(path: []const u8, buf: *socket.FrameBuf, in: c_int, out: c_int) u8 {
+fn registerAsChild(probe: []const u8, path: []const u8, buf: *socket.FrameBuf, in: c_int, out: c_int) u8 {
+    _ = socket.connect(probe) catch return 1;
     const fd = socket.connect(path) catch return 2;
     socket.setTimeouts(fd, 5000);
     var h: api.Hello = .{ .versions = .{}, .role = .command };
@@ -297,17 +301,43 @@ test "on a Mac, a nonce the engine welcomed another real process with is refused
     var to_child: [2]c_int = undefined;
     var to_parent: [2]c_int = undefined;
     if (std.c.pipe(&to_child) != 0 or std.c.pipe(&to_parent) != 0) return error.PipeFailed;
-    defer for ([_]c_int{ to_child[0], to_child[1], to_parent[0], to_parent[1] }) |fd| sys.close(fd);
+    // A socket of this test's own, whose peers' audit tokens it reads from the kernel.
+    var probe_buf: sys.PathBuf = undefined;
+    const probe = try std.fmt.bufPrint(&probe_buf, "{s}/probe.sock", .{tmp.path()});
+    const probe_fd = try socket.listen(probe);
+    defer sys.close(probe_fd);
 
     const child = std.c.fork();
     if (child < 0) return error.ForkFailed;
-    if (child == 0) std.c._exit(registerAsChild(path, child_buf, to_child[0], to_parent[1]));
+    if (child == 0) {
+        // Each side keeps only its own ends of the pipes, so an end closed is seen as one.
+        sys.close(to_child[1]);
+        sys.close(to_parent[0]);
+        std.c._exit(registerAsChild(probe, path, child_buf, to_child[0], to_parent[1]));
+    }
+    sys.close(to_child[0]);
+    sys.close(to_parent[1]);
+    defer sys.close(to_child[1]);
+    defer sys.close(to_parent[0]);
     var child_waited = false;
     defer if (!child_waited) {
         _ = std.c.kill(child, std.c.SIG.KILL);
         var st: c_int = 0;
         _ = std.c.waitpid(child, &st, 0);
     };
+
+    // The kernel gives each process its own audit token: the child's names the child.
+    const child_peer = (try socket.acceptNext(probe_fd)) orelse return error.TestUnexpectedResult;
+    defer sys.close(child_peer);
+    const own_fd = try socket.connect(probe);
+    defer sys.close(own_fd);
+    const own_peer = (try socket.acceptNext(probe_fd)) orelse return error.TestUnexpectedResult;
+    defer sys.close(own_peer);
+    const child_token = io.peer_auth.peerToken(child_peer) orelse return error.TestUnexpectedResult;
+    const own_token = io.peer_auth.peerToken(own_peer) orelse return error.TestUnexpectedResult;
+    try testing.expect(!std.mem.eql(u32, &child_token, &own_token));
+    try testing.expectEqual(@as(u32, @intCast(child)), child_token[5]);
+    try testing.expectEqual(@as(u32, @intCast(std.c.getpid())), own_token[5]);
 
     var nonce: [api.nonce_size]u8 = undefined;
     try testing.expectEqual(@as(isize, nonce.len), std.c.read(to_parent[0], &nonce, nonce.len));

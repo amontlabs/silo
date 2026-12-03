@@ -1,4 +1,4 @@
-//! The engine's saved formats (`formats-carry-versions`): a saved state, of version 5, and a slot
+//! The engine's saved formats (`formats-carry-versions`): a saved state, of version 6, and a slot
 //! of the log, of version 2. Both start with their format's version, carry a SHA-256 checksum,
 //! and encode every field explicitly through the protocol's codec, never as raw memory. A reader
 //! states the formats it reads and refuses any other with a named error.
