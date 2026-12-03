@@ -1,0 +1,636 @@
+//! The helper's reader of the computer's report rings: the region Silo's kernel writes in place
+//! (`vm/kernel/patches/0001` to `0008`, format version 3, magic "SILORNG3"), read by the host
+//! with no exit to it per report.
+//!
+//! Layout of the region, little endian:
+//!
+//!   0      control: magic u64, version u32, rec_size u32, nrings u32, stat_cpus u32,
+//!          stat_size u32, coalesce u32, epoch u64, mono u64, argv_max u32, names u32,
+//!          data_off[2] u64, nslots[2] u64, rawblk u32, rate u32
+//!   512    ring 0's control, then ring 1's at 1024, 512 bytes each: head u64 at 0
+//!          (sequence number | drops << 32 | generation << 56), drops_total u64 at 128,
+//!          drops_rate u64 at 136, tail u64 at 256 (written by the host only)
+//!   4096   counters, one block per CPU (not read here)
+//!   65536  the rings: 64-byte slots, each ring a power of two of them
+//!
+//! A slot is committed when its first word is its 32-bit sequence number + 1 (so 1 to 2^32).
+//! The host reads slot `tail` while that word is `(tail mod 2^32) + 1`, then moves `tail`. A
+//! record with text is followed, in the same reservation, by its pieces (kind 31): flags bits 8
+//! to 15 of the record say how many, each piece's flags hold its index and how many of its 48
+//! bytes are text. A record's `drops` field holds, in bits 0 to 23, exactly how many records of
+//! its ring were dropped just before it (`SILO_F_DROPS_MORE`, 0x80, when that count reached its
+//! limit) and, in bits 24 to 31, the host's generation its reservation saw. The host changes the
+//! generation in both heads while no vCPU runs, when it restores or forks the computer.
+//!
+//! Everything in the region is the guest's to write, the control block too, at any moment. So
+//! the layout is read once, checked, and kept; the tail is the reader's own count, written out
+//! and never read back; each slot is copied once and only the copy is read; every loop is bounded
+//! by the ring's size and the caller's budget. Nothing a guest writes stops the reader: a slot out
+//! of place is counted and passed over.
+
+const std = @import("std");
+
+pub const magic: u64 = 0x33474e524f4c4953; // "SILORNG3"
+pub const version: u32 = 3;
+pub const rec_size = 64;
+pub const rings = 2;
+pub const ring_ctl_off = 512;
+pub const ring_ctl_size = 512;
+pub const head_off = 0;
+pub const drops_total_off = 128;
+pub const drops_rate_off = 136;
+pub const tail_off = 256;
+pub const data_off_min = 65536;
+pub const piece_bytes = 48;
+/// The most pieces a record names: flags bits 8 to 15.
+pub const pieces_max = 255;
+pub const text_max = pieces_max * piece_bytes;
+/// A ring holds at most 2^31 records: sequence numbers are 32 bits.
+pub const slots_max: u64 = 1 << 31;
+
+pub const seq_mask: u64 = 0xffff_ffff;
+pub const drops_max: u32 = 0xff_ffff;
+
+pub const f_thread = 0x01;
+pub const f_dir = 0x02;
+pub const f_trunc = 0x04;
+pub const f_fault = 0x08;
+pub const f_datasync = 0x10;
+pub const f_v6 = 0x20;
+pub const f_udp = 0x40;
+pub const f_drops_more = 0x80;
+
+/// The two rings: processes, and files and sockets.
+pub const Ring = enum(u1) { proc = 0, file = 1 };
+
+/// Kinds of report, as the kernel numbers them.
+pub const Kind = enum(u16) {
+    fork = 1,
+    exec = 2,
+    exit = 3,
+    create = 4,
+    link = 5,
+    unlink = 6,
+    rename = 7,
+    rename_over = 8,
+    write = 9,
+    mmap_write = 10,
+    mmap_shared = 11,
+    tmpfile = 12,
+    setattr = 13,
+    connect = 14,
+    cgroup = 16,
+    sync = 17,
+    tcp_syn = 18,
+    egress = 19,
+    blkwrite = 20,
+    rawsock = 21,
+    udp_send = 22,
+    ptrace = 23,
+    memwrite = 24,
+    piece = 31,
+    _,
+};
+
+/// The ring a kind is written in, or null for a kind no record has.
+pub fn ringOf(kind: Kind) ?Ring {
+    return switch (kind) {
+        .fork, .exec, .exit, .cgroup, .ptrace, .memwrite => .proc,
+        .create, .link, .unlink, .rename, .rename_over, .write, .mmap_write, .mmap_shared, .tmpfile, .setattr, .connect, .sync, .tcp_syn, .egress, .blkwrite, .rawsock, .udp_send => .file,
+        .piece => null,
+        _ => null,
+    };
+}
+
+/// The number of the piece kind, as a slot holds it.
+pub const piece_kind: u16 = 31;
+
+fn sameRing(a: Ring, b: Ring) bool {
+    return switch (a) {
+        .proc => switch (b) {
+            .proc => true,
+            .file => false,
+        },
+        .file => switch (b) {
+            .proc => false,
+            .file => true,
+        },
+    };
+}
+
+pub const LayoutError = error{ TooSmall, BadMagic, BadVersion, BadRecordSize, BadRingCount, BadRing };
+
+/// Where each ring lies, read once from the control block and checked against the region.
+pub const Layout = struct {
+    data_off: [rings]u64,
+    nslots: [rings]u64,
+
+    pub fn parse(region: []const u8) LayoutError!Layout {
+        if (region.len < data_off_min) return error.TooSmall;
+        if (rd(u64, region, 0) != magic) return error.BadMagic;
+        if (rd(u32, region, 8) != version) return error.BadVersion;
+        if (rd(u32, region, 12) != rec_size) return error.BadRecordSize;
+        if (rd(u32, region, 16) != rings) return error.BadRingCount;
+        var l: Layout = .{ .data_off = undefined, .nslots = undefined };
+        var r: usize = 0;
+        while (r < rings) : (r += 1) {
+            const off = rd(u64, region, 56 + 8 * r);
+            const n = rd(u64, region, 72 + 8 * r);
+            if (n == 0 or n > slots_max or !std.math.isPowerOfTwo(n)) return error.BadRing;
+            if (off < data_off_min or off % rec_size != 0) return error.BadRing;
+            const end = std.math.add(u64, off, n * rec_size) catch return error.BadRing;
+            if (end > region.len) return error.BadRing;
+            l.data_off[r] = off;
+            l.nslots[r] = n;
+        }
+        // The two rings never share a slot.
+        const a_end = l.data_off[0] + l.nslots[0] * rec_size;
+        const b_end = l.data_off[1] + l.nslots[1] * rec_size;
+        if (l.data_off[0] < b_end and l.data_off[1] < a_end) return error.BadRing;
+        return l;
+    }
+};
+
+fn rd(comptime T: type, bytes: []const u8, at: usize) T {
+    return std.mem.readInt(T, bytes[at..][0..@sizeOf(T)], .little);
+}
+
+fn wr(comptime T: type, bytes: []u8, at: usize, v: T) void {
+    std.mem.writeInt(T, bytes[at..][0..@sizeOf(T)], v, .little);
+}
+
+/// One report, as the reader hands it on.
+pub const Record = struct {
+    ring: Ring,
+    /// The reader's count of this ring's slots before this record: grows past 2^32.
+    seq: u64,
+    kind: Kind,
+    flags: u16,
+    /// Records of this ring dropped just before this one, exactly; with `gap_more`, at least.
+    gap_before: u32,
+    gap_more: bool,
+    /// The host generation the record's reservation saw.
+    generation: u8,
+    /// Reserved before the host's last change of generation: before a restore or a fork.
+    stale: bool,
+    ts: u64,
+    pid: u32,
+    pser: u32,
+    ino: u64,
+    gen: u32,
+    tid: u32,
+    dev: u32,
+    aux32: u32,
+    aux: u64,
+    /// The record's text, from its pieces; empty when it has none.
+    text: []const u8,
+    /// False when a piece was out of place: the text stops before it.
+    text_whole: bool,
+};
+
+/// What the reader passed over or counted, for the helper's own counters.
+pub const Stats = struct {
+    records: u64 = 0,
+    pieces: u64 = 0,
+    /// Records the kernel said it dropped, summed from the records' gap counts.
+    gaps: u64 = 0,
+    gaps_more: u64 = 0,
+    stale: u64 = 0,
+    /// A committed slot that is not a record of this ring: a piece with no record, a kind the
+    /// ring does not hold, or a record whose pieces cannot fit the ring.
+    malformed: u64 = 0,
+    bad_text: u64 = 0,
+};
+
+pub const Sink = struct {
+    ctx: *anyopaque,
+    record: *const fn (ctx: *anyopaque, r: *const Record) void,
+};
+
+/// Why a drain stopped.
+pub const Stop = enum {
+    /// The next slot is not committed yet.
+    empty,
+    /// A record is committed and some of its pieces not yet: it is read whole on a later drain.
+    pieces_pending,
+    /// The caller's budget of slots was spent.
+    budget,
+};
+
+pub const Reader = struct {
+    layout: Layout,
+    /// The host's count of each ring's slots read; only its low 32 bits match a commit word.
+    tail: [rings]u64 = .{ 0, 0 },
+    /// The host's generation now.
+    generation: u8 = 0,
+    stats: Stats = .{},
+
+    pub fn init(region: []const u8) LayoutError!Reader {
+        return .{ .layout = try Layout.parse(region) };
+    }
+
+    fn slot(r: *const Reader, ring: usize, seq: u64) usize {
+        const mask = r.layout.nslots[ring] - 1;
+        return @intCast(r.layout.data_off[ring] + (seq & mask) * rec_size);
+    }
+
+    fn committed(r: *const Reader, region: []const u8, ring: usize, seq: u64) ?[rec_size]u8 {
+        var copy: [rec_size]u8 = undefined;
+        @memcpy(&copy, region[r.slot(ring, seq)..][0..rec_size]);
+        if (rd(u64, &copy, 0) != (seq & seq_mask) + 1) return null;
+        return copy;
+    }
+
+    /// Reads ring `ring`'s committed records, at most `budget` slots, handing each record to
+    /// `sink`, and writes the new tail into the region.
+    pub fn drain(r: *Reader, region: []u8, ring: Ring, budget: usize, sink: Sink) Stop {
+        const ri: usize = @backingInt(ring);
+        const nslots = r.layout.nslots[ri];
+        var text: [text_max]u8 = undefined;
+        var used: usize = 0;
+        defer wr(u64, region, ring_ctl_off + ri * ring_ctl_size + tail_off, r.tail[ri]);
+        while (used < budget) {
+            const seq = r.tail[ri];
+            const rec = r.committed(region, ri, seq) orelse return .empty;
+            const kind: Kind = @fromBackingInt(@intCast(rd(u16, &rec, 8)));
+            const flags = rd(u16, &rec, 10);
+            const n_pieces: u64 = flags >> 8;
+            const in_ring = if (ringOf(kind)) |k| sameRing(k, ring) else false;
+            const fits = in_ring and n_pieces + 1 <= nslots;
+            if (!fits) {
+                r.stats.malformed += 1;
+                r.tail[ri] += 1;
+                used += 1;
+                continue;
+            }
+            if (used + 1 + n_pieces > budget and used > 0) return .budget;
+            // Every piece must be committed before the record is read: they were reserved
+            // together, so the kernel is writing them now.
+            var i: u64 = 0;
+            while (i < n_pieces) : (i += 1) {
+                if (r.committed(region, ri, seq + 1 + i) == null) return .pieces_pending;
+            }
+            var text_len: usize = 0;
+            var whole = true;
+            i = 0;
+            while (i < n_pieces) : (i += 1) {
+                const p = r.committed(region, ri, seq + 1 + i) orelse {
+                    // Overwritten between the two reads: a guest that rewrites its own ring.
+                    whole = false;
+                    break;
+                };
+                const p_kind = rd(u16, &p, 8);
+                const p_flags = rd(u16, &p, 10);
+                const index = p_flags & 0xff;
+                const bytes = p_flags >> 8;
+                if (p_kind != piece_kind or index != i or bytes > piece_bytes) {
+                    whole = false;
+                    break;
+                }
+                @memcpy(text[text_len..][0..bytes], p[16..][0..bytes]);
+                text_len += bytes;
+                r.stats.pieces += 1;
+            }
+            if (!whole) r.stats.bad_text += 1;
+            const drops = rd(u32, &rec, 12);
+            const gap = drops & drops_max;
+            const generation: u8 = @intCast(drops >> 24);
+            const stale = generation != r.generation;
+            const record: Record = .{
+                .ring = ring,
+                .seq = seq,
+                .kind = kind,
+                .flags = flags,
+                .gap_before = gap,
+                .gap_more = flags & f_drops_more != 0,
+                .generation = generation,
+                .stale = stale,
+                .ts = rd(u64, &rec, 16),
+                .pid = rd(u32, &rec, 24),
+                .pser = rd(u32, &rec, 28),
+                .ino = rd(u64, &rec, 32),
+                .gen = rd(u32, &rec, 40),
+                .tid = rd(u32, &rec, 44),
+                .dev = rd(u32, &rec, 48),
+                .aux32 = rd(u32, &rec, 52),
+                .aux = rd(u64, &rec, 56),
+                .text = text[0..text_len],
+                .text_whole = whole,
+            };
+            r.stats.records += 1;
+            r.stats.gaps += gap;
+            if (record.gap_more) r.stats.gaps_more += 1;
+            if (stale) r.stats.stale += 1;
+            sink.record(sink.ctx, &record);
+            r.tail[ri] += 1 + n_pieces;
+            used += @intCast(1 + n_pieces);
+        }
+        return .budget;
+    }
+
+    /// Changes the host's generation in both rings' heads. Only while no vCPU runs: a restore or
+    /// a fork of the computer. Every record reserved afterwards carries it.
+    pub fn bumpGeneration(r: *Reader, region: []u8) u8 {
+        r.generation +%= 1;
+        var ri: usize = 0;
+        while (ri < rings) : (ri += 1) {
+            const at = ring_ctl_off + ri * ring_ctl_size + head_off;
+            const head = rd(u64, region, at);
+            wr(u64, region, at, (head & 0x00ff_ffff_ffff_ffff) | (@as(u64, r.generation) << 56));
+        }
+        return r.generation;
+    }
+};
+
+/// The serial a process of the boot has: a 64-bit count, of which records carry 32 bits; past
+/// them a process gets 0, a gap in the chain of creators and never another process's serial
+/// (patch `0002`).
+pub fn serialOf(n: u64) u32 {
+    return if (n > 0 and n <= std.math.maxInt(u32)) @intCast(n) else 0;
+}
+
+const testing = std.testing;
+
+/// A region with a valid layout: ring 0 of `n0` slots and ring 1 of `n1`.
+fn makeRegion(buf: []u8, n0: u64, n1: u64) void {
+    @memset(buf, 0);
+    wr(u64, buf, 0, magic);
+    wr(u32, buf, 8, version);
+    wr(u32, buf, 12, rec_size);
+    wr(u32, buf, 16, rings);
+    wr(u64, buf, 56, data_off_min);
+    wr(u64, buf, 64, data_off_min + n0 * rec_size);
+    wr(u64, buf, 72, n0);
+    wr(u64, buf, 80, n1);
+}
+
+/// The kernel's producer, as patches `0001` and `0003` write it: one head word per ring, a
+/// reservation that takes the drops before it and the host's generation, and a full ring that
+/// counts its records as dropped in head itself.
+const Producer = struct {
+    region: []u8,
+    layout: Layout,
+
+    fn head(p: *Producer, ring: usize) u64 {
+        return rd(u64, p.region, ring_ctl_off + ring * ring_ctl_size + head_off);
+    }
+
+    fn setHead(p: *Producer, ring: usize, v: u64) void {
+        wr(u64, p.region, ring_ctl_off + ring * ring_ctl_size + head_off, v);
+    }
+
+    /// Emits a record of `kind` with `text`; false when the ring was full and it was dropped.
+    fn emit(p: *Producer, ring: usize, kind: Kind, text: []const u8, pid: u32) bool {
+        const n: u32 = @intCast((text.len + piece_bytes - 1) / piece_bytes);
+        const old = p.head(ring);
+        const seq: u32 = @intCast(old & seq_mask);
+        const drops = (old >> 32) & drops_max;
+        const tail: u32 = @intCast(rd(u64, p.region, ring_ctl_off + ring * ring_ctl_size + tail_off) & seq_mask);
+        const fill: u32 = seq -% tail;
+        const size = p.layout.nslots[ring];
+        if (fill > size or n + 1 > size - fill) {
+            const more: u64 = @min(drops + n + 1, @as(u64, drops_max));
+            p.setHead(ring, (old & ~(@as(u64, drops_max) << 32)) | (more << 32));
+            return false;
+        }
+        p.setHead(ring, (old & (@as(u64, 0xff) << 56)) | @as(u64, seq +% n +% 1));
+        const gen: u32 = @intCast(old >> 56);
+        var rec: [rec_size]u8 = @splat(0);
+        wr(u16, &rec, 8, @backingInt(kind));
+        var flags: u16 = @intCast(n << 8);
+        if (drops == drops_max) flags |= f_drops_more;
+        wr(u16, &rec, 10, flags);
+        wr(u32, &rec, 12, @as(u32, @intCast(drops)) | (gen << 24));
+        wr(u32, &rec, 24, pid);
+        p.put(ring, seq, &rec);
+        var i: u32 = 0;
+        while (i < n) : (i += 1) {
+            var piece: [rec_size]u8 = @splat(0);
+            const take = @min(piece_bytes, text.len - i * piece_bytes);
+            wr(u16, &piece, 8, @backingInt(Kind.piece));
+            wr(u16, &piece, 10, @as(u16, @intCast(i)) | (@as(u16, @intCast(take)) << 8));
+            @memcpy(piece[16..][0..take], text[i * piece_bytes ..][0..take]);
+            p.put(ring, seq +% 1 +% i, &piece);
+        }
+        return true;
+    }
+
+    fn put(p: *Producer, ring: usize, seq: u32, rec: *[rec_size]u8) void {
+        wr(u64, rec, 0, @as(u64, seq) + 1);
+        const off = p.layout.data_off[ring] + (seq & (p.layout.nslots[ring] - 1)) * rec_size;
+        @memcpy(p.region[@intCast(off)..][0..rec_size], rec);
+    }
+};
+
+const Seen = struct {
+    records: [512]Record = undefined,
+    texts: [512][256]u8 = undefined,
+    len: usize = 0,
+
+    fn sink(s: *Seen) Sink {
+        return .{ .ctx = s, .record = add };
+    }
+
+    fn add(ctx: *anyopaque, r: *const Record) void {
+        const s: *Seen = @ptrCast(@alignCast(ctx));
+        if (s.len >= s.records.len) return;
+        s.records[s.len] = r.*;
+        const n = @min(r.text.len, 256);
+        @memcpy(s.texts[s.len][0..n], r.text[0..n]);
+        s.records[s.len].text = s.texts[s.len][0..n];
+        s.len += 1;
+    }
+};
+
+test "a region's layout is checked once, and one out of place is refused" {
+    var buf: [data_off_min + 64 * 64]u8 = undefined;
+    makeRegion(&buf, 16, 32);
+    const l = try Layout.parse(&buf);
+    try testing.expectEqual(@as(u64, 16), l.nslots[0]);
+    var bad = buf;
+    wr(u64, &bad, 72, 3);
+    try testing.expectError(error.BadRing, Layout.parse(&bad));
+    bad = buf;
+    wr(u64, &bad, 80, 64);
+    try testing.expectError(error.BadRing, Layout.parse(&bad));
+    bad = buf;
+    wr(u64, &bad, 64, data_off_min);
+    try testing.expectError(error.BadRing, Layout.parse(&bad));
+    bad = buf;
+    wr(u64, &bad, 64, std.math.maxInt(u64) - 63);
+    try testing.expectError(error.BadRing, Layout.parse(&bad));
+    bad = buf;
+    wr(u64, &bad, 0, 0x32474e524f4c4953);
+    try testing.expectError(error.BadMagic, Layout.parse(&bad));
+    try testing.expectError(error.TooSmall, Layout.parse(buf[0..100]));
+}
+
+test "model: the reader gets every record in order with its text, and each gap exactly, across 2^32" {
+    var buf: [data_off_min + 48 * 64]u8 = undefined;
+    makeRegion(&buf, 16, 32);
+    var prng = std.Random.DefaultPrng.init(7);
+    const rand = prng.random();
+    var p: Producer = .{ .region = &buf, .layout = try Layout.parse(&buf) };
+    var reader = try Reader.init(&buf);
+    // Both sides start just below 2^32, so the sequence numbers wrap in the run.
+    const start: u64 = (1 << 32) - 40;
+    var ri: usize = 0;
+    while (ri < rings) : (ri += 1) {
+        p.setHead(ri, start & seq_mask);
+        reader.tail[ri] = start;
+        wr(u64, &buf, ring_ctl_off + ri * ring_ctl_size + tail_off, start);
+    }
+    // The model: per ring, the records emitted and not yet read, each with the drops before it.
+    const Want = struct { kind: Kind, text_len: usize, gap: u32, pid: u32, gen: u8 };
+    var want: [rings][256]Want = undefined;
+    var want_len = [rings]usize{ 0, 0 };
+    var want_at = [rings]usize{ 0, 0 };
+    var dropped = [rings]u32{ 0, 0 };
+    var text_src: [200]u8 = undefined;
+    for (&text_src, 0..) |*b, i| b.* = @intCast('a' + i % 26);
+    var pid: u32 = 1;
+    var step: usize = 0;
+    while (step < 3000) : (step += 1) {
+        const ring = rand.uintLessThan(usize, rings);
+        switch (rand.uintLessThan(u8, 10)) {
+            0...5 => {
+                const kind: Kind = if (ring == 0) .exec else .create;
+                const text_len = rand.uintAtMost(usize, 100);
+                pid += 1;
+                if (p.emit(ring, kind, text_src[0..text_len], pid)) {
+                    if (want_len[ring] >= 256) {
+                        want_len[ring] -= want_at[ring];
+                        std.mem.copyForwards(Want, want[ring][0..want_len[ring]], want[ring][want_at[ring]..][0..want_len[ring]]);
+                        want_at[ring] = 0;
+                    }
+                    want[ring][want_len[ring]] = .{ .kind = kind, .text_len = text_len, .gap = dropped[ring], .pid = pid, .gen = reader.generation };
+                    want_len[ring] += 1;
+                    dropped[ring] = 0;
+                } else {
+                    dropped[ring] += @intCast(1 + (text_len + piece_bytes - 1) / piece_bytes);
+                }
+            },
+            6...8 => {
+                var seen: Seen = .{};
+                const stop = reader.drain(&buf, @fromBackingInt(@intCast(ring)), rand.uintAtMost(usize, 40) + 1, seen.sink());
+                _ = stop;
+                for (seen.records[0..seen.len]) |r| {
+                    try testing.expect(want_at[ring] < want_len[ring]);
+                    const w = want[ring][want_at[ring]];
+                    want_at[ring] += 1;
+                    try testing.expectEqual(w.kind, r.kind);
+                    try testing.expectEqual(w.gap, r.gap_before);
+                    try testing.expectEqual(w.pid, r.pid);
+                    try testing.expectEqual(w.text_len, r.text.len);
+                    try testing.expect(r.text_whole);
+                    try testing.expectEqualStrings(text_src[0..w.text_len], r.text);
+                    try testing.expectEqual(w.gen, r.generation);
+                    try testing.expect(!r.stale);
+                }
+            },
+            else => {
+                // A restore or a fork: the host changes the generation while no vCPU runs, after
+                // reading what was there.
+                var seen: Seen = .{};
+                while (true) {
+                    const before = seen.len;
+                    var rr: usize = 0;
+                    while (rr < rings) : (rr += 1) _ = reader.drain(&buf, @fromBackingInt(@intCast(rr)), 1000, seen.sink());
+                    if (seen.len == before) break;
+                }
+                var rr: usize = 0;
+                while (rr < rings) : (rr += 1) want_at[rr] = want_len[rr];
+                _ = reader.bumpGeneration(&buf);
+            },
+        }
+    }
+    try testing.expect(reader.tail[0] > (1 << 32) or reader.tail[1] > (1 << 32));
+    try testing.expectEqual(@as(u64, 0), reader.stats.malformed);
+    try testing.expect(reader.stats.gaps > 0);
+}
+
+test "a record reserved before the host's last generation is marked stale" {
+    var buf: [data_off_min + 48 * 64]u8 = undefined;
+    makeRegion(&buf, 16, 32);
+    var p: Producer = .{ .region = &buf, .layout = try Layout.parse(&buf) };
+    var reader = try Reader.init(&buf);
+    try testing.expect(p.emit(0, .fork, "", 1));
+    // The host's generation moves on as a restore puts back a snapshot: the record in the ring
+    // carries the old one.
+    reader.generation = 1;
+    var seen: Seen = .{};
+    _ = reader.drain(&buf, .proc, 10, seen.sink());
+    try testing.expectEqual(@as(usize, 1), seen.len);
+    try testing.expect(seen.records[0].stale);
+    try testing.expectEqual(@as(u64, 1), reader.stats.stale);
+}
+
+test "a record whose pieces are not all committed waits, and a piece with no record is passed over" {
+    var buf: [data_off_min + 48 * 64]u8 = undefined;
+    makeRegion(&buf, 16, 32);
+    var p: Producer = .{ .region = &buf, .layout = try Layout.parse(&buf) };
+    var reader = try Reader.init(&buf);
+    try testing.expect(p.emit(1, .create, "a name longer than forty-eight bytes, so in two pieces", 3));
+    // The second piece is not committed yet.
+    const off: usize = @intCast(p.layout.data_off[1] + 2 * rec_size);
+    wr(u64, &buf, off, 0);
+    var seen: Seen = .{};
+    try testing.expectEqual(Stop.pieces_pending, reader.drain(&buf, .file, 10, seen.sink()));
+    try testing.expectEqual(@as(usize, 0), seen.len);
+    wr(u64, &buf, off, 3);
+    try testing.expectEqual(Stop.empty, reader.drain(&buf, .file, 10, seen.sink()));
+    try testing.expectEqual(@as(usize, 1), seen.len);
+    try testing.expectEqual(@as(u64, 3), rd(u64, &buf, ring_ctl_off + ring_ctl_size + tail_off));
+    // A lone piece, then a record of the other ring's kind: both counted and passed over.
+    var lone: [rec_size]u8 = @splat(0);
+    wr(u16, &lone, 8, @backingInt(Kind.piece));
+    p.put(1, 3, &lone);
+    var wrong: [rec_size]u8 = @splat(0);
+    wr(u16, &wrong, 8, @backingInt(Kind.fork));
+    p.put(1, 4, &wrong);
+    _ = reader.drain(&buf, .file, 10, seen.sink());
+    try testing.expectEqual(@as(u64, 2), reader.stats.malformed);
+    try testing.expectEqual(@as(u64, 5), reader.tail[1]);
+}
+
+test "fuzz: any bytes in the rings never stop the reader and never move it past its budget" {
+    var buf: [data_off_min + 48 * 64]u8 = undefined;
+    makeRegion(&buf, 16, 32);
+    var prng = std.Random.DefaultPrng.init(0xf022);
+    const rand = prng.random();
+    var reader = try Reader.init(&buf);
+    var round: usize = 0;
+    while (round < 5000) : (round += 1) {
+        // The guest writes anything anywhere in its rings, control block included, and commits
+        // some slots as the reader expects them.
+        var k: usize = 0;
+        while (k < 8) : (k += 1) {
+            const at = rand.uintLessThan(usize, buf.len - 8);
+            if (at >= ring_ctl_off + tail_off and at < data_off_min and rand.boolean()) continue;
+            wr(u64, &buf, at, rand.int(u64));
+        }
+        const ring = rand.uintLessThan(usize, rings);
+        var c: u64 = 0;
+        while (c < 4) : (c += 1) {
+            const seq = reader.tail[ring] + c;
+            const off: usize = @intCast(reader.layout.data_off[ring] + (seq & (reader.layout.nslots[ring] - 1)) * rec_size);
+            wr(u64, &buf, off, (seq & seq_mask) + 1);
+            if (rand.boolean()) wr(u16, &buf, off + 8, rand.uintAtMost(u16, 40));
+        }
+        var seen: Seen = .{};
+        const before = reader.tail[ring];
+        const budget = rand.uintAtMost(usize, 20) + 1;
+        _ = reader.drain(&buf, @fromBackingInt(@intCast(ring)), budget, seen.sink());
+        const moved = reader.tail[ring] - before;
+        // A record and its pieces go together: at most one reservation past the budget.
+        try testing.expect(moved <= budget + pieces_max);
+        for (seen.records[0..seen.len]) |r| try testing.expect(r.text.len <= text_max);
+    }
+}
+
+test "a process past 2^32 - 1 has no serial, never another's" {
+    try testing.expectEqual(@as(u32, 0), serialOf(0));
+    try testing.expectEqual(@as(u32, 1), serialOf(1));
+    try testing.expectEqual(@as(u32, std.math.maxInt(u32)), serialOf(std.math.maxInt(u32)));
+    try testing.expectEqual(@as(u32, 0), serialOf(@as(u64, std.math.maxInt(u32)) + 1));
+}
