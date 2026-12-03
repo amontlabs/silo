@@ -15,11 +15,11 @@ also prints "unknown" for a link whose address is nil, whatever the embedder
 hands it. Tests: a real socketpair link, its peer open and closed, accepted by
 a virtual network; and a switch given a conn with no addresses.
 ---
- cmd/gvproxy/vfkit_fd_unix.go      | 21 ++++++++-
- cmd/gvproxy/vfkit_fd_unix_test.go | 76 +++++++++++++++++++++++++++++++
- pkg/tap/switch.go                 | 13 +++++-
- pkg/tap/switch_test.go            | 24 ++++++++++
- 4 files changed, 131 insertions(+), 3 deletions(-)
+ cmd/gvproxy/vfkit_fd_unix.go      |  21 +++++-
+ cmd/gvproxy/vfkit_fd_unix_test.go | 121 ++++++++++++++++++++++++++++++
+ pkg/tap/switch.go                 |  13 +++-
+ pkg/tap/switch_test.go            |  43 +++++++++++
+ 4 files changed, 195 insertions(+), 3 deletions(-)
  create mode 100644 cmd/gvproxy/vfkit_fd_unix_test.go
 
 diff --git a/cmd/gvproxy/vfkit_fd_unix.go b/cmd/gvproxy/vfkit_fd_unix.go
@@ -54,10 +54,10 @@ index ebdcd286..70df6a14 100644
  }
 diff --git a/cmd/gvproxy/vfkit_fd_unix_test.go b/cmd/gvproxy/vfkit_fd_unix_test.go
 new file mode 100644
-index 00000000..e8fd2244
+index 00000000..17ce6bfe
 --- /dev/null
 +++ b/cmd/gvproxy/vfkit_fd_unix_test.go
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,121 @@
 +//go:build !windows
 +
 +package main
@@ -66,7 +66,10 @@ index 00000000..e8fd2244
 +	"context"
 +	"flag"
 +	"fmt"
++	"net"
 +	"os"
++	"runtime"
++	"sync"
 +	"syscall"
 +	"testing"
 +	"time"
@@ -111,28 +114,70 @@ index 00000000..e8fd2244
 +			require.NoError(t, err)
 +			defer vn.Close()
 +
++			link := &readSignalConn{Conn: conn, reading: make(chan struct{})}
 +			ctx, cancel := context.WithCancel(context.Background())
 +			defer cancel()
 +			done := make(chan error, 1)
-+			go func() { done <- vn.AcceptVfkit(ctx, conn) }()
++			go func() { done <- vn.AcceptVfkit(ctx, link) }()
 +
-+			// A live link stays accepted until it is closed.
-+			if peerOpen {
++			// The first Read is the receive loop of an accepted link.
++			select {
++			case <-link.reading:
++			case err := <-done:
++				t.Fatalf("AcceptVfkit returned before it read the link: %v", err)
++			case <-time.After(5 * time.Second):
++				t.Fatal("AcceptVfkit did not read the link")
++			}
++
++			switch {
++			case peerOpen:
++				// A live link is held until it is closed: a datagram from the peer does not end it.
++				_, err := peer.Write([]byte{0})
++				require.NoError(t, err)
 +				select {
 +				case err := <-done:
-+					t.Fatalf("AcceptVfkit returned at startup: %v", err)
-+				case <-time.After(500 * time.Millisecond):
++					t.Fatalf("AcceptVfkit returned with its link open: %v", err)
++				case <-time.After(200 * time.Millisecond):
 +				}
-+			}
-+			cancel()
-+			require.NoError(t, conn.Close())
-+			select {
-+			case <-done:
-+			case <-time.After(5 * time.Second):
-+				t.Fatal("AcceptVfkit did not return once its link was closed")
++				cancel()
++				require.NoError(t, link.Close())
++				select {
++				case err := <-done:
++					require.ErrorIs(t, err, net.ErrClosed)
++				case <-time.After(5 * time.Second):
++					t.Fatal("AcceptVfkit did not return once its link was closed")
++				}
++			case runtime.GOOS == "darwin":
++				// macOS fails a read of a datagram socket whose peer is closed.
++				select {
++				case err := <-done:
++					require.ErrorIs(t, err, syscall.ECONNRESET)
++				case <-time.After(5 * time.Second):
++					t.Fatal("AcceptVfkit did not return when the peer was closed")
++				}
++			default:
++				require.NoError(t, link.Close())
++				select {
++				case err := <-done:
++					require.ErrorIs(t, err, net.ErrClosed)
++				case <-time.After(5 * time.Second):
++					t.Fatal("AcceptVfkit did not return once its link was closed")
++				}
 +			}
 +		})
 +	}
++}
++
++// readSignalConn closes reading on its first Read.
++type readSignalConn struct {
++	net.Conn
++	reading chan struct{}
++	once    sync.Once
++}
++
++func (c *readSignalConn) Read(b []byte) (int, error) {
++	c.once.Do(func() { close(c.reading) })
++	return c.Conn.Read(b)
 +}
 diff --git a/pkg/tap/switch.go b/pkg/tap/switch.go
 index a1eafc29..b1b25810 100644
@@ -172,33 +217,60 @@ index a1eafc29..b1b25810 100644
  	e.connLock.Lock()
  	defer e.connLock.Unlock()
 diff --git a/pkg/tap/switch_test.go b/pkg/tap/switch_test.go
-index 041e0a96..93287f4a 100644
+index 041e0a96..02dcf847 100644
 --- a/pkg/tap/switch_test.go
 +++ b/pkg/tap/switch_test.go
-@@ -148,3 +148,27 @@ func TestSwitchDropsIPv4Fragments(t *testing.T) {
+@@ -3,7 +3,9 @@ package tap
+ import (
+ 	"context"
+ 	"encoding/binary"
++	"io"
+ 	"net"
++	"sync"
+ 	"testing"
+ 	"time"
+ 
+@@ -148,3 +150,44 @@ func TestSwitchDropsIPv4Fragments(t *testing.T) {
  		}
  	}
  }
 +
 +// A link with no addresses (a descriptor handed over by the embedder) is accepted like any other.
-+type noAddrConn struct{ net.Conn }
++// reading is closed by the first Read, which only the receive loop of an accepted link calls.
++type noAddrConn struct {
++	net.Conn
++	reading chan struct{}
++	once    sync.Once
++}
 +
-+func (noAddrConn) LocalAddr() net.Addr  { return nil }
-+func (noAddrConn) RemoteAddr() net.Addr { return nil }
++func (c *noAddrConn) Read(b []byte) (int, error) {
++	c.once.Do(func() { close(c.reading) })
++	return c.Conn.Read(b)
++}
++func (*noAddrConn) LocalAddr() net.Addr  { return nil }
++func (*noAddrConn) RemoteAddr() net.Addr { return nil }
 +
 +func TestSwitchAcceptsLinkWithoutAddresses(t *testing.T) {
 +	sw := NewSwitch(false)
 +	sw.Connect(&fakeGateway{delivered: make(chan tcpip.NetworkProtocolNumber, 1)})
 +
 +	guest, host := net.Pipe()
++	defer guest.Close()
++	link := &noAddrConn{Conn: host, reading: make(chan struct{})}
 +	acceptDone := make(chan error, 1)
-+	go func() {
-+		acceptDone <- sw.Accept(context.Background(), noAddrConn{host}, types.QemuProtocol)
-+	}()
-+	time.Sleep(100 * time.Millisecond)
++	go func() { acceptDone <- sw.Accept(context.Background(), link, types.QemuProtocol) }()
++
++	select {
++	case <-link.reading:
++	case err := <-acceptDone:
++		t.Fatalf("Accept returned before it read the link: %v", err)
++	case <-time.After(5 * time.Second):
++		t.Fatal("Accept did not read the link")
++	}
 +	require.NoError(t, guest.Close())
 +	select {
-+	case <-acceptDone:
++	case err := <-acceptDone:
++		require.ErrorIs(t, err, io.EOF)
 +	case <-time.After(5 * time.Second):
 +		t.Fatal("Accept did not return once the link was closed")
 +	}

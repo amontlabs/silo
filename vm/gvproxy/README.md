@@ -44,8 +44,9 @@ leaves the patched tree in `DIR` for a build: `go build ./cmd/gvproxy`.
 | 0023 | An `fd://N` link always has addresses: the switch no longer stops on a socketpair end with none |
 
 0001 to 0014 are the series of `research/2026-11-30-vsock-soak-and-patches`, unchanged. 0015
-to 0023 fix what `research/2026-12-01-vm-kernel-patches-exploit-audit` and
-`research/2026-12-01-vm-kernel-wave2-counter-audit` found.
+to 0022 fix what `research/2026-12-01-vm-kernel-patches-exploit-audit` and
+`research/2026-12-01-vm-kernel-wave2-counter-audit` found. 0023 fixes a startup panic seen when
+running gvproxy on a real socketpair.
 
 ## What `-sealed` does
 
