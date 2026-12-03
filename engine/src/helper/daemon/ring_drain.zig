@@ -355,8 +355,9 @@ pub const Reader = struct {
     stalls: [rings]u32 = .{ 0, 0 },
     /// With a budget of one slot and a range pinned: whether the next drain looks at the pins.
     retire_turn: [rings]bool = .{ false, false },
-    /// `finishCount` counted every slot below this lost, with no pin left to pass them over.
-    counted_to: [rings]u64 = .{ 0, 0 },
+    /// The first slot `finishCount` passed over with no pin left to keep it: the tail stays
+    /// before it until `bumpGeneration`, once the guest that may still write it is gone.
+    overflow_pin: [rings]?u64 = .{ null, null },
     torn_hook: TornHook = if (@import("builtin").is_test) null else {},
 
     pub fn init(region: Region) LayoutError!Reader {
@@ -493,7 +494,8 @@ pub const Reader = struct {
     /// Publishes the tail: up to the oldest pinned range, or the cursor when none is pinned.
     fn publish(r: *Reader, region: Region, ri: usize) void {
         var pins = r.pins[ri];
-        r.tail[ri] = if (pins.oldest()) |pin| pin.from else r.cursor[ri];
+        const pinned = if (pins.oldest()) |pin| pin.from else r.cursor[ri];
+        r.tail[ri] = if (r.overflow_pin[ri]) |o| @min(pinned, o) else pinned;
         storeRelease(region, ring_ctl_off + ri * ring_ctl_size + tail_off, r.tail[ri]);
     }
 
@@ -533,6 +535,22 @@ pub const Reader = struct {
             r.carried_more[ri] = true;
             r.stats.gaps_more += 1;
         }
+    }
+
+    /// `passOver` with no pin left, while every vCPU is stopped: the slot's range is kept before
+    /// the tail by `overflow_pin` instead, and its late header, if it ever comes, is not read.
+    fn passOverUnpinned(r: *Reader, ri: usize) void {
+        const staged = r.staged[ri];
+        const slots: u64 = if (staged) |st| 1 + st.pieces else 1;
+        const from: u64 = if (staged) |st| st.seq else r.cursor[ri];
+        r.overflow_pin[ri] = if (r.overflow_pin[ri]) |o| @min(o, from) else from;
+        if (staged) |st| r.carryDrops(ri, &st.rec, @fromBackingInt(@intCast(ri)));
+        r.stats.evicted += 1;
+        r.stats.evicted_slots += slots;
+        r.passed_over[ri] += slots;
+        r.cursor[ri] = from + slots;
+        r.staged[ri] = null;
+        r.stalls[ri] = 0;
     }
 
     /// Passes over the reader's next slot, reserved and never committed: a staged record with
@@ -615,8 +633,9 @@ pub const Reader = struct {
     ///
     /// The tail stays before every slot passed over: a restore the matcher refuses leaves the old
     /// guest's paused vCPUs their reservations, and only `bumpGeneration`, once the old guest is
-    /// gone, lets the pins go. The head's drops are cleared, and a range counted once is not
-    /// counted again, so that a second call counts nothing twice. A slot counts as one record: a
+    /// gone, lets the pins go; a slot passed over when no pin is left is kept before the tail by
+    /// `overflow_pin`. The head's drops are cleared, and a slot passed over is behind the cursor,
+    /// so that a second call counts nothing twice. A slot counts as one record: a
     /// gap may be wider than what was lost, never narrower.
     pub fn finishCount(r: *Reader, region: Region, sink: Sink) [rings]Loss {
         var out: [rings]Loss = .{ .{}, .{} };
@@ -638,14 +657,9 @@ pub const Reader = struct {
                 }
                 if (r.staged[ri] == null and !r.reserved(region, ri, next)) break;
                 if (r.passOver(ri)) continue;
-                // No pin is left: the cursor waits, the older pins keep the tail before it, and
-                // the reservations from it to the head are counted once.
-                const head = loadAcquire(region, ring_ctl_off + ri * ring_ctl_size + head_off);
-                const head_at = next + (((head & seq_mask) -% (next & seq_mask)) & seq_mask);
-                const from = @max(next, r.counted_to[ri]);
-                if (head_at > from) loss.records += head_at - from;
-                r.counted_to[ri] = @max(r.counted_to[ri], head_at);
-                break;
+                // No pin is left: the slot is passed over all the same, and the tail is kept
+                // before the first such slot by `overflow_pin`.
+                r.passOverUnpinned(ri);
             }
             loss.reserved = r.stats.evicted_slots - passed_before;
             loss.records += r.passed_over[ri] + r.carried_gap[ri];
@@ -685,6 +699,7 @@ pub const Reader = struct {
             const head = loadAcquire(region, at);
             storeRelease(region, at, (head & 0x00ff_ffff_ffff_ffff) | (@as(u64, r.generation) << 56));
             r.pins[ri] = .{};
+            r.overflow_pin[ri] = null;
             r.publish(region, ri);
         }
         return r.generation;
@@ -1428,21 +1443,41 @@ test "the end of a count reads every committed record past a hole, pins the hole
     try testing.expectEqual(@as(u64, 3), reader.cursor[0]);
 }
 
-test "with no pin left, the end of a count keeps the tail before the reservations it counts" {
-    var buf: [data_off_min + 48 * 64]u8 align(8) = undefined;
-    makeRegion(&buf, 16, 32);
+test "with no pin left, the end of a count reads on past a hole, counts it once and keeps the tail before it" {
+    var buf: [data_off_min + 144 * 64]u8 align(8) = undefined;
+    makeRegion(&buf, 16, 128);
     var p: Producer = .{ .region = &buf, .layout = try Layout.parse(&buf) };
     var reader = try Reader.init(&buf);
     var seen: Seen = .{};
-    // Every pin taken by ranges of ring 1 already passed over, the oldest at slot 0.
-    var i: usize = 0;
+    // Every pin taken by slots 0 to 63 of ring 1, passed over before; slot 64 reserved and never
+    // committed; a record committed at 65.
+    var i: u64 = 0;
     while (i < pins_cap) : (i += 1) try testing.expect(reader.pins[1].push(.{ .from = i, .end = i + 1, .header_unseen = true }));
     reader.cursor[1] = pins_cap;
-    p.setHead(1, (p.head(1) & ~seq_mask) | (pins_cap + 4));
+    p.setHead(1, (p.head(1) & ~seq_mask) | (pins_cap + 1));
+    try testing.expect(p.emit(1, .write, "", 9));
     const loss = reader.finishCount(&buf, seen.sink());
-    try testing.expectEqual(@as(u64, 4), loss[1].records);
-    try testing.expectEqual(@as(u64, pins_cap), reader.cursor[1]);
-    try testing.expectEqual(@as(u64, 0), rd(u64, &buf, ring_ctl_off + ring_ctl_size + tail_off));
+    try testing.expectEqual(@as(usize, 1), seen.len);
+    try testing.expectEqual(@as(u32, 9), seen.records[0].pid);
+    // Slot 64 is said once, by the record after it.
+    try testing.expectEqual(@as(u64, 1), seen.records[0].passed_over_before);
+    try testing.expectEqual(@as(u64, 0), loss[1].records);
+    try testing.expectEqual(@as(u64, pins_cap + 2), reader.cursor[1]);
+    try testing.expectEqual(@as(?u64, pins_cap), reader.overflow_pin[1]);
+    // The pinned slots are committed late and let go: the tail still stays before slot 64.
+    i = 0;
+    while (i < pins_cap) : (i += 1) {
+        var late: [rec_size]u8 = @splat(0);
+        wr(u16, &late, 8, @backingInt(Kind.write));
+        p.put(1, @intCast(i), &late);
+    }
     const again = reader.finishCount(&buf, seen.sink());
     try testing.expectEqual(@as(u64, 0), again[1].records);
+    try testing.expectEqual(@as(usize, 0), reader.pins[1].len);
+    try testing.expectEqual(@as(u64, pins_cap), rd(u64, &buf, ring_ctl_off + ring_ctl_size + tail_off));
+    try testing.expectEqual(@as(usize, 1), seen.len);
+    // Once the old guest is gone, the tail moves to the cursor.
+    _ = reader.bumpGeneration(&buf);
+    try testing.expectEqual(@as(?u64, null), reader.overflow_pin[1]);
+    try testing.expectEqual(@as(u64, pins_cap + 2), rd(u64, &buf, ring_ctl_off + ring_ctl_size + tail_off));
 }

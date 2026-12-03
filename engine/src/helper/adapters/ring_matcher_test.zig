@@ -907,3 +907,53 @@ test "a restore at a commit the bridge could not hold is not refused for it" {
     const c = try r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, rm.commits_held + 1);
     try testing.expectEqual(@as(types.Count, 1), c);
 }
+
+test "a restore numbers the reports left in the ring below the mark of the facts held, which they account for" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    const value = "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv";
+    try r.m.procs.launch(1, "A", value);
+    const moment: types.Moment = .{ .count = 0, .kernel = 0, .kernel_at_line = 0, .commit = 0, .boundary = 0 };
+    try r.m.checkpoint(moment);
+    // Run A's process starts and writes a file; its reports are still in the ring when the
+    // computer pauses, and the disk's fact of the write is held by the bridge.
+    r.k.emit(proc, .{ .kind = kind(.fork), .pser = 100, .tid = 1 });
+    r.k.emit(proc, .{ .kind = kind(.exec), .pser = 100, .text = "/usr/local/bin/silo-run\x00--token\x00" ++ value ++ "\x00A\x00sh\x00" });
+    r.k.emit(file, .{ .kind = kind(.write), .pser = 100, .ino = 11, .gen = 1, .dev = 7, .tid = 5 });
+    r.b.onDiskEvent(ev(5, fileFact(.write, 11, 30)));
+    r.b.onDiskEvent(.{ .commit = 5 });
+    _ = try r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, 5);
+    const facts = r.m.factsSlice();
+    try testing.expectEqual(@as(usize, 1), facts.len);
+    // Every report of the old count is numbered below the fact's mark.
+    for (r.reports()) |rep_| try testing.expect(rep_.n < facts[0].mark);
+    _ = try r.m.decide();
+    const opinion = r.m.opinions.ofFact(0) orelse return error.TestUnexpectedResult;
+    try testing.expect(opinion.eql(.{ .matched = 1 }));
+}
+
+test "a gap of no commit applied never makes a commit delivered" {
+    var r: Rig = undefined;
+    try r.init();
+    defer r.deinit();
+    const moment: types.Moment = .{ .count = 0, .kernel = 0, .kernel_at_line = 0, .commit = 0, .boundary = 0 };
+    try r.m.checkpoint(moment);
+    r.b.onDiskEvent(.{ .commit = 3 });
+    r.b.flushFacts();
+    // A partial block written in place: a gap reaching commit 4, which is not applied.
+    r.b.onDiskEvent(.{ .gap = .{ .reason = .partial_block, .block = 9 } });
+    try testing.expect(r.m.counts.diskGapUpTo(0, 4));
+    r.b.flushFacts();
+    try testing.expectEqual(@as(types.Tid, 3), (try r.m.counts.infoConst(0)).delivered);
+    try testing.expectError(error.DiskNotDelivered, r.b.onRestoreOrFork(&r.reader, r.k.region(), moment, 4));
+    // A fact dropped for a commit not applied yet waits for that commit's event too.
+    r.m.counts.disk_gap_len = 0;
+    var i: u32 = 0;
+    while (i < rm.facts_held + 1) : (i += 1) r.b.onDiskEvent(ev(6, fileFact(.unowned, 0, i)));
+    r.b.flushFacts();
+    try testing.expectEqual(@as(types.Tid, 3), (try r.m.counts.infoConst(0)).delivered);
+    r.b.onDiskEvent(.{ .commit = 6 });
+    r.b.flushFacts();
+    try testing.expectEqual(@as(types.Tid, 6), (try r.m.counts.infoConst(0)).delivered);
+}
