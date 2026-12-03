@@ -495,6 +495,8 @@ const Running = struct {
     ssh: control.Listener,
     /// Torn down, by `finish` or `end`.
     done: bool = false,
+    /// The machine's thread has returned and was joined, by `stopMachine`.
+    joined: bool = false,
 
     fn start(self: *Running, w: *const World, generation: u64) !void {
         self.done = true;
@@ -524,9 +526,20 @@ const Running = struct {
         try self.finish();
     }
 
+    /// Stops the computer through its control socket and waits for the machine's thread to
+    /// return from `run`, with the runner not yet torn down.
+    fn stopMachine(self: *Running) !void {
+        const cl = try client(self.r);
+        defer closeClient(cl);
+        try cl.send(.stop);
+        try expectOk(try cl.next());
+        self.thread.join();
+        self.joined = true;
+    }
+
     fn finish(self: *Running) !void {
         self.done = true;
-        self.thread.join();
+        if (!self.joined) self.thread.join();
         self.ssh.close();
         self.r.deinit();
         const closed = self.lib.close();
@@ -544,7 +557,7 @@ const Running = struct {
         self.done = true;
         Fake.shutdown_fails = false;
         _ = self.r.requestStop();
-        self.thread.join();
+        if (!self.joined) self.thread.join();
         self.ssh.close();
         self.r.deinit();
         self.lib.close() catch |err| switch (err) {
@@ -1603,21 +1616,57 @@ test "a fork of a running computer is scrubbed of every login token a fork of a 
     }
 }
 
+/// Report rings as the guest's kernel lays them out at boot, `n` slots each, and the records the
+/// test writes in them as the kernel commits them (`vm/kernel/patches`).
+const Rings = struct {
+    buf: []align(8) u8,
+    n: u32,
+    seq: [2]u32 = .{ 0, 0 },
+
+    fn make(n: u32) !Rings {
+        const ring_drain = daemon.ring_drain;
+        const buf = try gpa.alignedAlloc(u8, .@"8", ring_drain.data_off_min + 2 * @as(usize, n) * ring_drain.rec_size);
+        @memset(buf, 0);
+        std.mem.writeInt(u64, buf[0..8], ring_drain.magic, .little);
+        std.mem.writeInt(u32, buf[8..12], ring_drain.version, .little);
+        std.mem.writeInt(u32, buf[12..16], ring_drain.rec_size, .little);
+        std.mem.writeInt(u32, buf[16..20], ring_drain.rings, .little);
+        std.mem.writeInt(u64, buf[56..64], ring_drain.data_off_min, .little);
+        std.mem.writeInt(u64, buf[64..72], ring_drain.data_off_min + @as(u64, n) * ring_drain.rec_size, .little);
+        std.mem.writeInt(u64, buf[72..80], n, .little);
+        std.mem.writeInt(u64, buf[80..88], n, .little);
+        return .{ .buf = buf, .n = n };
+    }
+
+    fn free(self: *Rings) void {
+        gpa.free(self.buf);
+    }
+
+    /// A write of file `ino` on device `dev` in transaction `tid`, on the file ring, committed.
+    fn write(self: *Rings, ino: u64, dev: u32, tid: u32) void {
+        const ring_drain = daemon.ring_drain;
+        const ring = 1;
+        const seq = self.seq[ring];
+        var rec: [ring_drain.rec_size]u8 = @splat(0);
+        std.mem.writeInt(u64, rec[0..8], @as(u64, seq) + 1, .little);
+        std.mem.writeInt(u16, rec[8..10], @backingInt(ring_drain.Kind.write), .little);
+        std.mem.writeInt(u32, rec[28..32], 1, .little);
+        std.mem.writeInt(u64, rec[32..40], ino, .little);
+        std.mem.writeInt(u32, rec[40..44], 1, .little);
+        std.mem.writeInt(u32, rec[44..48], tid, .little);
+        std.mem.writeInt(u32, rec[48..52], dev, .little);
+        const data = std.mem.readInt(u64, self.buf[56 + 8 * ring ..][0..8], .little);
+        const off: usize = @intCast(data + (seq % self.n) * ring_drain.rec_size);
+        @memcpy(self.buf[off..][0..ring_drain.rec_size], &rec);
+        self.seq[ring] = seq + 1;
+        const head = ring_drain.ring_ctl_off + ring * ring_drain.ring_ctl_size + ring_drain.head_off;
+        std.mem.writeInt(u64, self.buf[head..][0..8], self.seq[ring], .little);
+    }
+};
+
 /// Report rings as the guest's kernel lays them out at boot, with nothing in them yet.
 fn emptyRings() ![]align(8) u8 {
-    const ring_drain = daemon.ring_drain;
-    const n = 64;
-    const buf = try gpa.alignedAlloc(u8, .@"8", ring_drain.data_off_min + 2 * n * ring_drain.rec_size);
-    @memset(buf, 0);
-    std.mem.writeInt(u64, buf[0..8], ring_drain.magic, .little);
-    std.mem.writeInt(u32, buf[8..12], ring_drain.version, .little);
-    std.mem.writeInt(u32, buf[12..16], ring_drain.rec_size, .little);
-    std.mem.writeInt(u32, buf[16..20], ring_drain.rings, .little);
-    std.mem.writeInt(u64, buf[56..64], ring_drain.data_off_min, .little);
-    std.mem.writeInt(u64, buf[64..72], ring_drain.data_off_min + n * ring_drain.rec_size, .little);
-    std.mem.writeInt(u64, buf[72..80], n, .little);
-    std.mem.writeInt(u64, buf[80..88], n, .little);
-    return buf;
+    return (try Rings.make(64)).buf;
 }
 
 test "a commit the disk source gives gets its opinion written to opinions.jsonl" {
@@ -1672,4 +1721,83 @@ test "a commit the disk source gives just before the stop still gets its opinion
     var text: [4096]u8 = undefined;
     const n = try sys.readFull(fd, &text);
     try testing.expect(std.mem.indexOf(u8, text[0..n], "\"fact_index\":0") != null);
+}
+
+/// A fact of the disk source: file `ino` changed in transaction `commit`.
+fn changed(ino: u64, commit: u32) storage.observer.Event {
+    var f: matcher.types.FileFact = .{ .op = .change, .file = .{ .dev = managed.root_devs[0], .ino = ino, .gen = 1 } };
+    f.ranges[0] = .{ .start = 40, .len = 1 };
+    f.range_count = 1;
+    return .{ .fact = .{ .commit = commit, .fact = f, .checksum_unchecked = false } };
+}
+
+fn opinionsText(w: *const World, out: []u8) ![]const u8 {
+    var pb: sys.PathBuf = undefined;
+    const fd = try sys.open(try sys.pathZ(&pb, "{s}/opinions.jsonl", .{w.dir()}), .read);
+    defer sys.close(fd);
+    return out[0..try sys.readFull(fd, out)];
+}
+
+test "a disk commit drains the rings, gives its facts and writes their opinions before it returns" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    // Freed after the runner is torn down.
+    var rings = try Rings.make(64);
+    defer rings.free();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    // Rings no loop of the helper drains: what reaches the matcher is what the commit drains.
+    // libkrun ends the process when the guest powers off, so nothing after the last commit
+    // runs.
+    rings.write(22, managed.root_devs[0], 1);
+    run.r.region = rings.buf;
+    const obs = run.r.obs orelse return error.TestUnexpectedResult;
+    obs.sink.emit(obs.sink.ctx, changed(22, 1));
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
+    try testing.expectEqual(@as(u32, 1), run.r.matcher.?.report_len);
+    var text: [4096]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, try opinionsText(&w, &text), "\"fact_index\":0") != null);
+    try run.stop();
+}
+
+test "a burst of more records than one drain takes is drained whole" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    // Freed after the runner is torn down.
+    var rings = try Rings.make(2048);
+    defer rings.free();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    for (0..1500) |i| rings.write(100 + i, managed.root_devs[0], 1);
+    run.r.region = rings.buf;
+    const obs = run.r.obs orelse return error.TestUnexpectedResult;
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
+    try testing.expectEqual(@as(u32, 1500), run.r.matcher.?.report_len);
+    try run.stop();
+}
+
+test "once the machine has run, the helper holds no ring, and its last facts still get opinions" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var rings = try Rings.make(64);
+    defer rings.free();
+    Fake.ring = rings.buf;
+    defer Fake.ring = null;
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    try testing.expect(run.r.region != null);
+    try run.stopMachine();
+    // libkrun frees the guest's memory, the rings in it, as its loop returns.
+    try testing.expect(run.r.region == null);
+    try testing.expect(run.r.reader == null);
+    // A commit then is still decided and written, with no ring read.
+    const obs = run.r.obs orelse return error.TestUnexpectedResult;
+    obs.sink.emit(obs.sink.ctx, changed(23, 1));
+    obs.sink.emit(obs.sink.ctx, .{ .commit = 1 });
+    try run.finish();
+    var text: [4096]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, try opinionsText(&w, &text), "\"fact_index\":0") != null);
 }

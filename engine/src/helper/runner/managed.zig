@@ -63,6 +63,9 @@ pub const ring_bytes: usize = 2 * 1024 * 1024;
 /// out at boot, 253 or 254, minor 0. The first is the device the disk source names its facts by;
 /// the bridge names a file report on either by it. Linux 6.12 on Silo's image gives 253.
 pub const root_devs = [_]u32{ 253 << 8, 254 << 8 };
+/// The slots of each ring one drain reads, and the drains one call makes while each fills it.
+const drain_slots = 1024;
+const drain_batches = 64;
 /// How long a waited pause or resume may take.
 pub const pause_timeout_ms: u32 = 5000;
 /// Login tokens a fork's scrub overwrites, by the prefix each program gives them: the storage's
@@ -343,6 +346,16 @@ pub const Runner = struct {
         defer r.bridge_mutex.unlock();
         if (r.link) |l| l.diskEvent(ev, r.obs);
         r.bridge.onDiskEvent(ev);
+        switch (ev) {
+            // libkrun ends the process when the guest powers off, and nothing of the helper runs
+            // after: a commit or a gap, which the guest's last writes give before it can power
+            // off, drains the rings and gives the facts here, while the guest waits on the write.
+            .commit, .gap => {
+                r.drainRingsLocked();
+                r.bridge.flushFacts();
+            },
+            .fact => {},
+        }
         r.noteOpinions();
     }
 
@@ -480,6 +493,11 @@ pub const Runner = struct {
         vm.run() catch |err| switch (err) {
             error.EventLoopExited, error.AlreadyRun => {},
         };
+        // libkrun has freed the guest's memory, and the rings in it: nothing reads them again.
+        r.bridge_mutex.lock();
+        r.region = null;
+        r.reader = null;
+        r.bridge_mutex.unlock();
         r.stopping.store(true, .release);
         r.mutex.lock();
         r.phase = .exited;
@@ -639,9 +657,11 @@ pub const Runner = struct {
     /// settled without them, and every opinion that leaves written.
     fn lastOpinions(r: *Runner) void {
         if (!r.bridge_ready) return;
-        r.drain();
         r.bridge_mutex.lock();
         defer r.bridge_mutex.unlock();
+        // The rings are drained only when the machine never ran: once `run` returned they are
+        // gone with the guest's memory, and `region` with them.
+        r.drainRingsLocked();
         r.bridge.flushFacts();
         r.noteOpinions();
         const m = r.matcher orelse return;
@@ -652,14 +672,29 @@ pub const Runner = struct {
     }
 
     fn drain(r: *Runner) void {
-        const region = r.region orelse return;
+        if (r.region == null) return;
         r.bridge_mutex.lock();
         defer r.bridge_mutex.unlock();
-        if (r.reader == null) r.reader = ring_drain.Reader.init(region) catch return;
-        const reader = if (r.reader) |*x| x else return;
-        _ = r.bridge.drainRings(reader, region, 1024);
+        r.drainRingsLocked();
         r.bridge.flushFacts();
         r.noteOpinions();
+    }
+
+    /// Drains the rings while a drain fills its budget, `drain_slots` slots of each ring a
+    /// time and at most `drain_batches` times: a burst is read whole, and a guest that writes
+    /// without end holds `bridge_mutex` no longer than that. Under `bridge_mutex`.
+    fn drainRingsLocked(r: *Runner) void {
+        const region = r.region orelse return;
+        if (r.reader == null) r.reader = ring_drain.Reader.init(region) catch return;
+        const reader = if (r.reader) |*x| x else return;
+        for (0..drain_batches) |_| {
+            const stops = r.bridge.drainRings(reader, region, drain_slots);
+            const more = for (stops) |st| switch (st) {
+                .budget => break true,
+                .empty, .pieces_pending => {},
+            } else false;
+            if (!more) return;
+        }
     }
 
     /// hvc0's bytes, escaped and budgeted, into `console.log`.
