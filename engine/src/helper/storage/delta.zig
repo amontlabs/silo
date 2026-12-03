@@ -133,6 +133,8 @@ pub const Store = struct {
     newest: u64 = 0,
     paused: bool = false,
     disk_unsure: bool = false,
+    /// A merge whose flush has not succeeded in this run (`thin.zig`).
+    merge_unsynced: ?u64 = null,
     /// The deltas made, laid over and removed since the store opened: what a crash test reads.
     copies: u64 = 0,
 

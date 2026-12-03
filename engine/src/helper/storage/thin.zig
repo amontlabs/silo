@@ -73,8 +73,9 @@ pub fn fold(store: *delta.Store, chain: *const chain_mod.Chain, id: u64) delta.E
 }
 
 /// The batch number a merge of checkpoint `id` gives the entries it appends. A merge run again
-/// after a failed flush appends them once more: the flush may have dropped the pages that held
-/// them, and no later flush writes those. The older entry wins a read when it reached the drive;
+/// in the same run after a failed flush appends them once more: the flush may have dropped the
+/// pages that held them, and no later flush writes those. After a start they are kept: the start
+/// flushed them, so a merge cut short again and again by crashes appends each block once. The older entry wins a read when it reached the drive;
 /// when it did not, its CRC fails and the new one is read. The store's own batches count from 1
 /// and never reach the top bit.
 fn mergeTag(id: u64) u32 {
@@ -90,7 +91,12 @@ fn mergeInto(store: *delta.Store, older: u64, id: u64) delta.Error!void {
     defer s.close(oidx);
     var done = try std.DynamicBitSetUnmanaged.initEmpty(store.gpa, @intCast(store.disk_blocks));
     defer done.deinit(store.gpa);
-    _ = try chain_mod.applyOne(s, oidx, odata, store.disk_blocks, &done, .none, store.planted.skip_crc, mergeTag(id));
+    // After a flush of this merge failed in this run, its own appends may be pages the flush
+    // dropped: they count as absent and are appended again. After a start, every entry is one
+    // the start flushed, and counts.
+    const unsynced = if (store.merge_unsynced) |m| m == id else false;
+    _ = try chain_mod.applyOne(s, oidx, odata, store.disk_blocks, &done, .none, store.planted.skip_crc, if (unsynced) mergeTag(id) else null);
+    store.merge_unsynced = id;
     var append: chain_mod.Append = .{
         .data = odata,
         .idx = oidx,
@@ -101,7 +107,9 @@ fn mergeInto(store: *delta.Store, older: u64, id: u64) delta.Error!void {
     const jdata = s.open(chain_mod.data_name(&nb, id)) catch |err| switch (err) {
         error.NotFound => {
             try s.fullsync(odata);
-            return s.fullsync(oidx);
+            try s.fullsync(oidx);
+            store.merge_unsynced = null;
+            return;
         },
         error.NoSpace, error.AlreadyExists, error.Failed, error.Crashed => return err,
     };
@@ -113,6 +121,7 @@ fn mergeInto(store: *delta.Store, older: u64, id: u64) delta.Error!void {
     // hold alone.
     try s.fullsync(odata);
     try s.fullsync(oidx);
+    store.merge_unsynced = null;
 }
 
 const testing = std.testing;
@@ -234,6 +243,42 @@ test "a drop run again after a flush that dropped its pages appends its blocks a
     store.deinit();
     sim.crashAs(.lose_all);
     sim.restart();
+    const image = try chain_mod.readImage(testing.allocator, sim.storage(), 1, 4, false);
+    defer testing.allocator.free(image);
+    try testing.expectEqualSlices(u8, one, image);
+}
+
+test "crashes again and again between a merge's flush and its unlink append nothing twice" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try delta.testDisk(&sim, 4);
+    var one: []u8 = undefined;
+    {
+        var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
+        defer store.deinit();
+        try store.moment(1);
+        _ = try store.flushDisk();
+        one = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+        try store.moment(2);
+        _ = try store.flushDisk();
+        try writeBlock(&store, 1, 0, 0xA2);
+        try writeBlock(&store, 2, 1, 0xA2);
+        try store.moment(3);
+        _ = try store.flushDisk();
+    }
+    defer testing.allocator.free(one);
+    var nb: [io_mod.name_max]u8 = undefined;
+    var sizes: [13]usize = undefined;
+    // Checkpoint 2 is being dropped: each start folds it, and dies just before its unlink.
+    for (&sizes) |*size| {
+        sim.fault = .{ .at = sim.op_calls[@intFromEnum(io_mod.Op.unlink)] + 1, .op = .unlink, .effect = .crash, .crash = .lose_all };
+        try testing.expectError(error.Crashed, delta.Store.init(testing.allocator, sim.storage(), .{}, .{ .kept = &.{ 1, 3 } }));
+        sim.restart();
+        size.* = sim.contents(chain_mod.idx_name(&nb, 1)).?.len;
+    }
+    for (sizes[1..]) |s| try testing.expectEqual(sizes[0], s);
+    var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{ .kept = &.{ 1, 3 } });
+    defer store.deinit();
     const image = try chain_mod.readImage(testing.allocator, sim.storage(), 1, 4, false);
     defer testing.allocator.free(image);
     try testing.expectEqualSlices(u8, one, image);
