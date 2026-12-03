@@ -375,13 +375,12 @@ struct JumpToPalette: View {
             add("start", "play", .start(computer: id))
         case .running:
             add("pause", "pause", .pause(computer: id))
-            add("stop", "stop", .stop(computer: id))
         case .paused:
             add("resume", "play", .resume(computer: id))
-            add("stop", "stop", .stop(computer: id))
-        case .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring:
+        case .notObserved, .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring:
             break
         }
+        if computer.state.canStop { add("stop", "stop", .stop(computer: id)) }
         return out
     }
 

@@ -26,10 +26,12 @@ pub const HistoryId = ids.HistoryId;
 /// are built with the same one.
 pub const limits_profile = @import("build_options").limits_profile;
 
-/// The protocol version this definition describes.
-pub const version: u16 = 2;
+/// The protocol version this definition describes. Version 3: a `welcome` carries the nonce every
+/// later message echoes in its header, and the states, events and outcomes of a helper's
+/// generation and policy numbers. Version 2 had none of them.
+pub const version: u16 = 3;
 /// The versions a reader of this build accepts. Any other is refused with `version_unsupported`.
-pub const versions_read = [_]u16{2};
+pub const versions_read = [_]u16{3};
 
 // ---------------------------------------------------------------------------------------------
 // Framing
@@ -63,14 +65,19 @@ pub const Header = struct {
     session: u64,
     /// The request's number in its session; 0 for a message that is not a request.
     number: u64,
+    /// The nonce the engine's `welcome` gave this connection, echoed by every message after it
+    /// (`who-can-call-the-engine-v2`); zero in a `hello` and in what the engine sends.
+    nonce: [nonce_size]u8 = @splat(0),
 };
+
+/// The size of the nonce a `welcome` gives and every later message of the connection echoes.
+pub const nonce_size = 32;
 
 pub const HeaderError = error{
     BadMagic,
     VersionUnsupported,
     UnknownKind,
     BodyTooLarge,
-    ReservedNotZero,
 };
 
 pub const FrameError = error{ BodyTooLarge, BodySizeMismatch, CrcMismatch };
@@ -87,7 +94,6 @@ pub fn headerVerdict(err: HeaderError) FrameVerdict {
     return switch (err) {
         error.BadMagic, error.UnknownKind, error.BodyTooLarge => .close,
         error.VersionUnsupported => .{ .refuse = .version_unsupported },
-        error.ReservedNotZero => .{ .refuse = .invalid_input },
     };
 }
 
@@ -112,6 +118,7 @@ pub fn encodeHeader(header: Header, out: *[header_size]u8) void {
     std.mem.writeInt(u32, out[12..16], header.body_crc, .little);
     std.mem.writeInt(u64, out[16..24], header.session, .little);
     std.mem.writeInt(u64, out[24..32], header.number, .little);
+    out[32..64].* = header.nonce;
 }
 
 pub fn decodeHeader(bytes: *const [header_size]u8) HeaderError!Header {
@@ -122,9 +129,6 @@ pub fn decodeHeader(bytes: *const [header_size]u8) HeaderError!Header {
         return error.UnknownKind;
     const body_size = std.mem.readInt(u32, bytes[8..12], .little);
     if (body_size > body_size_max) return error.BodyTooLarge;
-    for (bytes[32..64]) |b| {
-        if (b != 0) return error.ReservedNotZero;
-    }
     return .{
         .version = v,
         .kind = kind,
@@ -132,6 +136,7 @@ pub fn decodeHeader(bytes: *const [header_size]u8) HeaderError!Header {
         .body_crc = std.mem.readInt(u32, bytes[12..16], .little),
         .session = std.mem.readInt(u64, bytes[16..24], .little),
         .number = std.mem.readInt(u64, bytes[24..32], .little),
+        .nonce = bytes[32..64].*,
     };
 }
 
@@ -369,10 +374,15 @@ pub const ComputerState = enum(u8) {
     resuming = 8,
     dropping = 9,
     restoring = 10,
+    /// The engine does not know whether the computer runs: a start or a stop gave up on its
+    /// deadline. It stays so until its helper is seen gone, or a stop proves it.
+    not_observed = 11,
 };
 pub const PortKind = enum(u8) { oneshot_callback = 1, forward = 2 };
 pub const PortState = enum(u8) { opening = 1, open = 2, closing = 3 };
-pub const LinkOutcome = enum(u8) { approved = 1, denied = 2, expired = 3 };
+/// `cancelled`: the computer that asked stopped, was restored, exited or was closed before the
+/// link was answered.
+pub const LinkOutcome = enum(u8) { approved = 1, denied = 2, expired = 3, cancelled = 4 };
 /// How an operation ended. A failure carries its name.
 pub const OperationOutcome = union(enum(u8)) { done: void = 1, failed: ErrorCode = 2 };
 pub const OperationKind = enum(u8) {
@@ -412,6 +422,14 @@ pub const ComputerRow = struct {
     /// The operation that holds this computer, if any.
     op: ?OperationId,
     hosts: List(Host, 64),
+    /// The generation of the helper last launched for this computer: each start launches the
+    /// next. What a helper of another generation says of the computer changes nothing.
+    helper_gen: u32,
+    /// The number of the last policy you asked for: its network mode, hosts and attached
+    /// secrets. Each change takes the next.
+    policy_epoch: u64,
+    /// The number of the last policy the computer's helper confirmed it applies.
+    acked_epoch: u64,
 };
 
 pub const SecretRow = struct {
@@ -441,6 +459,8 @@ pub const PortRow = struct {
     host_port: u16,
     kind: PortKind,
     state: PortState,
+    /// The awake time a one-shot port closes at, whatever it forwarded by then.
+    expires_awake_ns: u64,
 };
 
 pub const OperationRow = struct {
@@ -797,6 +817,8 @@ pub const SecretHost = struct { secret: SecretId, host: Host };
 pub const LinkResolved = struct { link: LinkId, outcome: LinkOutcome, computer: ComputerId };
 pub const PortStateChanged = struct { port: PortId, state: PortState, computer: ComputerId };
 pub const PortClosed = struct { port: PortId, computer: ComputerId };
+/// A computer's helper generation or policy numbers changed.
+pub const ComputerEpochs = struct { computer: ComputerId, helper_gen: u32, policy_epoch: u64, acked_epoch: u64 };
 pub const OperationStarted = struct {
     op: OperationId,
     computer: ?ComputerId,
@@ -831,6 +853,7 @@ pub const Event = union(enum(u8)) {
     port_closed: PortClosed = 20,
     operation_started: OperationStarted = 21,
     operation_finished: OperationFinished = 22,
+    computer_epochs: ComputerEpochs = 23,
 };
 
 /// An event with its number. `ends_input` marks the last event of one input: a client applies
@@ -955,7 +978,9 @@ pub const ReadReply = union(enum(u8)) {
 pub const ReplyBody = union(enum(u8)) { call: Reply = 1, read: ReadReply = 2 };
 
 pub const Hello = struct { versions: List(u16, 8), role: ClientRole };
-pub const Welcome = struct { version: u16, history: HistoryId, last_event: EventSeq };
+/// `nonce`: what every later message of the connection echoes in its header. The engine takes
+/// a message only with it, from the peer whose audit token it read before sending it.
+pub const Welcome = struct { version: u16, history: HistoryId, last_event: EventSeq, nonce: [nonce_size]u8 };
 pub const Registered = struct { session: SessionId };
 pub const Events = struct { history: HistoryId, records: List(EventRecord, events_per_message_max) };
 pub const Resync = struct { history: HistoryId, last_event: EventSeq };
@@ -1243,13 +1268,17 @@ test "a header round-trips and its reserved bytes must be zero" {
     try checkFrame(back, "abc");
     try testing.expectError(error.CrcMismatch, checkFrame(back, "abd"));
 
+    // The nonce a message echoes travels in the header's last 32 bytes.
+    var echoed = h;
+    echoed.nonce = @splat(9);
+    encodeHeader(echoed, &bytes);
+    try testing.expectEqual(echoed, try decodeHeader(&bytes));
+    encodeHeader(h, &bytes);
+
     var bad = bytes;
-    bad[40] = 1;
-    try testing.expectError(error.ReservedNotZero, decodeHeader(&bad));
-    try testing.expectEqual(FrameVerdict{ .refuse = .invalid_input }, headerVerdict(error.ReservedNotZero));
 
     // Version 1, of before computers were peers, and a later one.
-    for ([_]u16{ 1, 3 }) |other| {
+    for ([_]u16{ 1, 2, 4 }) |other| {
         bad = bytes;
         std.mem.writeInt(u16, bad[4..6], other, .little);
         try testing.expectError(error.VersionUnsupported, decodeHeader(&bad));

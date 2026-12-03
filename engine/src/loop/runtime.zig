@@ -41,6 +41,10 @@ pub const Options = struct {
     /// A fault planted for the loop's simulator, to show its check of stops catches it: see
     /// `Recording.Options`. Never set in the engine.
     unlabelled_catch_up: bool = false,
+    /// A fault planted for the loop's simulator: a Keychain value is taken on its item's own
+    /// digest alone, without the core's, so its check of a value swapped under a secret's name is
+    /// shown to catch what the core's digest keeps out.
+    item_digest_only: bool = false,
     /// Where the values of secrets are kept across restarts: the Mac's Keychain for
     /// `silo-engine`, or, when null, a Keychain in the runtime's memory that lives as long as it
     /// does, for tests.
@@ -68,8 +72,13 @@ fn addedBy(reply: api.Reply) ?api.SecretId {
 
 /// Whether the state holds the secret `id`.
 fn rowOf(state: *const core.State, id: api.SecretId) bool {
-    for (state.secrets.constSlice()) |*row| if (row.id == id) return true;
-    return false;
+    return digestOf(state, id) != null;
+}
+
+/// The digest the core keeps of secret `id`'s value, when the state holds the secret.
+fn digestOf(state: *const core.State, id: api.SecretId) ?*const [32]u8 {
+    for (state.secret_digests.constSlice()) |*row| if (row.id == id) return &row.value_digest;
+    return null;
 }
 
 /// What a caller is told.
@@ -95,6 +104,8 @@ pub const Runtime = struct {
     /// The key of `api.secretValueDigest`, kept in `engine/seal.key` so that a `secrets.add`
     /// sent again after a restart is the same call.
     seal_key: [32]u8,
+    /// `Options.item_digest_only`: a fault planted for the loop's simulator.
+    item_digest_only: bool,
     outputs: *core.Outputs,
     body_buf: *[api.body_size_max]u8,
     request: *api.Request,
@@ -146,6 +157,7 @@ pub const Runtime = struct {
         // With the lock held, before anything there is read or written again.
         try datadir.removeNewFiles(&rt.dir, gpa);
         rt.seal_key = try datadir.loadSealKey(&rt.dir);
+        rt.item_digest_only = opts.item_digest_only;
         errdefer std.crypto.secureZero(u8, &rt.seal_key);
         rt.store = try store_mod.Store.open(gpa, &rt.dir, opts.save_every);
         errdefer rt.store.deinit();
@@ -213,8 +225,9 @@ pub const Runtime = struct {
     }
 
     /// Fills the vault from every item of Silo's in the Keychain (`VaultGate`, `OrphanSearch`).
-    /// An item of this history whose secret the state holds, and whose value is the one the
-    /// secret was added with (`DigestCheck`), gives the secret its live value; every other value,
+    /// An item of this history whose secret the state holds, whose own digest holds
+    /// (`DigestCheck`), and whose value is the one the core recorded the secret was added with,
+    /// gives the secret its live value; every other value,
     /// of a secret deleted since, of a lost history, of an add that did not finish, or that is
     /// not its secret's own, is kept to search for only. An item Silo did not write is left.
     fn loadVault(rt: *Runtime) OpenError!void {
@@ -239,8 +252,9 @@ pub const Runtime = struct {
                 rt.setAside(it.account, item.value);
                 id = null;
             };
-            if (id) |own| if (rowOf(st, own)) {
-                const own_value = std.crypto.timing_safe.eql([32]u8, item.digest, secret_vault.itemDigest(&rt.seal_key, it.account, item.value));
+            if (id) |own| if (digestOf(st, own)) |recorded| {
+                const own_value = std.crypto.timing_safe.eql([32]u8, item.digest, secret_vault.itemDigest(&rt.seal_key, it.account, item.value)) and
+                    (rt.item_digest_only or secret_vault.coreRecorded(&rt.seal_key, recorded, item.value));
                 if (own_value and !rt.vault.has(own)) {
                     rt.vault.put(own, item.value) catch |err| switch (err) {
                         error.Full, error.TooLong => return error.KeychainUnavailable,
@@ -691,7 +705,7 @@ test "a secret whose value is already in text the state holds is refused" {
     const s4 = (try c.accepted(try addSecret("name-hunter4", &.{"hunter5.example.com"}, "first-value"))).secret.secret;
     _ = try c.accepted(.{ .secrets = .{ .attach = .{ .secret = s4, .computer = main, .env_var = try api.EnvVar.init("HUNTER_SIX") } } });
     try c.drive();
-    try c.rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main, .url = try api.Url.init("https://login.example.com/?code=hunter7"), .callback_port = null } } }, c.sink());
+    try askToOpen(c, main, "https://login.example.com/?code=hunter7");
     try testing.expectEqual(@as(usize, 1), c.rt.state().links.len);
     // A host allowed and revoked since: gone from the computer, still in the ring's events.
     _ = try c.accepted(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("hunter9.example.com") } } });
@@ -924,8 +938,9 @@ test "once the engine runs, writing an input's record lines allocates nothing, a
     }
     _ = try c.accepted(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("pypi.org") } } });
     try testing.expect(!c.rt.record_behind);
-    try testing.expectEqual(before + registers + 1, c.rt.recording.engine_scope.head().?.seq);
-    try testing.expectEqual(main_before + 1, c.rt.recording.existingScope(@backingInt(main)).?.head().?.seq);
+    // The host's call puts out two events: the computer's next policy number, and the operation.
+    try testing.expectEqual(before + registers + 2, c.rt.recording.engine_scope.head().?.seq);
+    try testing.expectEqual(main_before + 2, c.rt.recording.existingScope(@backingInt(main)).?.head().?.seq);
     try testing.expectEqual(c.rt.state().ring.last, c.rt.recording.engine_scope.last_engine_event);
 
     // A new computer's scope is made when its first line is written, which takes memory: with
@@ -987,8 +1002,21 @@ test "a secret value present only in a stored record is refused" {
 }
 
 /// A program inside `computer` asks to open `url`.
+/// The computer is started first when it does not run: only a computer that runs asks.
 fn askToOpen(c: *Caller, computer: api.ComputerId, url: []const u8) !void {
-    try c.rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = computer, .url = try api.Url.init(url), .callback_port = null } } }, c.sink());
+    if (!core.moves.listens(callerRow(c, computer).state)) {
+        _ = try c.accepted(.{ .computers = .{ .start = .{ .computer = computer } } });
+        try c.drive();
+    }
+    const gen = callerRow(c, computer).helper_gen;
+    try c.rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = computer, .helper_gen = gen, .url = try api.Url.init(url) } } }, c.sink());
+}
+
+fn callerRow(c: *Caller, computer: api.ComputerId) *const api.ComputerRow {
+    for (c.rt.state().computers.constSlice()) |*row| {
+        if (row.id == computer) return row;
+    }
+    unreachable;
 }
 
 /// The item of `id` in the Caller's history, read back.
@@ -1022,6 +1050,26 @@ test "a secret's value is kept in the Keychain, named by its history, and comes 
     const links = c.rt.state().links.constSlice();
     try testing.expectEqual(@as(usize, 1), links.len);
     try testing.expect(std.mem.indexOf(u8, links[0].url.slice(), "kc-value-0042") == null);
+}
+
+test "a Keychain item whose value is not the one the core recorded is only searched for, never handed out" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const id = (try c.accepted(try addSecret("tok", &.{"api.example.com"}, "recorded-value-7"))).secret.secret;
+    // Another value under the secret's own name, with an item digest that holds: what a write of
+    // another program, or a Keychain put back from elsewhere, can leave.
+    var acc_buf: [keychain.account_max]u8 = undefined;
+    const account = c.rt.accountOf(&acc_buf, id);
+    var item_buf: [secret_vault.item_max]u8 = undefined;
+    const digest = secret_vault.itemDigest(&c.rt.seal_key, account, "swapped-value-9");
+    try c.rt.keychain.put(account, secret_vault.encodeItem(&item_buf, .live, &digest, "swapped-value-9"));
+    try restartAfterCrash(c);
+    try testing.expect(c.rt.vault.value(id) == null);
+    try testing.expect(!c.rt.vaultComplete());
+    // It is searched for all the same: no text that holds it is kept as it is.
+    try testing.expect(c.rt.vault.appearsIn("x swapped-value-9 x"));
 }
 
 test "a Keychain that refuses or is locked fails the add before the core sees it, and leaves no item" {

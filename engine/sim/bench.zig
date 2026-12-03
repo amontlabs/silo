@@ -101,8 +101,10 @@ pub const Bench = struct {
         try b.apply(&.{ .driver = .{ .effect = op.effect, .op = op.id, .outcome = outcome } });
     }
 
-    pub fn observe(b: *Bench, observation: input.Observation) Error!void {
-        try b.apply(&.{ .observation = observation });
+    /// What a driver reports, once validated as the loop does.
+    pub fn observe(b: *Bench, observation: input.RawObservation) Error!void {
+        const in = try input.validate(&.{ .observation = observation });
+        try b.apply(&in.body);
     }
 
     pub fn tick(b: *Bench, awake_ns: u64) Error!void {

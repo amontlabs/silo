@@ -176,7 +176,7 @@ extension SiloE2ETests {
                 #expect(fork.parentCheckpoint == cp1)
 
                 // Main goes back to the first checkpoint; History lists the restore, and its
-                // revert goes back to where main was.
+                // revert goes back to where main was: the checkpoint the restore took first.
                 try await env.act(.restoreCheckpoint(computer: main, checkpoint: cp1), "restore") {
                     env.computer(main)?.lastCheckpoint == cp1 && env.computer(main)?.state == .stopped
                 }
@@ -186,14 +186,19 @@ extension SiloE2ETests {
                 let restore = try #require(store.historyEntries.first { $0.category == .restore && $0.computer == main })
                 #expect(restore.kind == .fact)
                 let history = try env.projection.history
-                #expect(restore.revert == HistoryRevertAction(history: history, call: .restoreCheckpoint(computer: main, checkpoint: cp2)))
-                let checkpointEntries = store.historyEntries.filter { $0.category == .checkpoint && $0.computer == main }
-                #expect(checkpointEntries.count == 2)
                 let revert = try #require(restore.revert)
+                guard case .restoreCheckpoint(let reverting, let saved) = revert.call else {
+                    Issue.record("a restore's revert is not a restore")
+                    return
+                }
+                #expect(revert.history == history && reverting == main && saved > cp2)
+                // The two asked for, and the save the restore took.
+                let checkpointEntries = store.historyEntries.filter { $0.category == .checkpoint && $0.computer == main }
+                #expect(checkpointEntries.count == 3)
                 let reverted = await store.submitRevertAnswered(revert)
                 #expect(reverted != nil)
-                try await env.waitUntil("the revert to bring main back to the second checkpoint") {
-                    env.computer(main)?.lastCheckpoint == cp2 && store.actions.isEmpty
+                try await env.waitUntil("the revert to bring main back to where it was before the restore") {
+                    env.computer(main)?.lastCheckpoint == saved && store.actions.isEmpty
                 }
                 #expect(env.errorToasts.isEmpty)
                 // A revert offered in a history the engine no longer has is refused by the app.
@@ -220,11 +225,13 @@ extension SiloE2ETests {
                 let main = try await env.setUp("e2e-main")
                 try await env.act(.start(computer: main), "start") { env.computer(main)?.state == .running }
 
-                #expect(try env.command("link \(main) https://auth.example.com/oauth 8484") == "ok")
+                // The callback port is the one the link's own `redirect_uri` names.
+                let oauth = "https://auth.example.com/oauth?redirect_uri=http://localhost:8484/cb"
+                #expect(try env.command("link \(main) \(oauth)") == "ok")
                 try await env.waitUntil("the link ask to show") { store.projection?.links.count == 1 }
                 let link = try #require(try env.projection.links.first)
                 #expect(link.computer == main)
-                #expect(link.url == "https://auth.example.com/oauth")
+                #expect(link.url == oauth)
                 #expect(link.callbackPort == 8484)
                 try await env.act(.approveLink(link: link.id), "approve the link") {
                     store.projection?.links.isEmpty == true

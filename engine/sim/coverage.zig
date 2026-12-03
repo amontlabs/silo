@@ -223,6 +223,7 @@ pub const Coverage = struct {
                                 cov.failures.getPtr(failure).* += 1;
                                 break :failed .failed;
                             },
+                            .gave_up => .gave_up,
                         };
                         cov.works.getPtr(std.meta.activeTag(op.work)).getPtr(outcome).* += 1;
                         break :blk op;
@@ -249,7 +250,7 @@ pub const Coverage = struct {
                             .observation => cov.fault(.links_full),
                             .register, .request, .driver => {},
                         },
-                        .approved, .denied => {},
+                        .approved, .denied, .cancelled => {},
                     },
                     .operation_finished => |e| switch (e.outcome) {
                         .done => {},
@@ -273,12 +274,13 @@ pub const Coverage = struct {
                                 }
                             },
                             .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .attach_secret => {},
-                            .detach_secret, .delete_secret, .open_link, .open_link_and_callback, .open_port, .close_port => {},
+                            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port => {},
                         }
                     },
                     .session_registered, .call_refused, .computer_added, .computer_state, .network_mode => {},
                     .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached => {},
                     .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed, .operation_started => {},
+                    .computer_epochs => {},
                 }
             }
         }
@@ -551,8 +553,8 @@ test "the gate fails on one bucket no history met, and names it" {
         .{ .hits = cov.failed.getPtr(.disk_too_small), .name = "disk_too_small" },
         .{ .hits = cov.invalid.getPtr(.invalid_host), .name = "invalid_host" },
         .{ .hits = cov.malformed.getPtr(.wrong_checksum), .name = "wrong_checksum" },
+        .{ .hits = cov.effects.getPtr(.open_port), .name = "open_port" },
         .{ .hits = cov.events.getPtr(.host_revoked), .name = "host_revoked" },
-        .{ .hits = cov.effects.getPtr(.open_link_and_callback), .name = "open_link_and_callback" },
         .{ .hits = cov.works.getPtr(.restore).getPtr(.failed), .name = "restore failed" },
         .{ .hits = cov.failures.getPtr(.port_busy), .name = "port_busy" },
         .{ .hits = cov.cells.getPtr(.drop).getPtr(.set_up).getPtr(.running).getPtr(.refused), .name = "drop of a computer set_up that is running: refused" },
@@ -581,10 +583,10 @@ test "a bucket no history can meet is not tracked" {
     cov.cells.getPtr(.start).getPtr(.forked).getPtr(.setting_up).getPtr(.refused).* = 0;
     cov.cells.getPtr(.start).getPtr(.forked).getPtr(.stopped).getPtr(.refused).* = 0;
     try testing.expectEqual(@as(usize, 0), cov.holes().count);
-    // 42 cells of the table can be met: every control of a settled computer, set up or forked,
-    // both ways when it moves. A computer being made or dropped, or held by an operation, is
-    // refused before the table is read.
-    try testing.expectEqual(@as(usize, 42), cov.trackedIn(.cells));
+    // 68 cells of the table can be met: every control of a settled computer, set up or forked,
+    // refused, or moving and then done, failed or given up. A computer being made or dropped,
+    // or held by an operation, is refused before the table is read.
+    try testing.expectEqual(@as(usize, 68), cov.trackedIn(.cells));
     try testing.expect(laws.cellCanBeMet(.{ .control = .drop, .origin = .set_up, .state = .stopped, .met = .done }));
     try testing.expect(!laws.cellCanBeMet(.{ .control = .drop, .origin = .set_up, .state = .setting_up, .met = .refused }));
     try testing.expect(!laws.cellCanBeMet(.{ .control = .drop, .origin = .forked, .state = .dropping, .met = .refused }));

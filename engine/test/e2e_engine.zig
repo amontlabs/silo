@@ -17,7 +17,7 @@
 //! line on standard output, `ok` or `err <reason>`:
 //!
 //! ```
-//! link <computer> <url> [<callback_port>]          a program inside asks to open a link
+//! link <computer> <url>                          a program inside asks to open a link
 //! record <computer> fact|report <kind> <json>      a line of the computer's record from outside
 //! stop                                             stop the engine cleanly
 //! ```
@@ -56,7 +56,6 @@ pub const Refusal = enum {
     missing_argument,
     extra_argument,
     invalid_computer,
-    invalid_port,
     invalid_is,
     invalid_kind,
     invalid_url,
@@ -117,7 +116,6 @@ pub fn parseArgs(it: anytype) Args {
 pub const Link = struct {
     computer: u64,
     url: []const u8,
-    callback_port: ?u16,
 };
 
 pub const Record = struct {
@@ -184,9 +182,9 @@ pub fn parseCommand(raw: []const u8) Parsed {
         const computer = parseComputer(w.next() orelse return .{ .refused = .missing_argument }) orelse return .{ .refused = .invalid_computer };
         const url = w.next() orelse return .{ .refused = .missing_argument };
         if (!core.input.validUrl(url) or url.len > api.Url.capacity) return .{ .refused = .invalid_url };
-        const port: ?u16 = if (w.next()) |p| (parsePort(p) orelse return .{ .refused = .invalid_port }) else null;
+        // The engine reads a callback port from the URL's `redirect_uri`, never from beside it.
         if (w.next() != null) return .{ .refused = .extra_argument };
-        return .{ .command = .{ .link = .{ .computer = computer, .url = url, .callback_port = port } } };
+        return .{ .command = .{ .link = .{ .computer = computer, .url = url } } };
     }
     if (std.mem.eql(u8, verb, "record")) {
         const computer = parseComputer(w.next() orelse return .{ .refused = .missing_argument }) orelse return .{ .refused = .invalid_computer };
@@ -213,12 +211,6 @@ fn parseDecimal(comptime T: type, word: []const u8) ?T {
 /// A computer's id: a decimal number above 0.
 fn parseComputer(word: []const u8) ?u64 {
     const n = parseDecimal(u64, word) orelse return null;
-    return if (n == 0) null else n;
-}
-
-/// A loopback port: a decimal number from 1 to 65535.
-fn parsePort(word: []const u8) ?u16 {
-    const n = parseDecimal(u16, word) orelse return null;
     return if (n == 0) null else n;
 }
 
@@ -461,7 +453,8 @@ pub const Harness = struct {
         const url = api.Url.init(l.url) catch |err| switch (err) {
             error.TooLong => return .invalid_url,
         };
-        const observation: core.input.Observation = .{ .link_requested = .{ .computer = @fromBackingInt(l.computer), .url = url, .callback_port = l.callback_port } };
+        // The program is inside the computer's current run: its helper's generation is the row's.
+        const observation: core.input.RawObservation = .{ .link_requested = .{ .computer = @fromBackingInt(l.computer), .helper_gen = helperGenOf(h.engine.state(), l.computer), .url = url } };
         const raw: core.input.Raw = .{ .observation = observation };
         _ = core.input.validate(&raw) catch |err| switch (err) {
             error.InvalidInput, error.InvalidHost, error.VersionUnsupported => return .invalid_link,
@@ -635,6 +628,14 @@ fn writeObject(jw: *json.Stringify, fields: PayloadFields) json.Error!void {
 
 fn answerOf(refused: ?Refusal) Reply {
     return if (refused) |r| .{ .refused = r } else .ok;
+}
+
+/// The generation of the helper `computer` runs under; 0 before its first start.
+fn helperGenOf(st: *const core.State, computer: u64) u32 {
+    for (st.computers.constSlice()) |*row| {
+        if (@backingInt(row.id) == computer) return row.helper_gen;
+    }
+    return 0;
 }
 
 fn hasComputer(st: *const core.State, computer: u64) bool {
@@ -871,13 +872,15 @@ fn expectCommand(want: Command, line: []const u8) !void {
     }
 }
 
-test "commands: link, with and without its callback port, record, stop, blank lines" {
+test "commands: link, record, stop, blank lines" {
     try expectCommand(.empty, "");
     try expectCommand(.empty, "   \r");
     try expectCommand(.stop, "stop");
     try expectCommand(.stop, "stop\r");
-    try expectCommand(.{ .link = .{ .computer = 1, .url = "https://login.example.com/?a=b", .callback_port = null } }, "link 1 https://login.example.com/?a=b");
-    try expectCommand(.{ .link = .{ .computer = 7, .url = "http://127.0.0.1:8080/cb", .callback_port = 8080 } }, "link 7 http://127.0.0.1:8080/cb 8080");
+    try expectCommand(.{ .link = .{ .computer = 1, .url = "https://login.example.com/?a=b" } }, "link 1 https://login.example.com/?a=b");
+    try expectCommand(.{ .link = .{ .computer = 7, .url = "https://login.example.com/?redirect_uri=http://127.0.0.1:8080/cb" } }, "link 7 https://login.example.com/?redirect_uri=http://127.0.0.1:8080/cb");
+    // Only `https` to a public host opens.
+    try expectRefused(.invalid_url, "link 7 http://127.0.0.1:8080/cb");
     try expectCommand(.{ .record = .{ .computer = 2, .is = .fact, .kind = "model_call", .payload = "{\"model\": \"m\", \"tokens\": 3}" } }, "record 2 fact model_call {\"model\": \"m\", \"tokens\": 3}");
     try expectCommand(.{ .record = .{ .computer = 2, .is = .report, .kind = "agent_summary", .payload = "{}" } }, "record 2 report agent_summary {}  ");
     for (fact_kinds) |k| {
@@ -897,9 +900,8 @@ test "commands: what is malformed is refused by name" {
     try expectRefused(.invalid_computer, "link -1 https://a.example");
     try expectRefused(.invalid_url, "link 1 ftp://a.example");
     try expectRefused(.invalid_url, "link 1 https://");
-    try expectRefused(.invalid_port, "link 1 https://a.example 0");
-    try expectRefused(.invalid_port, "link 1 https://a.example 65536");
-    try expectRefused(.invalid_port, "link 1 https://a.example port");
+    // A callback port is read from the URL, never given beside it.
+    try expectRefused(.extra_argument, "link 1 https://a.example 8080");
     try expectRefused(.extra_argument, "link 1 https://a.example 80 81");
     try expectRefused(.missing_argument, "record 1");
     try expectRefused(.missing_argument, "record 1 fact");
@@ -930,10 +932,8 @@ test "commands: numbers are ASCII decimal digits only" {
         try expectRefused(.invalid_computer, try std.fmt.bufPrint(&buf, "link {s} https://a.example", .{n}));
         try expectRefused(.invalid_computer, try std.fmt.bufPrint(&buf, "record {s} fact gap {{}}", .{n}));
     }
-    try expectRefused(.invalid_port, "link 1 https://a.example +80");
-    try expectRefused(.invalid_port, "link 1 https://a.example 8_0");
     try expectRefused(.invalid_computer, "link 18446744073709551616 https://a.example");
-    try expectCommand(.{ .link = .{ .computer = 18446744073709551615, .url = "https://a.example", .callback_port = 65535 } }, "link 18446744073709551615 https://a.example 65535");
+    try expectCommand(.{ .link = .{ .computer = 18446744073709551615, .url = "https://a.example" } }, "link 18446744073709551615 https://a.example");
 }
 
 fn payloadVerdict(text: []const u8) !?Refusal {
@@ -1095,6 +1095,23 @@ fn linkCount(cl: *client_mod.Client) bool {
     return p.links.len == 1;
 }
 
+fn firstIs(cl: *client_mod.Client, state: api.ComputerState) bool {
+    const p = switch (cl.snapshot() catch return false) {
+        .ok => |p| p,
+        .refused => return false,
+    };
+    defer testing.allocator.destroy(p);
+    return p.computers.len > 0 and p.computers.items[0].state == state;
+}
+
+fn firstStopped(cl: *client_mod.Client) bool {
+    return firstIs(cl, .stopped);
+}
+
+fn firstRunning(cl: *client_mod.Client) bool {
+    return firstIs(cl, .running);
+}
+
 /// A harness serving on a thread of the test, its commands written on one pipe and answered on
 /// another, and a client of its engine.
 const Rig = struct {
@@ -1127,6 +1144,17 @@ const Rig = struct {
         };
     }
 
+    /// Starts the first computer once it is set up, and waits until it runs: only a computer
+    /// that runs asks for a link.
+    fn startComputer(r: *Rig, id: u64) !void {
+        try support.waitFor(5000, r.cl, firstStopped);
+        switch (try r.cl.call(&.{ .computers = .{ .start = .{ .computer = @fromBackingInt(id) } } })) {
+            .accepted => {},
+            .refused => return error.TestUnexpectedResult,
+        }
+        try support.waitFor(5000, r.cl, firstRunning);
+    }
+
     fn expect(r: *Rig, line: []const u8, want: []const u8) !void {
         try expectAnswer(&r.cmds, &r.answers, line, want);
     }
@@ -1155,8 +1183,10 @@ test "the harness: a real engine on its socket takes link, record and stop from 
     const id = try rig.setup("main");
     var line_buf: [256]u8 = undefined;
 
-    // A link a program inside asked for reaches the state, as a driver's observation does.
-    try rig.expect(try std.fmt.bufPrint(&line_buf, "link {d} https://login.example.com/auth 8123\n", .{id}), "ok");
+    // A link a program inside a running computer asked for reaches the state, as a driver's
+    // observation does.
+    try rig.startComputer(id);
+    try rig.expect(try std.fmt.bufPrint(&line_buf, "link {d} https://login.example.com/auth?redirect_uri=http://localhost:8123/cb\n", .{id}), "ok");
     try support.waitFor(5000, rig.cl, linkCount);
 
     // A line from outside, and a report from inside, are written to the computer's record and

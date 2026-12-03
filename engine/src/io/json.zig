@@ -180,7 +180,7 @@ pub fn writeUnionFieldsFiltered(jw: *Stringify, comptime T: type, v: *const T, f
 /// and `silo --json`'s lines: the protocol's own. A record line keeps the record's version.
 pub const form_version: u16 = api.version;
 
-/// Writes `v` as one JSON object with its version first, `"v":2`: then a struct's fields, a
+/// Writes `v` as one JSON object with its version first, `"v":3`: then a struct's fields, a
 /// union's `kind` and `data`, or any other value under `value`. The C interface hands out what
 /// it writes, and `silo --json` prints it, so the app and the command read the same objects.
 pub fn writeVersioned(jw: *Stringify, comptime T: type, v: *const T) Error!void {

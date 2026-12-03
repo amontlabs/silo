@@ -54,19 +54,40 @@ pub const Request = struct {
     call: Call,
 };
 
-/// A program inside a computer asked to open a URL in your Mac's browser. `callback_port` is the
-/// loopback port of its `redirect_uri`, when it has one.
+/// A program inside a computer asked to open a URL in your Mac's browser, as its helper reports
+/// it. The helper says nothing of a callback port: the core reads it from the URL itself.
+pub const AskedLink = struct {
+    computer: ids.ComputerId,
+    /// The generation of the helper that reports it.
+    helper_gen: u32,
+    url: api.Url,
+};
+
+/// A link once validated: `callback_port` is the loopback port of its `redirect_uri`, read from
+/// the URL by `callbackPort`, when it has one.
 pub const LinkRequested = struct {
     computer: ids.ComputerId,
+    helper_gen: u32,
     url: api.Url,
     callback_port: ?u16,
 };
 
-/// What a driver saw without being asked.
-pub const Observation = union(enum(u8)) {
-    link_requested: LinkRequested = 1,
+/// The helper of generation `helper_gen` of `computer` is gone.
+pub const ComputerExited = struct { computer: ids.ComputerId, helper_gen: u32 };
+
+/// What a driver saw without being asked, as it reports it.
+pub const RawObservation = union(enum(u8)) {
+    link_requested: AskedLink = 1,
     /// A one-shot callback port forwarded its one response.
     port_finished: api.PortRef = 2,
+    computer_exited: ComputerExited = 3,
+};
+
+/// What a driver saw without being asked, once validated.
+pub const Observation = union(enum(u8)) {
+    link_requested: LinkRequested = 1,
+    port_finished: api.PortRef = 2,
+    computer_exited: ComputerExited = 3,
 };
 
 pub const Clock = struct { awake_ns: u64 };
@@ -99,7 +120,7 @@ pub const Frame = struct {
 pub const Raw = union(enum) {
     frame: Frame,
     driver: effects.DriverResult,
-    observation: Observation,
+    observation: RawObservation,
     clock: Clock,
 };
 
@@ -122,11 +143,24 @@ pub fn validate(raw: *const Raw) ValidationError!Input {
     const body: Body = switch (raw.*) {
         .frame => |*frame| try fromFrame(frame),
         .driver => |d| .{ .driver = d },
-        .observation => |o| .{ .observation = o },
+        .observation => |*o| .{ .observation = try observed(o) },
         .clock => |c| .{ .clock = c },
     };
     try check(&body);
     return .{ .seal = .validated, .body = body };
+}
+
+fn observed(o: *const RawObservation) ValidationError!Observation {
+    return switch (o.*) {
+        .link_requested => |*l| .{ .link_requested = .{
+            .computer = l.computer,
+            .helper_gen = l.helper_gen,
+            .url = l.url,
+            .callback_port = try callbackPort(try text(&l.url)),
+        } },
+        .port_finished => |p| .{ .port_finished = p },
+        .computer_exited => |e| .{ .computer_exited = e },
+    };
 }
 
 /// Builds the input a slot of the engine's log holds. The slot passed `validate` when it was
@@ -221,12 +255,12 @@ fn check(body: *const Body) ValidationError!void {
         },
         .observation => |*o| switch (o.*) {
             .link_requested => |*l| {
-                if (!validUrl(try text(&l.url))) return error.InvalidInput;
-                if (l.callback_port) |port| {
-                    if (port == 0) return error.InvalidInput;
-                }
+                const url = try text(&l.url);
+                if (!validUrl(url)) return error.InvalidInput;
+                // The port is the URL's, never one a computer names apart from it.
+                if (try callbackPort(url) != l.callback_port) return error.InvalidInput;
             },
-            .port_finished => {},
+            .port_finished, .computer_exited => {},
         },
         .clock => {},
     }
@@ -318,19 +352,144 @@ pub fn validLabel(label: []const u8) bool {
     return true;
 }
 
-/// A URL to open in your Mac's browser: `http` or `https`, printable ASCII with no space.
+/// A URL to open in your Mac's browser (`link-channel-rule`): `https` to a public host, printable
+/// ASCII with no space. The host is a name or address `validHost` takes, with an optional port.
 pub fn validUrl(url: []const u8) bool {
-    const rest = if (std.mem.startsWith(u8, url, "https://"))
-        url["https://".len..]
-    else if (std.mem.startsWith(u8, url, "http://"))
-        url["http://".len..]
-    else
-        return false;
-    if (rest.len == 0) return false;
     for (url) |c| {
         if (c <= 0x20 or c > 0x7e) return false;
     }
-    return true;
+    if (!std.mem.startsWith(u8, url, "https://")) return false;
+    const rest = url["https://".len..];
+    const authority_end = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
+    const authority = rest[0..authority_end];
+    // Credentials in the URL are refused: they would be shown as part of the host.
+    if (std.mem.indexOfScalar(u8, authority, '@') != null) return false;
+    const host = if (std.mem.lastIndexOfScalar(u8, authority, ':')) |colon| blk: {
+        _ = parsePort(authority[colon + 1 ..]) orelse return false;
+        break :blk authority[0..colon];
+    } else authority;
+    return validHost(host);
+}
+
+/// The lowest callback port a link may name: below it are ports only a privileged program binds.
+pub const callback_port_min: u16 = 1024;
+
+/// The port of the loopback `redirect_uri` of `url`, read from its query; null when it has no
+/// `redirect_uri`, or one to a public host. The query ends where a fragment starts, and a
+/// parameter's name is read decoded. A loopback `redirect_uri` with no port, a port below
+/// `callback_port_min`, a value that does not decode or holds a control byte, a second
+/// `redirect_uri`, or a host that is neither `localhost`, `127.0.0.1`, `[::1]` nor a public host
+/// (another spelling of this Mac, a private address) is refused: the link is never opened with a
+/// callback the engine cannot bind, nor with one it would take for another machine's.
+pub fn callbackPort(url: []const u8) ValidationError!?u16 {
+    const end = std.mem.indexOfScalar(u8, url, '#') orelse url.len;
+    const before_fragment = url[0..end];
+    const query_start = (std.mem.indexOfScalar(u8, before_fragment, '?') orelse return null) + 1;
+    var params = std.mem.splitScalar(u8, before_fragment[query_start..], '&');
+    var found: ?u16 = null;
+    var seen = false;
+    while (params.next()) |param| {
+        const eq = std.mem.indexOfScalar(u8, param, '=') orelse param.len;
+        // Every parameter's name and value decode and hold no control byte, whatever its name:
+        // what a browser and the engine read of the query is then the same text.
+        var name_buf: [api.Url.capacity]u8 = undefined;
+        const name = percentDecode(param[0..eq], &name_buf) orelse return error.InvalidInput;
+        var buf: [api.Url.capacity]u8 = undefined;
+        const value = if (eq == param.len) "" else percentDecode(param[eq + 1 ..], &buf) orelse return error.InvalidInput;
+        if (holdsControl(name) or holdsControl(value)) return error.InvalidInput;
+        if (!std.mem.eql(u8, name, "redirect_uri")) continue;
+        // Two `redirect_uri` would let the browser and the engine read different ones.
+        if (seen) return error.InvalidInput;
+        seen = true;
+        if (eq == param.len) return error.InvalidInput;
+        for (value) |c| {
+            if (c <= 0x20 or c > 0x7e) return error.InvalidInput;
+        }
+        found = try loopbackPort(value);
+    }
+    return found;
+}
+
+/// Whether `bytes` holds a control byte: one below a space, or delete.
+fn holdsControl(bytes: []const u8) bool {
+    for (bytes) |c| {
+        if (c < 0x20 or c == 0x7f) return true;
+    }
+    return false;
+}
+
+/// The port of `uri` when it is `http` to `localhost`, `127.0.0.1` or `[::1]`; null for a URI to
+/// a public host, or of another scheme.
+fn loopbackPort(uri: []const u8) ValidationError!?u16 {
+    const scheme = "http://";
+    if (!std.ascii.startsWithIgnoreCase(uri, scheme)) return null;
+    const rest = uri[scheme.len..];
+    const authority = rest[0 .. std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len];
+    if (std.mem.indexOfScalar(u8, authority, '@') != null) return error.InvalidInput;
+    // The host ends at the port's colon: after a bracketed address's `]`, or at the last one.
+    const host_end = if (std.mem.startsWith(u8, authority, "["))
+        (std.mem.indexOfScalar(u8, authority, ']') orelse return error.InvalidInput) + 1
+    else
+        std.mem.lastIndexOfScalar(u8, authority, ':') orelse authority.len;
+    const host = authority[0..host_end];
+    const port_text: ?[]const u8 = if (host_end == authority.len)
+        null
+    else if (authority[host_end] == ':')
+        authority[host_end + 1 ..]
+    else
+        return error.InvalidInput;
+    const loopbacks = [_][]const u8{ "localhost", "127.0.0.1", "[::1]" };
+    for (loopbacks) |loopback| {
+        if (std.ascii.eqlIgnoreCase(host, loopback)) {
+            // A loopback `redirect_uri` with no port names port 80, which no computer is given.
+            const port = parsePort(port_text orelse return error.InvalidInput) orelse return error.InvalidInput;
+            if (port < callback_port_min) return error.InvalidInput;
+            return port;
+        }
+    }
+    // Any other host is a public one, or one that names this Mac or a machine near it in another
+    // spelling: refused, never taken for another machine's.
+    if (std.mem.startsWith(u8, host, "[")) return error.InvalidInput;
+    var lower_buf: [api.Host.capacity]u8 = undefined;
+    if (host.len > lower_buf.len) return error.InvalidInput;
+    const lower = std.ascii.lowerString(&lower_buf, host);
+    if (!validHost(lower)) return error.InvalidInput;
+    return null;
+}
+
+/// A decimal port from 1 to 65535, with no sign, no leading zero and nothing else.
+fn parsePort(digits: []const u8) ?u16 {
+    if (digits.len == 0 or digits.len > 5 or digits[0] == '0') return null;
+    for (digits) |c| {
+        if (!std.ascii.isDigit(c)) return null;
+    }
+    return std.fmt.parseInt(u16, digits, 10) catch |err| switch (err) {
+        error.Overflow, error.InvalidCharacter => null,
+    };
+}
+
+/// `text` with each `%XX` decoded into `buf`; null for a `%` not followed by two hex digits.
+fn percentDecode(text_in: []const u8, buf: []u8) ?[]const u8 {
+    var len: usize = 0;
+    var i: usize = 0;
+    while (i < text_in.len) : (len += 1) {
+        if (len == buf.len) return null;
+        if (text_in[i] == '%') {
+            if (i + 3 > text_in.len) return null;
+            const hi = std.fmt.charToDigit(text_in[i + 1], 16) catch |err| switch (err) {
+                error.InvalidCharacter => return null,
+            };
+            const lo = std.fmt.charToDigit(text_in[i + 2], 16) catch |err| switch (err) {
+                error.InvalidCharacter => return null,
+            };
+            buf[len] = hi * 16 + lo;
+            i += 3;
+        } else {
+            buf[len] = text_in[i];
+            i += 1;
+        }
+    }
+    return buf[0..len];
 }
 
 /// A host a computer may reach: a lowercase DNS name or a public IPv4 address. Loopback,
@@ -397,4 +556,60 @@ fn publicIpv4(host: []const u8) bool {
     if (a == 198 and b == 51 and c == 100) return false;
     if (a == 203 and b == 0 and c == 113) return false;
     return true;
+}
+
+test "a link's callback port is read from its loopback redirect_uri, never below 1024" {
+    try std.testing.expectEqual(@as(?u16, 8085), try callbackPort("https://auth.example.com/a?client_id=x&redirect_uri=http%3A%2F%2Flocalhost%3A8085%2Fcb&state=s"));
+    try std.testing.expectEqual(@as(?u16, 1455), try callbackPort("https://auth.example.com/a?redirect_uri=http://127.0.0.1:1455/auth/callback"));
+    try std.testing.expectEqual(@as(?u16, 4000), try callbackPort("https://auth.example.com/a?redirect_uri=http%3A%2F%2F%5B%3A%3A1%5D%3A4000"));
+    try std.testing.expectEqual(@as(?u16, null), try callbackPort("https://auth.example.com/a?redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb"));
+    try std.testing.expectEqual(@as(?u16, null), try callbackPort("https://auth.example.com/a"));
+    try std.testing.expectError(error.InvalidInput, callbackPort("https://auth.example.com/a?redirect_uri=http%3A%2F%2Flocalhost%3A80%2Fcb"));
+    try std.testing.expectError(error.InvalidInput, callbackPort("https://auth.example.com/a?redirect_uri=http%3A%2F%2Flocalhost%2Fcb"));
+    try std.testing.expectError(error.InvalidInput, callbackPort("https://auth.example.com/a?redirect_uri=http%3A%2F%2Flocalhost%3A99999"));
+    try std.testing.expectError(error.InvalidInput, callbackPort("https://auth.example.com/a?redirect_uri=http%3A%2F%2Flocalhost%3A8085&redirect_uri=http%3A%2F%2Flocalhost%3A9000"));
+    try std.testing.expectError(error.InvalidInput, callbackPort("https://auth.example.com/a?redirect_uri=%zz"));
+}
+
+test "a link opens only https to a public host" {
+    try std.testing.expect(validUrl("https://auth.example.com/authorize?x=1"));
+    try std.testing.expect(validUrl("https://auth.example.com:8443/authorize"));
+    try std.testing.expect(!validUrl("http://auth.example.com/authorize"));
+    try std.testing.expect(!validUrl("https://localhost/authorize"));
+    try std.testing.expect(!validUrl("https://192.168.1.4/authorize"));
+    try std.testing.expect(!validUrl("https://user@auth.example.com/"));
+    try std.testing.expect(!validUrl("https://auth.example.com:0/"));
+    try std.testing.expect(!validUrl("file:///etc/passwd"));
+}
+
+test "a callback port is read only from the query, by the decoded name, and only of a canonical loopback" {
+    // A fragment is never read as the query.
+    try std.testing.expectEqual(@as(?u16, null), try callbackPort("https://auth.example.com/a#x?redirect_uri=http://localhost:8085/"));
+    try std.testing.expectEqual(@as(?u16, null), try callbackPort("https://auth.example.com/a?x=1#redirect_uri=http://localhost:8085/"));
+    // A name spelled with escapes is the same name.
+    try std.testing.expectEqual(@as(?u16, 8085), try callbackPort("https://auth.example.com/a?redirect%5Furi=http://localhost:8085/"));
+    try std.testing.expectError(error.InvalidInput, callbackPort("https://auth.example.com/a?redirect_uri=http://localhost:8085/&redirect%5furi=http://localhost:9000/"));
+    // Control bytes, once decoded, are refused.
+    try std.testing.expectError(error.InvalidInput, callbackPort("https://auth.example.com/a?redirect_uri=http://localhost:8085/%0a"));
+    // Other spellings of the loopback are refused, never taken for an outside host.
+    for ([_][]const u8{ "127.1", "127.0.0.2", "0.0.0.0", "localhost.", "[::ffff:127.0.0.1]", "[0:0:0:0:0:0:0:1]", "2130706433" }) |host| {
+        var buf: [256]u8 = undefined;
+        const url = try std.fmt.bufPrint(&buf, "https://auth.example.com/a?redirect_uri=http://{s}:8085/", .{host});
+        std.testing.expectError(error.InvalidInput, callbackPort(url)) catch |err| {
+            std.debug.print("taken: {s}\n", .{host});
+            return err;
+        };
+    }
+}
+
+test "a control byte is refused in any parameter of the query, named redirect_uri or not" {
+    for ([_][]const u8{ "?foo%00bar=1", "?foo%0abar=1", "?foo=a%0db", "?foo=%7f", "?x%1f=1&redirect_uri=http://localhost:8085/" }) |query| {
+        var buf: [256]u8 = undefined;
+        const url = try std.fmt.bufPrint(&buf, "https://auth.example.com/a{s}", .{query});
+        std.testing.expectError(error.InvalidInput, callbackPort(url)) catch |err| {
+            std.debug.print("taken: {s}\n", .{query});
+            return err;
+        };
+    }
+    try std.testing.expectEqual(@as(?u16, null), try callbackPort("https://auth.example.com/a?foo=bar%20baz"));
 }

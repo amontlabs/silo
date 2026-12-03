@@ -892,13 +892,16 @@ test "a number and a computer's directory, on both sides of their limits" {
 // Validation: what reaches the core
 // ---------------------------------------------------------------------------------------------
 
-/// Fails unless every URL `valid` takes is one a browser of the Mac may be handed: `http` or
-/// `https`, something after it, and printable ASCII with no space.
+/// Fails unless every URL `valid` takes is one a browser of the Mac may be handed: `https` to a
+/// host `validHost` takes, and printable ASCII with no space.
 fn checkUrl(comptime valid: fn ([]const u8) bool, url: []const u8) !void {
     if (!valid(url)) return;
-    const rest = if (std.mem.startsWith(u8, url, "https://")) url[8..] else if (std.mem.startsWith(u8, url, "http://")) url[7..] else return error.UrlWithoutScheme;
+    const rest = if (std.mem.startsWith(u8, url, "https://")) url[8..] else return error.UrlWithoutScheme;
     if (rest.len == 0) return error.UrlEmpty;
     for (url) |c| if (c <= 0x20 or c > 0x7e) return error.UrlWithByteNotPrintable;
+    const authority = rest[0 .. std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len];
+    const host = if (std.mem.lastIndexOfScalar(u8, authority, ':')) |colon| authority[0..colon] else authority;
+    if (!core.input.validHost(host)) return error.UrlHostNotPublic;
 }
 
 /// The C library's reader of IPv4 addresses, which resolvers use: it takes decimal, octal and hex
@@ -975,7 +978,7 @@ fn fuzzValidate(_: void, smith: *Smith) anyerror!void {
     // A URL a program asked to open: taken only when it is one.
     const url = body[0..@min(body.len, api.Url.capacity)];
     try checkUrl(core.input.validUrl, url);
-    const link: core.input.Raw = .{ .observation = .{ .link_requested = .{ .computer = @fromBackingInt(1), .url = try api.Url.init(url), .callback_port = null } } };
+    const link: core.input.Raw = .{ .observation = .{ .link_requested = .{ .computer = @fromBackingInt(1), .helper_gen = 1, .url = try api.Url.init(url) } } };
     if (core.input.validate(&link)) |_| try testing.expect(core.input.validUrl(url)) else |_| {}
     // A clock, at any time.
     var at: [8]u8 = @splat(0);
@@ -1129,13 +1132,13 @@ test "a URL on both sides of its limits" {
     // The longest URL a link holds.
     const longest = comptime blk: {
         var url: [api.Url.capacity]u8 = @splat('a');
-        url[0..8].* = "https://".*;
+        url[0.."https://a.example/".len].* = "https://a.example/".*;
         break :blk url;
     };
-    for ([_][]const u8{ "http://a", "https://a", "https://!~", &longest }) |good| {
+    for ([_][]const u8{ "https://a.example", "https://a.example:8443/x", "https://a.example/!~", &longest }) |good| {
         try testing.expect(core.input.validUrl(good));
     }
-    for ([_][]const u8{ "", "http://", "https://", "https//a", "HTTPS://a", "https://a b", "https://a\x20", "https://\x7f", "https://\x00", "https://a\xff", " https://a" }) |bad| {
+    for ([_][]const u8{ "", "http://", "https://", "https//a", "HTTPS://a", "https://a b", "https://a\x20", "https://\x7f", "https://\x00", "https://a\xff", " https://a", "http://a.example", "https://a", "https://localhost/", "https://10.0.0.1/", "https://u@a.example/", "https://a.example:0/" }) |bad| {
         if (core.input.validUrl(bad)) {
             std.debug.print("taken: {s}\n", .{bad});
             return error.TestUnexpectedResult;

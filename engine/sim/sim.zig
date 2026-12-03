@@ -211,9 +211,13 @@ fn printViolation(what: []const u8, seed: u64, v: world.Violation) void {
     std.debug.print("{s}: seed {d}, step {d}: {s}: {s}\n", .{ what, seed, v.step, @tagName(v.law), v.detail });
 }
 
-/// The seeds and steps of the fixed run. Enough for every bucket the gate tracks.
-const fixed_seeds = 8;
-const fixed_steps = 9000;
+/// The seeds and steps of the fixed run. Enough for every bucket the gate tracks: the tiny
+/// limits keep fewer operations under way, so a run of them takes longer to meet each bucket.
+const fixed_seeds = 12;
+const fixed_steps = switch (api.limits_profile) {
+    .tiny => 12000,
+    .prod => 9000,
+};
 
 test "fixed seeds: every law holds, and every bucket the gate tracks is met" {
     var sim = try Sim(.none).init(testing.allocator, .{});
@@ -319,7 +323,7 @@ test "planted in the loop around the core: every fault is caught by its law" {
         try catches(.none, fault);
         planted += 1;
     }
-    try testing.expectEqual(@as(usize, 11), planted);
+    try testing.expectEqual(@as(usize, 16), planted);
 }
 
 /// The faults planted in the core itself, and the fault of the list each one is.
@@ -441,14 +445,17 @@ test "a checkpoint that failed is never restored, however many failed after it" 
         .accepted => {},
         .refused => return error.TestUnexpectedResult,
     }
+    // The restore's save is taken first; its swap is what the catalog refuses.
+    const save = b.out.effects.items[0].effect.create_checkpoint.checkpoint;
+    try b.drive(try catalog.answer(testing.allocator, &b.out.effects.items[0].effect, .ok));
     const answer = try catalog.answer(testing.allocator, &b.out.effects.items[0].effect, .ok);
     try testing.expectEqualDeep(core.effects.DriverOutcome{ .failed = .unknown_checkpoint }, answer);
     try b.drive(answer);
     try testing.expect(b.check() == null);
     const finished = b.state.ring.get(b.state.ring.last).?.event;
     try testing.expectEqualDeep(api.OperationOutcome{ .failed = .unknown_checkpoint }, finished.operation_finished.outcome);
-    // The computer is still at the checkpoint that was made.
-    try testing.expectEqual(@as(?ids.CheckpointId, ids.make(ids.CheckpointId, 1)), b.state.computers.items[0].last_checkpoint);
+    // The computer is at the save it took, as it was before the swap was refused.
+    try testing.expectEqual(@as(?ids.CheckpointId, save), b.state.computers.items[0].last_checkpoint);
 }
 
 test "planted: a state that breaks an invariant is caught at the step that leaves it" {

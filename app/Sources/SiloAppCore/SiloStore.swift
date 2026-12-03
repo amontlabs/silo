@@ -506,7 +506,7 @@ public final class SiloStore {
             case .operationStarted, .sessionRegistered, .sessionEvicted, .callRefused, .computerAdded, .computerState,
                  .computerDropped, .computerCheckpoint, .networkMode, .hostAllowed, .hostRevoked, .secretAdded,
                  .secretHost, .secretAttached, .secretDetached, .secretDeleted, .linkRequested, .linkResolved,
-                 .portOpening, .portState, .portClosed:
+                 .portOpening, .portState, .portClosed, .computerEpochs:
                 break
             }
         }
@@ -673,7 +673,8 @@ public final class SiloStore {
     private static func isBetweenStates(_ state: ComputerState) -> Bool {
         switch state {
         case .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring: true
-        case .running, .paused, .stopped: false
+        // Not observed stays so until something is seen: a stop may be asked of it.
+        case .running, .paused, .stopped, .notObserved: false
         }
     }
 
@@ -1479,7 +1480,7 @@ public final class SiloStore {
                 // About connections to the engine: nothing the app reads.
                 break
             case .computerState, .secretHost, .secretAttached, .secretDetached, .linkRequested, .linkResolved,
-                 .portOpening, .portState, .portClosed, .operationStarted:
+                 .portOpening, .portState, .portClosed, .operationStarted, .computerEpochs:
                 // The state shown holds them; a computer's record is read again once the
                 // operation that wrote them ends.
                 break

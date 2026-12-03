@@ -96,6 +96,9 @@ pub const Projection = struct {
                 .parent_checkpoint = e.parent_checkpoint,
                 .op = e.op,
                 .hosts = .{},
+                .helper_gen = 0,
+                .policy_epoch = 0,
+                .acked_epoch = 0,
             }),
             .computer_state => |e| (try self.computer(e.computer)).state = e.state,
             .computer_dropped => |e| {
@@ -105,6 +108,12 @@ pub const Projection = struct {
                 removeWhere(&self.ports, e.computer);
             },
             .computer_checkpoint => |e| (try self.computer(e.computer)).last_checkpoint = e.checkpoint,
+            .computer_epochs => |e| {
+                const c = try self.computer(e.computer);
+                c.helper_gen = e.helper_gen;
+                c.policy_epoch = e.policy_epoch;
+                c.acked_epoch = e.acked_epoch;
+            },
             .network_mode => |e| (try self.computer(e.computer)).network_mode = e.mode,
             .host_allowed => |*e| try append(&(try self.computer(e.computer)).hosts, e.host),
             .host_revoked => |*e| {

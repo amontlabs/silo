@@ -309,6 +309,10 @@ pub const World = struct {
     stats: Stats = .{},
     violation: ?Violation = null,
     step: u64 = 0,
+    /// The first effect a drive does not answer: those issued since it began. A drive sent again
+    /// after a stop answers what the first try would have, never the next step of an operation
+    /// one of its answers moved on.
+    drive_limit: u64 = std.math.maxInt(u64),
     /// Calls the harness made through the machine while it checked what the process left, not
     /// the process's own.
     harness_calls: u64 = 0,
@@ -478,7 +482,13 @@ pub const World = struct {
             .memory_only_vault => null,
             .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .values_swapped, .ack_before_flush, .parent_rewritten => &w.kc_iface,
         };
-        try p.open(w.gpa, &w.ops, .{ .data = data_path, .save_every = w.opts.save_every, .segment_size_max = w.opts.segment_size_max, .unlabelled_catch_up = unlabelled, .keychain = kc });
+        // The values swapped under the secrets' names are taken only by an engine that trusts the
+        // items' own digests alone: the core's keeps them out.
+        const item_digest_only = switch (w.opts.planted) {
+            .values_swapped => true,
+            .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .ack_before_flush, .parent_rewritten => false,
+        };
+        try p.open(w.gpa, &w.ops, .{ .data = data_path, .save_every = w.opts.save_every, .segment_size_max = w.opts.segment_size_max, .unlabelled_catch_up = unlabelled, .item_digest_only = item_digest_only, .keychain = kc });
         return p;
     }
 
@@ -991,17 +1001,19 @@ pub const World = struct {
         // Every effect under way, as the engine hands them out after a start.
         var rows: std.ArrayList(core.EffectRow) = .empty;
         defer rows.deinit(w.gpa);
-        for (p.state().operations.constSlice()) |*op| try rows.append(w.gpa, op.effectRow());
+        for (p.state().operations.constSlice()) |*op| {
+            if (@backingInt(op.effect) < w.drive_limit) try rows.append(w.gpa, op.effectRow());
+        }
         for (rows.items) |*row| {
             if (answer_percent < 100 and w.roll(row.id, 0) >= answer_percent) continue;
             const outcome: core.effects.DriverOutcome = switch (row.effect) {
                 // A secret whose value the engine does not hold cannot be handed out.
-                .attach_secret => |e| if (!p.vault.has(e.secret)) .{ .failed = .failed } else w.chosen(row.id, fail_percent),
+                .attach_secret => |e| if (!p.vault.has(e.change.secret)) .{ .failed = .failed } else w.chosen(row.id, fail_percent),
                 .create_checkpoint => |e| blk: {
                     const o = w.chosen(row.id, fail_percent);
                     switch (o) {
                         .ok => try w.made.put(w.gpa, @backingInt(e.checkpoint), {}),
-                        .failed => {},
+                        .failed, .gave_up => {},
                     }
                     break :blk o;
                 },
@@ -1009,7 +1021,7 @@ pub const World = struct {
                 .fork_computer => |e| if (w.made.contains(@backingInt(e.checkpoint))) w.chosen(row.id, fail_percent) else .{ .failed = .unknown_checkpoint },
                 .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => w.chosen(row.id, fail_percent),
                 .update_network_mode, .allow_host, .revoke_host, .detach_secret, .delete_secret => w.chosen(row.id, fail_percent),
-                .open_link, .open_link_and_callback, .open_port, .close_port => w.chosen(row.id, fail_percent),
+                .open_link, .open_port, .close_port => w.chosen(row.id, fail_percent),
             };
             try p.fromDriver(.{ .driver = .{ .effect = row.id, .op = row.op, .outcome = outcome } }, Sink{ .w = w });
         }
@@ -1038,13 +1050,13 @@ pub const World = struct {
             .drive => |d| try w.drive(p, d.fail_percent, d.answer_percent),
             .link_requested_plain => {
                 const main_id = computerNamed(p.state(), "main") orelse return;
-                try p.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main_id, .url = try api.Url.init("https://login.example.com/cb?x=1"), .callback_port = callback_port } } }, Sink{ .w = w });
+                try p.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main_id, .helper_gen = helperGenOf(p.state(), main_id), .url = try api.Url.init("https://login.example.com/cb?x=1&redirect_uri=http://localhost:3000/cb") } } }, Sink{ .w = w });
             },
             .link_requested => {
                 const main_id = computerNamed(p.state(), "main") orelse return;
                 var url_buf: [1024]u8 = undefined;
                 const url = linkUrl(w, &url_buf) catch return;
-                try p.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main_id, .url = try api.Url.init(url), .callback_port = null } } }, Sink{ .w = w });
+                try p.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main_id, .helper_gen = helperGenOf(p.state(), main_id), .url = try api.Url.init(url) } } }, Sink{ .w = w });
             },
             .link_requested_escaped => {
                 const main_id = computerNamed(p.state(), "main") orelse return;
@@ -1055,7 +1067,7 @@ pub const World = struct {
                     out.writeAll("&p=") catch return;
                     percentEncode(first, &out) catch return;
                 }
-                try p.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main_id, .url = try api.Url.init(out.buffered()), .callback_port = null } } }, Sink{ .w = w });
+                try p.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main_id, .helper_gen = helperGenOf(p.state(), main_id), .url = try api.Url.init(out.buffered()) } } }, Sink{ .w = w });
             },
             .port_finished => for (p.state().ports.constSlice()) |*port| {
                 try p.fromDriver(.{ .observation = .{ .port_finished = .{ .port = port.id } } }, Sink{ .w = w });
@@ -1078,7 +1090,7 @@ pub const World = struct {
                 const main_id = computerNamed(p.state(), "main") orelse return;
                 var url_buf: [1024]u8 = undefined;
                 const url = std.fmt.bufPrint(&url_buf, "https://login.example.com/cb?a={s}&b={s}", .{ w.opts.values.first, w.opts.values.second }) catch return;
-                try p.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main_id, .url = try api.Url.init(url), .callback_port = null } } }, Sink{ .w = w });
+                try p.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main_id, .helper_gen = helperGenOf(p.state(), main_id), .url = try api.Url.init(url) } } }, Sink{ .w = w });
             },
             // Done by `run`, with the process stopped.
             .lose_engine, .put_back => {},
@@ -1197,6 +1209,7 @@ pub const World = struct {
             const p = try w.ensureStarted();
             if (w.violation != null) return error.Stopped;
             w.machine.struck = false;
+            if (tries == 0) w.drive_limit = p.state().next.effect;
             const stops = w.opts.stop_before_lines and tries == 0 and w.stopsBeforeLines(action);
             if (stops) p.crash_after_flushes = p.stats.inputs_flushed + 1;
             const done = switch (action) {
@@ -1315,9 +1328,9 @@ fn expiredLink(p: *const Runtime) bool {
         switch (r.event) {
             .link_resolved => |e| switch (e.outcome) {
                 .expired => return true,
-                .approved, .denied => {},
+                .approved, .denied, .cancelled => {},
             },
-            .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
+            .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished, .computer_epochs => {},
         }
     }
     return false;
@@ -1384,6 +1397,14 @@ fn linkUrl(w: *World, buf: []u8) error{NoSpaceLeft}![]const u8 {
 // The scripted history: every feature that writes to disk, in one history
 // ---------------------------------------------------------------------------------------------
 
+/// The generation of the helper `computer` runs under: a program inside it reports through it.
+fn helperGenOf(st: *const core.State, computer: core.ids.ComputerId) u32 {
+    for (st.computers.constSlice()) |*row| {
+        if (row.id == computer) return row.helper_gen;
+    }
+    return 0;
+}
+
 fn text(comptime T: type, s: []const u8) T {
     return T.init(s) catch @panic("a scripted text is too long");
 }
@@ -1391,6 +1412,10 @@ fn text(comptime T: type, s: []const u8) T {
 const script = struct {
     fn setupMain(_: *World) ?api.MutationCall {
         return .{ .computers = .{ .setup = .{ .name = text(api.ComputerName, "main"), .network_mode = .limited } } };
+    }
+    /// Main runs: a port forwards into it, and a program inside it asks for links.
+    fn startMain(w: *World) ?api.MutationCall {
+        return .{ .computers = .{ .start = .{ .computer = computerNamed(w.proc.?.state(), "main") orelse return null } } };
     }
     fn addFirst(w: *World) ?api.MutationCall {
         var hosts: api.SecretHosts = .{};
@@ -1549,6 +1574,8 @@ const scenario = [_]Action{
     .register,
     .{ .call = script.setupMain },
     .{ .drive = .{} },
+    .{ .call = script.startMain },
+    .{ .drive = .{} },
     .source_line,
     .source_line,
     .{ .call = script.addFirst },
@@ -1567,6 +1594,7 @@ const scenario = [_]Action{
     .{ .drive = .{} },
     .{ .call = script.checkpointSecretLabel },
     .{ .call = script.restoreFirst },
+    .{ .drive = .{} },
     .{ .drive = .{} },
     .save,
     .{ .call = script.checkpointPlain },
@@ -1597,6 +1625,7 @@ const scenario = [_]Action{
     .{ .drive = .{} },
     .{ .call = script.dropFork },
     .{ .drive = .{} },
+    .{ .drive = .{} },
     .save,
 };
 
@@ -1608,6 +1637,8 @@ const scenario = [_]Action{
 const stop_scenario = [_]Action{
     .register,
     .{ .call = script.setupMain },
+    .{ .drive = .{} },
+    .{ .call = script.startMain },
     .{ .drive = .{} },
     .{ .call = script.allowHost },
     .{ .drive = .{} },
@@ -1629,9 +1660,11 @@ const stop_scenario = [_]Action{
     .{ .drive = .{} },
     .link_requested_plain,
     .{ .call = random.denyLink },
-    .link_requested_plain,
     .{ .call = script.restoreFirst },
     .{ .drive = .{} },
+    .{ .drive = .{} },
+    // Asked after the restore, which cancels what the run before it asked: this one expires.
+    .link_requested_plain,
     .{ .call = script.checkpointPlain },
     .{ .drive = .{ .answer_percent = 0 } },
     .{ .call = script.forkSecond },
@@ -1639,6 +1672,7 @@ const stop_scenario = [_]Action{
     .{ .tick = 61 * std.time.ns_per_s },
     .{ .tick = 11 * 60 * std.time.ns_per_s },
     .{ .call = script.dropFork },
+    .{ .drive = .{} },
     .{ .drive = .{} },
 };
 
@@ -1651,6 +1685,8 @@ const rebuild_scenario = [_]Action{
     .register,
     .{ .call = script.setupMain },
     .{ .drive = .{} },
+    .{ .call = script.startMain },
+    .{ .drive = .{} },
     .{ .call = script.addFirst },
     .{ .call = script.addSecond },
     .link_requested,
@@ -1659,6 +1695,8 @@ const rebuild_scenario = [_]Action{
     .lose_engine,
     .register,
     .{ .call = script.setupMain },
+    .{ .drive = .{} },
+    .{ .call = script.startMain },
     .{ .drive = .{} },
     .link_requested_any,
     .{ .call = script.addFirstSwapped },
@@ -2430,7 +2468,7 @@ test "after a restart the vault holds every value again, from the Keychain: a UR
     var w: World = try .init(testing.allocator, &machine, .{ .seed = 1 });
     defer w.deinit();
     w.watch();
-    for ([_]Action{ .register, .{ .call = script.setupMain }, .{ .drive = .{} }, .{ .call = script.addFirst }, .{ .call = script.addSecond }, .link_requested }) |a| try w.run(a);
+    for ([_]Action{ .register, .{ .call = script.setupMain }, .{ .drive = .{} }, .{ .call = script.startMain }, .{ .drive = .{} }, .{ .call = script.addFirst }, .{ .call = script.addSecond }, .link_requested }) |a| try w.run(a);
     try expectNone(w.violation);
     try testing.expectEqual(@as(usize, 2), w.proc.?.vault.count());
     w.crash(.lose_all);

@@ -256,7 +256,7 @@ test "every handle is checked on every call, and every buffer is freed once" {
     try expectOk(silo.silo_client_open(str(tmp.path()), &handle));
     var out: silo.SiloBuf = .{ .ptr = null, .len = 0 };
     try expectOk(silo.silo_engine_status(handle, &out));
-    try testing.expect(std.mem.indexOf(u8, bufText(&out), "\"version\":2") != null);
+    try testing.expect(std.mem.indexOf(u8, bufText(&out), "\"version\":3") != null);
 
     // A copy of a buffer freed already is refused, and so is the same struct freed twice.
     const copy = out;
@@ -677,11 +677,11 @@ const HeldCallEngine = struct {
         defer sys.close(fd);
         io.socket.setTimeouts(fd, 5000);
         _ = try self.expectKind(fd, .hello);
-        const w: api.Welcome = .{ .version = api.version, .history = @fromBackingInt(0xc105e), .last_event = @fromBackingInt(0) };
-        try io.socket.sendMessage(fd, self.buf, .welcome, 0, 0, &w);
+        const w: api.Welcome = .{ .version = api.version, .history = @fromBackingInt(0xc105e), .last_event = @fromBackingInt(0), .nonce = @splat(0) };
+        try io.socket.sendMessage(fd, self.buf, .welcome, 0, 0, &io.socket.no_nonce, &w);
         _ = try self.expectKind(fd, .register);
         const r: api.Registered = .{ .session = @fromBackingInt(1) };
-        try io.socket.sendMessage(fd, self.buf, .registered, 1, 0, &r);
+        try io.socket.sendMessage(fd, self.buf, .registered, 1, 0, &io.socket.no_nonce, &r);
         if (!try io.socket.pollReadable(fd, 5000)) return error.Timeout;
         var request: api.Header = undefined;
         if (self.read_late) {
@@ -695,7 +695,7 @@ const HeldCallEngine = struct {
         }
         self.reply.* = .{ .call = .{ .accepted = .{ .op = @fromBackingInt(7) } } };
         // The client's side is shut: the write may fail, or land where nothing reads it.
-        io.socket.sendMessage(fd, self.buf, .reply, request.session, request.number, self.reply) catch {};
+        io.socket.sendMessage(fd, self.buf, .reply, request.session, request.number, &io.socket.no_nonce, self.reply) catch {};
         self.replied.store(true, .release);
     }
 };
@@ -1542,9 +1542,9 @@ test "a record query after a line hands out the lines past it, whatever the wall
 
     // The wall clock steps back an hour; the lines written next are older than the last one held.
     stepped_wall_ns.store(t0 - 3_600 * std.time.ns_per_s, .release);
-    try expectOk(silo.silo_ports_open(a, 1, 8080, h.SILO_PORT_ONESHOT_CALLBACK, &acc));
+    try expectOk(silo.silo_network_allow_host(a, 1, str("pypi.org"), &acc));
     try support.waitIdle(tmp.path());
-    try expectOk(silo.silo_ports_close(a, acc.port, &acc));
+    try expectOk(silo.silo_network_revoke_host(a, 1, str("pypi.org"), &acc));
     try support.waitIdle(tmp.path());
 
     const whole = try takeText(silo.silo_record_query(a, 1, none, none, all_kinds, h.SILO_RECORD_ALL, no_limit, from_start, &out), &out);
@@ -1619,9 +1619,9 @@ test "a record query after a line hands out the lines past it, whatever the wall
             defer gpa.free(text);
             if (text.len > 3 * @as(usize, api.RecordText.capacity)) break;
         }
-        try expectOk(silo.silo_ports_open(a, 1, 8080, h.SILO_PORT_ONESHOT_CALLBACK, &acc));
+        try expectOk(silo.silo_network_allow_host(a, 1, str("pypi.org"), &acc));
         try support.waitIdle(tmp.path());
-        try expectOk(silo.silo_ports_close(a, acc.port, &acc));
+        try expectOk(silo.silo_network_revoke_host(a, 1, str("pypi.org"), &acc));
         try support.waitIdle(tmp.path());
     }
     try support.waitIdle(tmp.path());
@@ -1975,11 +1975,11 @@ const ReplacedEngine = struct {
         const fd = try self.next();
         defer sys.close(fd);
         try self.expectKind(fd, .hello);
-        const w: api.Welcome = .{ .version = api.version, .history = @fromBackingInt(0xfa4e), .last_event = @fromBackingInt(0) };
-        try io.socket.sendMessage(fd, self.buf, .welcome, 0, 0, &w);
+        const w: api.Welcome = .{ .version = api.version, .history = @fromBackingInt(0xfa4e), .last_event = @fromBackingInt(0), .nonce = @splat(0) };
+        try io.socket.sendMessage(fd, self.buf, .welcome, 0, 0, &io.socket.no_nonce, &w);
         try self.expectKind(fd, .register);
         const r: api.Registered = .{ .session = @fromBackingInt(1) };
-        try io.socket.sendMessage(fd, self.buf, .registered, 1, 0, &r);
+        try io.socket.sendMessage(fd, self.buf, .registered, 1, 0, &io.socket.no_nonce, &r);
         try self.expectKind(fd, .request);
         self.took_call.store(true, .release);
     }
@@ -1990,7 +1990,7 @@ const ReplacedEngine = struct {
         defer sys.close(fd);
         try self.expectKind(fd, .hello);
         const e: api.ErrorMsg = .{ .code = .version_unsupported };
-        try io.socket.sendMessage(fd, self.buf, .error_msg, 0, 0, &e);
+        try io.socket.sendMessage(fd, self.buf, .error_msg, 0, 0, &io.socket.no_nonce, &e);
     }
 };
 
@@ -2420,7 +2420,7 @@ fn everyFunction() !void {
     {
         const status = try takeText(lib("silo_engine_status")(a, &out), &out);
         defer gpa.free(status);
-        try expectHolds(status, "\"v\":2,\"version\":2,");
+        try expectHolds(status, "\"v\":3,\"version\":3,");
         try expectHolds(status, "\"computers_count\":0");
     }
 
@@ -2517,7 +2517,7 @@ fn everyFunction() !void {
     {
         const list = try takeText(lib("silo_secrets_list")(a, &out), &out);
         defer gpa.free(list);
-        try testing.expectEqualStrings("{\"v\":2,\"rows\":[]}", list);
+        try testing.expectEqualStrings("{\"v\":3,\"rows\":[]}", list);
     }
     try expectCode(@backingInt(api.ErrorCode.unknown_secret), lib("silo_secrets_delete")(a, secret, &acc));
 
@@ -2542,13 +2542,15 @@ fn everyFunction() !void {
         const parsed = try std.json.parseFromSlice(std.json.Value, gpa, list, .{});
         defer parsed.deinit();
         const rows = parsed.value.object.get("rows").?.array.items;
-        try testing.expectEqual(@as(usize, 3), rows.len);
+        // The restore saved where it was first: that save descends from the second.
+        try testing.expectEqual(@as(usize, 4), rows.len);
         try testing.expectEqualStrings("first", rows[0].object.get("label").?.string);
         try testing.expect(rows[0].object.get("parent").? == .null);
         try testing.expectEqual(@as(i64, @intCast(cp1)), rows[1].object.get("parent").?.integer);
+        try testing.expectEqual(@as(i64, @intCast(cp2)), rows[2].object.get("parent").?.integer);
         // Taken after going back to the first: it descends from the first, not the second.
-        try testing.expectEqual(@as(i64, @intCast(cp3)), rows[2].object.get("id").?.integer);
-        try testing.expectEqual(@as(i64, @intCast(cp1)), rows[2].object.get("parent").?.integer);
+        try testing.expectEqual(@as(i64, @intCast(cp3)), rows[3].object.get("id").?.integer);
+        try testing.expectEqual(@as(i64, @intCast(cp1)), rows[3].object.get("parent").?.integer);
     }
     try expectOk(lib("silo_checkpoints_fork")(a, main, cp2, str("fork"), &acc));
     const fork = acc.computer;
@@ -2576,9 +2578,12 @@ fn everyFunction() !void {
     const cp5 = acc.checkpoint;
     try support.waitIdle(data);
 
-    // links
-    for ([_]?u16{ null, null, 50946 }) |callback| {
-        try mock.observe(.{ .link_requested = .{ .computer = @fromBackingInt(main), .url = try api.Url.init("https://example.com/auth"), .callback_port = callback } });
+    // links: only a computer that runs and is not closed asks.
+    try expectOk(lib("silo_network_set_mode")(a, main, h.SILO_NETWORK_LIMITED, &acc));
+    try expectOk(lib("silo_computers_start")(a, main, &acc));
+    try support.waitIdle(data);
+    for ([_][]const u8{ "https://example.com/auth", "https://example.com/auth", "https://example.com/auth?redirect_uri=http://localhost:50946/cb" }) |url| {
+        try mock.observe(.{ .link_requested = .{ .computer = @fromBackingInt(main), .helper_gen = 2, .url = try api.Url.init(url) } });
     }
     const links = try pendingLinks(a, 3);
     defer gpa.free(links);
@@ -2615,7 +2620,7 @@ fn everyFunction() !void {
         try expectHolds(of_main, "\"guest_port\":50946,\"host_port\":50946");
         const of_fork = try takeText(lib("silo_ports_list")(a, fork, &out), &out);
         defer gpa.free(of_fork);
-        try testing.expectEqualStrings("{\"v\":2,\"rows\":[]}", of_fork);
+        try testing.expectEqualStrings("{\"v\":3,\"rows\":[]}", of_fork);
         const of_all = try takeText(lib("silo_ports_list")(a, 0, &out), &out);
         defer gpa.free(of_all);
         try testing.expectEqualStrings(of_main, of_all);
@@ -2627,7 +2632,7 @@ fn everyFunction() !void {
     {
         const of_all = try takeText(lib("silo_ports_list")(a, 0, &out), &out);
         defer gpa.free(of_all);
-        try testing.expectEqualStrings("{\"v\":2,\"rows\":[]}", of_all);
+        try testing.expectEqualStrings("{\"v\":3,\"rows\":[]}", of_all);
     }
     try expectCode(@backingInt(api.ErrorCode.unknown_port), lib("silo_ports_close")(a, port, &acc));
 
@@ -2655,7 +2660,7 @@ fn everyFunction() !void {
         defer gpa.free(checkpoints);
         // A checkpoint's line names the checkpoint its computer was at before.
         try expectHolds(checkpoints, "\"kind\":\"computer_checkpoint\"");
-        try expectHolds(checkpoints, "\"checkpoint\":3,\"parent\":1,\"taken\":true");
+        try expectHolds(checkpoints, "\"checkpoint\":4,\"parent\":1,\"taken\":true");
         // A query of no line, or of an unknown computer, is the engine's to answer.
         const no_line = try takeText(lib("silo_record_query")(a, main, none, none, .{ .present = false, .value = 0 }, h.SILO_RECORD_ALL, .{ .present = true, .value = 0 }, .{ .present = false, .value = 0 }, &out), &out);
         defer gpa.free(no_line);
@@ -2700,11 +2705,11 @@ fn everyFunction() !void {
         try expectHolds(verified, "\"ok\":true,\"checked_lines\":");
     }
 
-    // receipts: each is named by the checkpoint that ends it.
+    // receipts: each is named by the checkpoint that ends it, the restore's save among them.
     {
         const list = try takeText(lib("silo_receipts_list")(a, main, none, none, &out), &out);
         defer gpa.free(list);
-        try testing.expectEqual(@as(usize, 3), std.mem.count(u8, list, "\"title\""));
+        try testing.expectEqual(@as(usize, 4), std.mem.count(u8, list, "\"title\""));
         try expectHolds(list, "\"title\":\"Until checkpoint 1, first\"");
         const got = try takeText(lib("silo_receipts_get")(a, cp2, &out), &out);
         defer gpa.free(got);
@@ -2715,7 +2720,7 @@ fn everyFunction() !void {
         try expectLacks(got, "more facts");
         const between = try takeText(lib("silo_receipts_get_between")(a, main, cp1, cp3, &out), &out);
         defer gpa.free(between);
-        try expectHolds(between, "\"from\":1,\"to\":3,");
+        try expectHolds(between, "\"from\":1,\"to\":4,");
         const md = try takeText(lib("silo_receipts_export")(a, cp2, h.SILO_EXPORT_MARKDOWN, false, false, no_str, &out), &out);
         defer gpa.free(md);
         try testing.expect(std.mem.startsWith(u8, md, "# Receipt 2\n"));
@@ -2745,7 +2750,8 @@ fn everyFunction() !void {
         try expectHolds(across, try std.fmt.bufPrint(&needle_buf, "\"computer\":{d},\"from\":{d},\"to\":{d},", .{ grand, cp1, cp5 }));
         const md = try takeText(lib("silo_receipts_export_between")(a, grand, cp1, cp5, h.SILO_EXPORT_MARKDOWN, true, false, no_str, &out), &out);
         defer gpa.free(md);
-        try testing.expect(std.mem.startsWith(u8, md, "# Receipt 5\n"));
+        var title_buf: [32]u8 = undefined;
+        try testing.expect(std.mem.startsWith(u8, md, try std.fmt.bufPrint(&title_buf, "# Receipt {d}\n", .{cp5})));
         try expectHolds(md, "- From checkpoint 1, ");
         // Its record holds lines of the three computers, oldest first.
         const at_main = std.mem.indexOf(u8, md, "\"computer\":\"c1\"").?;
@@ -2754,7 +2760,8 @@ fn everyFunction() !void {
         try testing.expect(at_main < at_fork and at_fork < at_grand);
         const one = try takeText(lib("silo_receipts_export_between")(a, main, cp1, cp3, h.SILO_EXPORT_JSONL, false, false, no_str, &out), &out);
         defer gpa.free(one);
-        try testing.expect(std.mem.startsWith(u8, one, "{\"v\":2,\"kind\":\"receipt\",\"receipt\":3,"));
+        var head_buf: [64]u8 = undefined;
+        try testing.expect(std.mem.startsWith(u8, one, try std.fmt.bufPrint(&head_buf, "{{\"v\":2,\"kind\":\"receipt\",\"receipt\":{d},", .{cp3})));
     }
     // Taken of `main` after the fork, which the fork never had.
     try expectCode(@backingInt(api.ErrorCode.unknown_checkpoint), lib("silo_receipts_get_between")(a, grand, cp3, cp5, &out));

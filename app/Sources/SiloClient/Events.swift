@@ -24,6 +24,7 @@ public enum SiloEventKind: String, Codable, Sendable, CaseIterable {
     case portClosed = "port_closed"
     case operationStarted = "operation_started"
     case operationFinished = "operation_finished"
+    case computerEpochs = "computer_epochs"
 }
 
 /// What happened: every change of the state a client sees is one of these.
@@ -52,6 +53,9 @@ public enum SiloEvent: Hashable, Sendable, Decodable {
     case portClosed(port: UInt64, computer: UInt64)
     case operationStarted(OperationStarted)
     case operationFinished(op: UInt64, outcome: OperationOutcome, computer: UInt64?)
+    /// The computer's helper generation, the number of the last policy asked for and the number
+    /// of the last one its helper confirmed.
+    case computerEpochs(computer: UInt64, helperGen: UInt32, policyEpoch: UInt64, ackedEpoch: UInt64)
 
     public struct CallRefused: Hashable, Sendable, Decodable {
         public let session: UInt64
@@ -126,6 +130,7 @@ public enum SiloEvent: Hashable, Sendable, Decodable {
         case .portClosed: .portClosed
         case .operationStarted: .operationStarted
         case .operationFinished: .operationFinished
+        case .computerEpochs: .computerEpochs
         }
     }
 
@@ -144,6 +149,7 @@ public enum SiloEvent: Hashable, Sendable, Decodable {
     private struct PortStateChanged: Decodable { let port: UInt64; let state: PortState; let computer: UInt64 }
     private struct PortClosed: Decodable { let port: UInt64; let computer: UInt64 }
     private struct OperationFinished: Decodable { let op: UInt64; let outcome: OperationOutcome; let computer: UInt64? }
+    private struct ComputerEpochs: Decodable { let computer: UInt64; let helperGen: UInt32; let policyEpoch: UInt64; let ackedEpoch: UInt64 }
 
     /// `{"kind":"<case>","data":{...}}`.
     public init(from decoder: any Decoder) throws {
@@ -200,6 +206,9 @@ public enum SiloEvent: Hashable, Sendable, Decodable {
         case .operationFinished:
             let d = try data(OperationFinished.self)
             self = .operationFinished(op: d.op, outcome: d.outcome, computer: d.computer)
+        case .computerEpochs:
+            let d = try data(ComputerEpochs.self)
+            self = .computerEpochs(computer: d.computer, helperGen: d.helperGen, policyEpoch: d.policyEpoch, ackedEpoch: d.ackedEpoch)
         }
     }
 }
@@ -260,7 +269,7 @@ public enum FollowResult: Hashable, Sendable {
         let events: [EventRecord]
     }
 
-    /// `{"v":2,"events":[...]}`.
+    /// `{"v":3,"events":[...]}`.
     static func decodeEvents(_ data: Data) throws(SiloError) -> [EventRecord] {
         try SiloJSON.decode(Events.self, from: data).events
     }

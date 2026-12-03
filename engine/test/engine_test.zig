@@ -307,8 +307,9 @@ test "a record ahead of the engine's log stops the start" {
 
 test "a saved state of a later or an earlier format is refused by name" {
     // 2 is the layout of before computers were peers, which held a role; 3 is the one whose
-    // events did not name their computer; 5 is a later one.
-    for ([_]u16{ 2, 3, 5 }) |format| {
+    // events did not name their computer; 4 the one with no helper generation, policy number or
+    // secret digest; 5 the one with no mark, holder or port time; 7 is a later one.
+    for ([_]u16{ 2, 3, 4, 5, 7 }) |format| {
         var mock: drivers.MockDriver = .{};
         var tmp = try support.TmpDir.make("eng-format");
         defer tmp.remove();
@@ -335,6 +336,8 @@ test "a saved state of a later or an earlier format is refused by name" {
 const RawPeer = struct {
     fd: sys.Fd,
     buf: *io.socket.FrameBuf,
+    /// The nonce the engine's welcome gave: every message after it echoes it.
+    nonce: [api.nonce_size]u8 = @splat(0),
 
     fn open(data: []const u8) !RawPeer {
         var pbuf: sys.PathBuf = undefined;
@@ -343,10 +346,15 @@ const RawPeer = struct {
         const self: RawPeer = .{ .fd = fd, .buf = try gpa.create(io.socket.FrameBuf) };
         var h: api.Hello = .{ .versions = .{}, .role = .command };
         try h.versions.append(api.version);
-        try io.socket.sendMessage(fd, self.buf, .hello, 0, 0, &h);
+        try io.socket.sendMessage(fd, self.buf, .hello, 0, 0, &io.socket.no_nonce, &h);
         var n: u64 = 0;
-        try testing.expectEqual(api.Kind.welcome, io.socket.readFrame(fd, self.buf, &n).message.header.kind);
-        return self;
+        const got = io.socket.readFrame(fd, self.buf, &n);
+        try testing.expectEqual(api.Kind.welcome, got.message.header.kind);
+        var w: api.Welcome = undefined;
+        try io.socket.decodeBody(.welcome, &got.message, &w);
+        var peer = self;
+        peer.nonce = w.nonce;
+        return peer;
     }
 
     fn close(self: *RawPeer) void {
@@ -414,7 +422,7 @@ test "a stalled peer, a follower that does not read and idle peers never hold up
         const small: c_int = 1024;
         _ = std.c.setsockopt(deaf.fd, std.c.SOL.SOCKET, std.c.SO.RCVBUF, &small, @sizeOf(c_int));
         const f: api.Follow = .{ .history = r.engine.state().history, .after = r.engine.state().lastEvent() };
-        try io.socket.sendMessage(deaf.fd, deaf.buf, .follow, 0, 0, &f);
+        try io.socket.sendMessage(deaf.fd, deaf.buf, .follow, 0, 0, &deaf.nonce, &f);
 
         // The caller is answered, call after call, while both misbehave: each call within a third
         // of the stall, and all of them before the stalled peer's time runs out, so never after
@@ -495,7 +503,7 @@ test "AUDIT-K: followers that would fill every connection never keep a caller ou
     defer for (followers[0..opened]) |*p| p.close();
     while (opened < loop.conns_max) : (opened += 1) {
         followers[opened] = try RawPeer.open(tmp.path());
-        try io.socket.sendMessage(followers[opened].fd, followers[opened].buf, .follow, 0, 0, &f);
+        try io.socket.sendMessage(followers[opened].fd, followers[opened].buf, .follow, 0, 0, &followers[opened].nonce, &f);
         var n: u64 = 0;
         try testing.expectEqual(api.Kind.events, io.socket.readFrame(followers[opened].fd, followers[opened].buf, &n).message.header.kind);
     }
@@ -647,7 +655,9 @@ const World = struct {
         while (true) : (tries += 1) {
             const s = try w.status();
             if (s.operations == 0) break;
-            if (tries > 400) return error.Timeout;
+            // A failed effect is asked again after a wait that doubles, up to
+            // `limits.retry_wait_max_ns`: a few failures in a row take that long to settle.
+            if (tries > 4 * core.limits.retry_wait_max_ns / std.time.ns_per_ms / 5) return error.Timeout;
             sys.sleepMs(5);
         }
         const snap = try w.snapshot();
@@ -740,7 +750,12 @@ const World = struct {
             },
             12 => {
                 // A program inside asks to open a link; the user answers it.
-                w.mock.observe(.{ .link_requested = .{ .computer = computer, .url = try api.Url.init("https://example.com/auth"), .callback_port = null } }) catch |err| switch (err) {
+                // Its helper is the computer's current one; one that does not run asks nothing.
+                var gen: u32 = 0;
+                for (snap.computers.constSlice()) |*row| {
+                    if (row.id == computer) gen = row.helper_gen;
+                }
+                w.mock.observe(.{ .link_requested = .{ .computer = computer, .helper_gen = gen, .url = try api.Url.init("https://example.com/auth") } }) catch |err| switch (err) {
                     error.NoSink, error.Full => {},
                 };
                 try w.check();

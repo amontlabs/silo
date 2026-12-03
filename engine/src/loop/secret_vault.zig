@@ -340,6 +340,13 @@ pub fn itemDigest(seal_key: *const [32]u8, account: []const u8, v: []const u8) [
     return api.secretValueDigest(seal_key, buf[0 .. account.len + 1 + v.len]);
 }
 
+/// Whether `value` is the one the core recorded for its secret: the core keeps, beside each
+/// secret, the digest `api.seal` made of the value `secrets.add` carried. An item whose value is
+/// not that one, though its own digest holds, is never handed out as the secret's value.
+pub fn coreRecorded(seal_key: *const [32]u8, core_digest: *const [32]u8, v: []const u8) bool {
+    return std.crypto.timing_safe.eql([32]u8, core_digest.*, api.secretValueDigest(seal_key, v));
+}
+
 /// The account an item of `history` is set aside under, once it is known to belong to no
 /// secret: named by a digest of its value, which no secret's account parses as, so it is
 /// searched for at every start and never taken for a secret's.

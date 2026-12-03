@@ -80,6 +80,8 @@ const Conn = struct {
     buf: *socket.FrameBuf,
     history: api.HistoryId = @fromBackingInt(0),
     last_event: api.EventSeq = @fromBackingInt(0),
+    /// The nonce the engine's welcome gave: every message after it echoes it.
+    nonce: [api.nonce_size]u8 = @splat(0),
     /// Guards `fd` against `cancel` from another thread, and `cancelled`.
     fd_mutex: sys.Mutex = .{},
     cancelled: bool = false,
@@ -144,7 +146,7 @@ const Conn = struct {
         hello.versions.append(api.version) catch |err| switch (err) {
             error.Full => return error.ProtocolViolation,
         };
-        socket.sendMessage(c.fd, c.buf, .hello, 0, 0, &hello) catch |err| switch (err) {
+        socket.sendMessage(c.fd, c.buf, .hello, 0, 0, &socket.no_nonce, &hello) catch |err| switch (err) {
             error.SendFailed => return error.EngineUnreachable,
         };
         var count: u64 = 0;
@@ -156,6 +158,7 @@ const Conn = struct {
                     if (w.version != api.version) return error.VersionUnsupported;
                     c.history = w.history;
                     c.last_event = w.last_event;
+                    c.nonce = w.nonce;
                 },
                 .error_msg => {
                     var e: api.ErrorMsg = undefined;
@@ -412,7 +415,7 @@ pub const Client = struct {
         const conn = &self.reads.conn;
         errdefer conn.close();
         if (conn.history != self.reads.pinned) return self.reads.historyChanged();
-        socket.sendRaw(conn.fd, conn.buf, .register, 0, 0, 0) catch |err| switch (err) {
+        socket.sendRaw(conn.fd, conn.buf, .register, 0, 0, &conn.nonce, 0) catch |err| switch (err) {
             error.SendFailed => return error.EngineUnreachable,
         };
         var count: u64 = 0;
@@ -567,7 +570,7 @@ pub const Client = struct {
             @memcpy(conn.buf[api.header_size..][0..body.len], body);
             // A write that fails left at most part of the frame, which the engine never reads as
             // a request: only a whole frame written counts as sent.
-            socket.sendRaw(conn.fd, conn.buf, .request, @backingInt(self.session), number, body.len) catch |err| switch (err) {
+            socket.sendRaw(conn.fd, conn.buf, .request, @backingInt(self.session), number, &conn.nonce, body.len) catch |err| switch (err) {
                 error.SendFailed => {
                     conn.close();
                     continue;
@@ -786,7 +789,7 @@ fn readOn(gpa: std.mem.Allocator, conn: *Conn, history: api.HistoryId, c: *const
         // A read fits in a frame: the protocol checks it when compiling.
         error.NoSpace => return error.ProtocolViolation,
     };
-    socket.sendRaw(conn.fd, conn.buf, .read, 0, 0, body.len) catch |err| switch (err) {
+    socket.sendRaw(conn.fd, conn.buf, .read, 0, 0, &conn.nonce, body.len) catch |err| switch (err) {
         error.SendFailed => return error.EngineUnreachable,
     };
     if (sent) |flag| flag.* = true;
@@ -1163,7 +1166,7 @@ pub const Follower = struct {
         defer self.gpa.destroy(snap);
         self.following.resetTo(snap);
         const f: api.Follow = .{ .history = snap.history, .after = snap.seq };
-        socket.sendMessage(self.conn.fd, self.conn.buf, .follow, 0, 0, &f) catch |err| switch (err) {
+        socket.sendMessage(self.conn.fd, self.conn.buf, .follow, 0, 0, &self.conn.nonce, &f) catch |err| switch (err) {
             error.SendFailed => return error.EngineUnreachable,
         };
     }
@@ -1744,8 +1747,8 @@ const RebuiltEngine = struct {
         const h = self.history;
         self.counts.connections[h] += 1;
         self.mutex.unlock();
-        const w: api.Welcome = .{ .version = api.version, .history = historyId(h), .last_event = @fromBackingInt(0) };
-        socket.sendMessage(fd, self.buf, .welcome, 0, 0, &w) catch return;
+        const w: api.Welcome = .{ .version = api.version, .history = historyId(h), .last_event = @fromBackingInt(0), .nonce = @splat(0) };
+        socket.sendMessage(fd, self.buf, .welcome, 0, 0, &socket.no_nonce, &w) catch return;
         while (true) {
             const msg = switch (socket.readFrame(fd, self.buf, &count)) {
                 .message => |m| m,
@@ -1780,7 +1783,7 @@ const RebuiltEngine = struct {
         self.counts.registered[self.history] += 1;
         self.mutex.unlock();
         const r: api.Registered = .{ .session = @fromBackingInt(id) };
-        socket.sendMessage(fd, self.buf, .registered, 0, 0, &r) catch return false;
+        socket.sendMessage(fd, self.buf, .registered, 0, 0, &socket.no_nonce, &r) catch return false;
         return true;
     }
 
@@ -1834,7 +1837,7 @@ const RebuiltEngine = struct {
         self.mutex.unlock();
         if (!go_on) return false;
         self.reply.* = .{ .call = reply };
-        socket.sendMessage(fd, self.buf, .reply, session, number, self.reply) catch return false;
+        socket.sendMessage(fd, self.buf, .reply, session, number, &socket.no_nonce, self.reply) catch return false;
         return true;
     }
 
@@ -1896,7 +1899,7 @@ const RebuiltEngine = struct {
             .recorder_state = .running,
             .computers_count = 0,
         } } };
-        const inner = socket.encodeMessage(self.buf, .reply, 0, 0, self.reply);
+        const inner = socket.encodeMessage(self.buf, .reply, 0, 0, &socket.no_nonce, self.reply);
         const frame = self.encoded[0 .. api.header_size + inner.len];
         @memcpy(frame[api.header_size..], inner);
         api.encodeHeader(.{
@@ -1914,7 +1917,7 @@ const RebuiltEngine = struct {
 
     fn sendRead(self: *RebuiltEngine, fd: sys.Fd, r: api.ReadReply) bool {
         self.reply.* = .{ .read = r };
-        socket.sendMessage(fd, self.buf, .reply, 0, 0, self.reply) catch return false;
+        socket.sendMessage(fd, self.buf, .reply, 0, 0, &socket.no_nonce, self.reply) catch return false;
         return true;
     }
 
@@ -1932,7 +1935,7 @@ const RebuiltEngine = struct {
                 .count = @intCast(n),
                 .bytes = @FieldType(api.StateChunk, "bytes").init(bytes[i * size .. @min(bytes.len, (i + 1) * size)]) catch return false,
             };
-            socket.sendMessage(fd, self.buf, .state, 0, 0, self.chunk) catch return false;
+            socket.sendMessage(fd, self.buf, .state, 0, 0, &socket.no_nonce, self.chunk) catch return false;
         }
         return true;
     }

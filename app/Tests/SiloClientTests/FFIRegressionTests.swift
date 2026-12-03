@@ -194,7 +194,7 @@ extension FFI {
             try FFI.startFresh()
             let client = LiveSiloClient(handle: .wrapping(raw: .max))
             let history = HistoryId(hi: 1, lo: 2)
-            let one = Data(#"{"v":2,"events":[{"seq":5,"ends_input":true,"event":{"kind":"port_closed","data":{"port":1,"computer":1}}}]}"#.utf8)
+            let one = Data(#"{"v":3,"events":[{"seq":5,"ends_input":true,"event":{"kind":"port_closed","data":{"port":1,"computer":1}}}]}"#.utf8)
             let read = try client.interpretFollow(kind: 1, history: history, seq: 5, announced: 1, eventsJSON: one)
             let at = FollowPosition(history: history, seq: 5)
             guard case .events(at, let batch) = read else { throw SiloError.decodingFailed("not events: \(read)") }
@@ -208,9 +208,9 @@ extension FFI {
                 (1, 1, Data("{".utf8)),
                 (1, 1, Data(#"{"v":1,"events":[]}"#.utf8)),
                 // Events announced with none handed out: a batch is never empty.
-                (1, 0, Data(#"{"v":2,"events":[]}"#.utf8)),
+                (1, 0, Data(#"{"v":3,"events":[]}"#.utf8)),
                 // A port's closing that names no computer.
-                (1, 1, Data(#"{"v":2,"events":[{"seq":6,"ends_input":true,"event":{"kind":"port_closed","data":{"port":1}}}]}"#.utf8)),
+                (1, 1, Data(#"{"v":3,"events":[{"seq":6,"ends_input":true,"event":{"kind":"port_closed","data":{"port":1}}}]}"#.utf8)),
                 (7, 0, Data()),
             ]
             let calls = Counter()

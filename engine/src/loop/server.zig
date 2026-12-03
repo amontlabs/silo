@@ -46,10 +46,25 @@ pub const PeerAuth = struct {
     /// For tests: who every peer is recorded as, in place of what the kernel and its code say,
     /// so that what a test's record holds does not hang on where its program was built.
     test_identity: ?*const io.peer_auth.Identity = null,
+    /// For tests: a value mixed into every audit token read of a peer, so a test can make the
+    /// peer another process between its `hello` and a later message, as an `exec` would.
+    test_token_shift: ?*const std.atomic.Value(u32) = null,
 
     pub fn allows(self: PeerAuth, ops: *const sys.Sys, fd: sys.Fd) bool {
         if (self.test_gate) |gate| if (!gate.load(.acquire)) return false;
         return socket.peerIs(fd, self.expected_uid orelse ops.geteuid());
+    }
+
+    /// The audit token of the peer of `fd`, read now from the kernel. Off a Mac the kernel gives
+    /// none: every peer has the same empty token there, and the nonce alone binds a message to
+    /// the connection that was welcomed. On a Mac, a token the kernel does not give is none.
+    pub fn token(self: PeerAuth, fd: sys.Fd) ?io.peer_auth.AuditToken {
+        var t: io.peer_auth.AuditToken = if (comptime sys.is_darwin)
+            io.peer_auth.peerToken(fd) orelse return null
+        else
+            @splat(0);
+        if (self.test_token_shift) |shift| t[5] ^= shift.load(.acquire);
+        return t;
     }
 };
 
@@ -158,6 +173,9 @@ const Conn = struct {
     /// Whether the engine's record says who the peer is yet: read when it first registers or
     /// calls, never for a connection that only reads or follows.
     caller_recorded: bool = false,
+    /// The nonce the connection's `welcome` gave, and the peer's audit token read before it was
+    /// sent: every later message echoes the one and comes from the other.
+    challenge: ?io.peer_auth.Challenge = null,
 
     fn live(c: *const Conn) bool {
         return c.fd >= 0;
@@ -324,7 +342,9 @@ pub const Engine = struct {
     /// non-blocking: the loop waits only in `poll`, so no peer can hold up the others, the clock
     /// or the drivers.
     pub fn run(self: *Engine) RunError!void {
-        // Effects still under way when the engine stopped are handed out again.
+        // Effects still under way when the engine stopped are handed out again, after the sink
+        // knows which computers the engine holds.
+        self.tellSinkLive();
         for (self.rt.store.state.operations.constSlice()) |*op| self.issue(&op.effectRow());
         self.next_clock_ns = (try self.awake()) + ms(self.opts.clock_interval_ms);
         var fds: [conns_max + 2]socket.PollFd = undefined;
@@ -449,7 +469,7 @@ pub const Engine = struct {
             // register or a request. The connection is told so and closed, unread.
             .computer => {
                 const body: api.ErrorMsg = .{ .code = .not_allowed };
-                const bytes = socket.encodeMessage(self.out_buf, .error_msg, 0, 0, &body);
+                const bytes = socket.encodeMessage(self.out_buf, .error_msg, 0, 0, &socket.no_nonce, &body);
                 _ = socket.sendSome(fd, bytes) catch |err| switch (err) {
                     error.SendFailed => 0,
                 };
@@ -476,7 +496,7 @@ pub const Engine = struct {
             self.gpa.destroy(in);
             self.stats.add(.refused_full, 1);
             const body: api.ErrorMsg = .{ .code = .engine_unreachable };
-            const bytes = socket.encodeMessage(self.out_buf, .error_msg, 0, 0, &body);
+            const bytes = socket.encodeMessage(self.out_buf, .error_msg, 0, 0, &socket.no_nonce, &body);
             _ = socket.sendSome(fd, bytes) catch |err| switch (err) {
                 error.SendFailed => 0,
             };
@@ -575,7 +595,7 @@ pub const Engine = struct {
     }
 
     fn send(self: *Engine, c: *Conn, comptime kind: api.Kind, session: u64, number: u64, value: *const api.Body(kind)) void {
-        self.queue(c, socket.encodeMessage(self.out_buf, kind, session, number, value));
+        self.queue(c, socket.encodeMessage(self.out_buf, kind, session, number, &socket.no_nonce, value));
     }
 
     /// Tells the peer why it is being closed, and closes it.
@@ -661,6 +681,13 @@ pub const Engine = struct {
             };
         };
         if (!c.ready) return self.hello(c, &msg);
+        // Every message after the welcome echoes its nonce, from the peer the welcome was sent
+        // to: the token read again now is the one read before it (`who-can-call-the-engine-v2`).
+        const challenge = c.challenge orelse return self.closeWith(c, .unauthenticated);
+        if (!challenge.accepts(&msg.header.nonce, self.opts.peer_auth.token(c.fd))) {
+            self.stats.add(.refused_peers, 1);
+            return self.closeWith(c, .unauthenticated);
+        }
         switch (msg.header.kind) {
             .register, .request => try self.call(c, &msg),
             .read => self.read(c, &msg),
@@ -679,7 +706,22 @@ pub const Engine = struct {
             error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return self.closeWith(c, .invalid_input),
         };
         if (std.mem.indexOfScalar(u16, h.versions.constSlice(), api.version) == null) return self.closeWith(c, .version_unsupported);
-        const w: api.Welcome = .{ .version = api.version, .history = self.rt.store.state.history, .last_event = self.rt.store.state.lastEvent() };
+        // The peer's token is read before the nonce is sent; a peer the kernel gives no token
+        // of is not welcomed.
+        const token = self.opts.peer_auth.token(c.fd) orelse {
+            self.stats.add(.refused_peers, 1);
+            return self.closeWith(c, .unauthenticated);
+        };
+        c.challenge = io.peer_auth.Challenge.begin(self.ops, token) catch |err| switch (err) {
+            // No nonce without the system's random bytes: the peer is not welcomed.
+            error.EntropyFailed => return self.closeWith(c, .engine_unreachable),
+        };
+        const w: api.Welcome = .{
+            .version = api.version,
+            .history = self.rt.store.state.history,
+            .last_event = self.rt.store.state.lastEvent(),
+            .nonce = if (c.challenge) |ch| ch.nonce else return,
+        };
         self.send(c, .welcome, 0, 0, &w);
         c.ready = true;
     }
@@ -761,17 +803,27 @@ pub const Engine = struct {
     /// Once an input is durable and its caller answered: the events to every follower and the
     /// effects to the driver.
     fn publish(self: *Engine, outputs: *const core.Outputs) void {
+        // Only the computers the engine holds keep a place for their helpers' exits.
+        self.tellSinkLive();
         for (&self.conns) |*c| {
             if (c.live() and c.follow != null) self.pushEvents(c);
         }
         for (outputs.effects.constSlice()) |*row| self.issue(row);
     }
 
+    /// Tells the sink which computers the engine holds now.
+    fn tellSinkLive(self: *Engine) void {
+        var held: [core.limits.computers]core.ids.ComputerId = undefined;
+        const computers = self.rt.state().computers.constSlice();
+        for (computers, 0..) |*c, i| held[i] = c.id;
+        self.sink.setLive(held[0..computers.len]);
+    }
+
     fn issue(self: *Engine, row: *const core.EffectRow) void {
         switch (row.effect) {
             // A secret whose value the engine does not hold, as after a restart before it is
             // added again, cannot be handed to a computer: attaching it fails by name.
-            .attach_secret => |e| if (!self.rt.vault.has(e.secret)) {
+            .attach_secret => |e| if (!self.rt.vault.has(e.change.secret)) {
                 self.sink.complete(row, .{ .failed = .failed }) catch |err| switch (err) {
                     // The sink keeps a place for the result of every operation under way, and
                     // this effect is answered here only: its place is free.
@@ -781,7 +833,7 @@ pub const Engine = struct {
             },
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
             .update_network_mode, .allow_host, .revoke_host, .detach_secret, .delete_secret => {},
-            .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_link_and_callback, .open_port, .close_port => {},
+            .create_checkpoint, .restore_checkpoint, .fork_computer, .open_link, .open_port, .close_port => {},
         }
         self.opts.driver.issue(row, &self.sink);
     }
@@ -2463,6 +2515,8 @@ fn readyForReads(e: *Engine, gpa: std.mem.Allocator, ops: *const sys.Sys) !void 
             return .{ .checkpoints = .{ .fork = .{ .computer = computer(n), .checkpoint = checkpoint(at), .name = try api.ComputerName.init(name) } } };
         }
     };
+    // A drop takes its checkpoint first: `fork`'s is 5, `side`'s 8 and `grand`'s 9, so `five`
+    // is 6, `six` 7, `seven` 10 and `eight` 11.
     const calls = [_]api.MutationCall{
         .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } },
         .{ .network = .{ .allow_host = .{ .computer = id.computer(1), .host = try api.Host.init("pypi.org") } } },
@@ -2478,7 +2532,7 @@ fn readyForReads(e: *Engine, gpa: std.mem.Allocator, ops: *const sys.Sys) !void 
         try id.take(4, "six"),
         .{ .computers = .{ .drop = .{ .computer = id.computer(4) } } },
         .{ .computers = .{ .drop = .{ .computer = id.computer(3) } } },
-        try id.fork(1, 5, "later"),
+        try id.fork(1, 6, "later"),
         try id.take(5, "seven"),
         try id.fork(5, 2, "inherit"),
         try id.take(6, "eight"),
@@ -2779,7 +2833,7 @@ test "a full engine refuses a newcomer with engine_unreachable, and never closes
     // The newcomer is told, then closed; every peer owed an answer is still there.
     var want_buf: socket.FrameBuf = undefined;
     const body: api.ErrorMsg = .{ .code = .engine_unreachable };
-    const want = socket.encodeMessage(&want_buf, .error_msg, 0, 0, &body);
+    const want = socket.encodeMessage(&want_buf, .error_msg, 0, 0, &socket.no_nonce, &body);
     var got: [256]u8 = undefined;
     var n: usize = 0;
     while (true) {
@@ -3001,38 +3055,40 @@ test "a receipt runs from a checkpoint of an ancestor to one of a fork, through 
     try expectSameLines(&.{ try recordSpan(e, arena, &loaded, 2, null, 3), try recordSpan(e, arena, &loaded, 3, null, 4) }, from_fork.lines);
     const from_grand_fork = try receiptFor(e, arena, &loaded, spanOf(3, 3, 4));
     try expectSameLines(&.{try recordSpan(e, arena, &loaded, 3, null, 4)}, from_grand_fork.lines);
-    const side = try receiptFor(e, arena, &loaded, spanOf(4, 1, 6));
-    try expectSameLines(&.{try recordSpan(e, arena, &loaded, 4, null, 6)}, side.lines);
+    const side = try receiptFor(e, arena, &loaded, spanOf(4, 1, 7));
+    try expectSameLines(&.{try recordSpan(e, arena, &loaded, 4, null, 7)}, side.lines);
     // The dropped computer's own receipts still read, and one computer's span is as before.
     const of_dropped = try receiptFor(e, arena, &loaded, spanOf(2, 1, 3));
     try std.testing.expectEqualStrings("c1 c2", try scopesOf(arena, &of_dropped));
     try std.testing.expectEqual(@as(usize, 0), (try receiptFor(e, arena, &loaded, spanOf(3, 4, 4))).lines.len);
-    try expectSameLines(&.{try recordSpan(e, arena, &loaded, 1, 1, 5)}, (try receiptFor(e, arena, &loaded, spanOf(1, 1, 5))).lines);
+    try expectSameLines(&.{try recordSpan(e, arena, &loaded, 1, 1, 6)}, (try receiptFor(e, arena, &loaded, spanOf(1, 1, 6))).lines);
 
     // A fork made at a checkpoint its source holds from its own source: none of the source's
     // lines, and those of `main` up to that checkpoint.
-    const inherited = try receiptFor(e, arena, &loaded, spanOf(6, 2, 8));
+    const inherited = try receiptFor(e, arena, &loaded, spanOf(6, 2, 11));
     try std.testing.expectEqualStrings("c6", try scopesOf(arena, &inherited));
-    try expectSameLines(&.{try recordSpan(e, arena, &loaded, 6, null, 8)}, inherited.lines);
-    const inherited_from_one = try receiptFor(e, arena, &loaded, spanOf(6, 1, 8));
-    try expectSameLines(&.{ try recordSpan(e, arena, &loaded, 1, 1, 2), try recordSpan(e, arena, &loaded, 6, null, 8) }, inherited_from_one.lines);
+    try expectSameLines(&.{try recordSpan(e, arena, &loaded, 6, null, 11)}, inherited.lines);
+    const inherited_from_one = try receiptFor(e, arena, &loaded, spanOf(6, 1, 11));
+    try expectSameLines(&.{ try recordSpan(e, arena, &loaded, 1, 1, 2), try recordSpan(e, arena, &loaded, 6, null, 11) }, inherited_from_one.lines);
     try std.testing.expectEqual(until_one[until_one.len - 1].time_ns, inherited_from_one.from_time_ns.?);
 
     // A checkpoint off the way down is none of the fork's past.
     const Refusal = struct { target: api.ReceiptGet, code: api.ErrorCode };
     for ([_]Refusal{
         // Taken of `main` after the fork at 2.
-        .{ .target = spanOf(3, 5, 4), .code = .unknown_checkpoint },
-        // A sibling's, and a cousin's.
         .{ .target = spanOf(3, 6, 4), .code = .unknown_checkpoint },
-        .{ .target = spanOf(4, 3, 6), .code = .unknown_checkpoint },
+        // A sibling's, and a cousin's.
+        .{ .target = spanOf(3, 7, 4), .code = .unknown_checkpoint },
+        .{ .target = spanOf(4, 3, 7), .code = .unknown_checkpoint },
         // Taken of `main` after `side` was forked from it at 1.
-        .{ .target = spanOf(4, 2, 6), .code = .unknown_checkpoint },
+        .{ .target = spanOf(4, 2, 7), .code = .unknown_checkpoint },
         // Taken of `main` after 2, and taken of `later` itself: `inherit` holds neither.
-        .{ .target = spanOf(6, 5, 8), .code = .unknown_checkpoint },
-        .{ .target = spanOf(6, 7, 8), .code = .unknown_checkpoint },
+        .{ .target = spanOf(6, 6, 11), .code = .unknown_checkpoint },
+        .{ .target = spanOf(6, 10, 11), .code = .unknown_checkpoint },
+        // The save `fork` took before its drop is none of `inherit`'s past either.
+        .{ .target = spanOf(6, 5, 11), .code = .unknown_checkpoint },
         // No checkpoint is numbered 0.
-        .{ .target = spanOf(6, 0, 8), .code = .unknown_checkpoint },
+        .{ .target = spanOf(6, 0, 11), .code = .unknown_checkpoint },
         // An end that is not the computer's, an end before the start, no checkpoint at all.
         .{ .target = spanOf(3, 1, 3), .code = .unknown_checkpoint },
         .{ .target = spanOf(1, 2, 1), .code = .unknown_checkpoint },
@@ -3057,10 +3113,10 @@ test "a receipt runs from a checkpoint of an ancestor to one of a fork, through 
     try expectReply(try e.answer(&.{ .receipts = .{ .get = spanOf(3, 2, 4) } }));
     try std.testing.expectEqual(@as(u64, 2), @backingInt(e.reply.read.receipts_get.summary.from.?));
     // `main`'s line labelled `two` is in the inherited span from 1, and not in the one from 2.
-    try expectReply(try e.answer(&.{ .receipts = .{ .get = spanOf(6, 1, 8) } }));
+    try expectReply(try e.answer(&.{ .receipts = .{ .get = spanOf(6, 1, 11) } }));
     try std.testing.expectEqual(api.ErrorCode.not_allowed, e.reply.read.refused);
-    try expectReply(try e.answer(&.{ .receipts = .{ .get = spanOf(6, 2, 8) } }));
-    try std.testing.expectEqual(@as(u64, 8), @backingInt(e.reply.read.receipts_get.summary.to.?));
+    try expectReply(try e.answer(&.{ .receipts = .{ .get = spanOf(6, 2, 11) } }));
+    try std.testing.expectEqual(@as(u64, 11), @backingInt(e.reply.read.receipts_get.summary.to.?));
 }
 
 test "a span across forks exports as the engine renders it" {
@@ -3076,7 +3132,7 @@ test "a span across forks exports as the engine renders it" {
         e.rt.close(.crash);
         gpa.destroy(e.reply);
     }
-    for ([_][3]u64{ .{ 6, 2, 8 }, .{ 6, 1, 8 } }) |span| {
+    for ([_][3]u64{ .{ 6, 2, 11 }, .{ 6, 1, 11 } }) |span| {
         const call: api.ReadCall = .{ .receipts = .{ .@"export" = .{ .target = spanOf(span[0], span[1], span[2]), .format = .jsonl, .include_record = true, .include_diffs = false, .dest_path = null } } };
         const text = switch (try e.answer(&call)) {
             .text_chunks => |t| t,
@@ -3084,13 +3140,13 @@ test "a span across forks exports as the engine renders it" {
         };
         defer gpa.free(text);
         var want: [128]u8 = undefined;
-        try std.testing.expect(std.mem.startsWith(u8, text, try std.fmt.bufPrint(&want, "{{\"v\":2,\"kind\":\"receipt\",\"receipt\":8,\"computer\":\"c6\",\"from_checkpoint\":{d},", .{span[1]})));
+        try std.testing.expect(std.mem.startsWith(u8, text, try std.fmt.bufPrint(&want, "{{\"v\":2,\"kind\":\"receipt\",\"receipt\":11,\"computer\":\"c6\",\"from_checkpoint\":{d},", .{span[1]})));
         // `main`'s lines are in the span from 1 only.
         try std.testing.expectEqual(span[1] == 1, std.mem.indexOf(u8, text, "\"computer\":\"c1\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "\"computer\":\"c5\"") == null);
     }
-    for ([_]u64{ 3, 5, 7 }) |from| {
-        try expectReply(try e.answer(&.{ .receipts = .{ .@"export" = .{ .target = spanOf(6, from, 8), .format = .markdown, .include_record = false, .include_diffs = false, .dest_path = null } } }));
+    for ([_]u64{ 3, 6, 10 }) |from| {
+        try expectReply(try e.answer(&.{ .receipts = .{ .@"export" = .{ .target = spanOf(6, from, 11), .format = .markdown, .include_record = false, .include_diffs = false, .dest_path = null } } }));
         try std.testing.expectEqual(api.ErrorCode.unknown_checkpoint, e.reply.read.refused);
     }
 }
@@ -3171,9 +3227,9 @@ fn lineageReads(gpa: std.mem.Allocator) !void {
     // forked from `fork` at 1, which `fork` holds from `main`.
     try writeRecord(e, 59, &.{ .{ "parent_computer", int(4) }, .{ "parent_checkpoint", int(1) } }, 109);
     try writeRecord(e, 60, &.{ .{ "parent_computer", int(2) }, .{ "parent_checkpoint", int(1) } }, 110);
-    // Forked from `fork` at 5, which `main` took after `fork` was forked at 2: `fork` does not
-    // hold 5, so walking past `fork` must refuse rather than reaching `main`'s 5.
-    try writeRecord(e, 62, &.{ .{ "parent_computer", int(2) }, .{ "parent_checkpoint", int(5) } }, 112);
+    // Forked from `fork` at 6, which `main` took after `fork` was forked at 2: `fork` does not
+    // hold 6, so walking past `fork` must refuse rather than reaching `main`'s 6.
+    try writeRecord(e, 62, &.{ .{ "parent_computer", int(2) }, .{ "parent_checkpoint", int(6) } }, 112);
     // Set up, not forked: no earlier checkpoint is in its past.
     try writeRecord(e, 61, &.{ .{ "parent_computer", .null }, .{ "parent_checkpoint", .null } }, 111);
 
@@ -3186,7 +3242,7 @@ fn lineageReads(gpa: std.mem.Allocator) !void {
     try std.testing.expectEqual(api.ErrorCode.unknown_checkpoint, try refusalFor(e, arena, &loaded, spanOf(62, 1, 112)));
     try std.testing.expectEqual(api.ErrorCode.unknown_checkpoint, try refusalFor(e, arena, &loaded, spanOf(60, 3, 110)));
     try std.testing.expectEqual(api.ErrorCode.unknown_checkpoint, try refusalFor(e, arena, &loaded, spanOf(61, 1, 111)));
-    try std.testing.expectEqual(api.ErrorCode.unknown_checkpoint, try refusalFor(e, arena, &loaded, spanOf(59, 6, 109)));
+    try std.testing.expectEqual(api.ErrorCode.unknown_checkpoint, try refusalFor(e, arena, &loaded, spanOf(59, 7, 109)));
 
     const legacy = try receiptFor(e, arena, &loaded, spanOf(55, 1, 105));
     try expectSameLines(&.{ try recordSpan(e, arena, &loaded, 1, 1, 2), try recordSpan(e, arena, &loaded, 55, null, 105) }, legacy.lines);
@@ -3507,7 +3563,7 @@ test "an index whose making ran out of memory part way is finished by the next r
         .{ .checkpoints = .{ .list = .{ .computer = main, .after = null } } },
         .{ .receipts = .{ .list = .{ .computer = main, .since_ns = null, .until_ns = null, .after = null } } },
         // Found by looking through every computer's index, dropped computers' too.
-        .{ .receipts = .{ .get = .{ .by_id = @fromBackingInt(8) } } },
+        .{ .receipts = .{ .get = .{ .by_id = @fromBackingInt(11) } } },
         .{ .receipts = .{ .get = across } },
         .{ .receipts = .{ .@"export" = .{ .target = across, .format = .markdown, .include_record = true, .include_diffs = true, .dest_path = null } } },
     };
@@ -3762,8 +3818,8 @@ test "no event a follower replays and no read's answer holds a value the vault h
 }
 
 /// An engine whose runtime is open on `ops`, with one computer, `main` (1), that took
-/// checkpoint 1, allowed `a.example`, took 2, went back to 1, allowed `b.example`, and took 3:
-/// 3's line names 1 as its parent.
+/// checkpoint 1, allowed `a.example`, took 2, saved 3 before going back to 1, allowed
+/// `b.example`, and took 4: 4's line names 1 as its parent.
 fn readyAcrossRestore(e: *Engine, gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
     var host = try openForReads(e, gpa, ops);
     errdefer e.rt.close(.crash);
@@ -3804,45 +3860,45 @@ fn withAcrossRestore(comptime body: fn (e: *Engine, arena: std.mem.Allocator, lo
 test "across a restore: the receipt a click on a checkpoint opens starts at the parent its line names" {
     try withAcrossRestore(struct {
         fn run(e: *Engine, arena: std.mem.Allocator, loaded: *Engine.Loaded) !void {
-            // `checkpoints.list`: 3 was taken after going back to 1.
+            // `checkpoints.list`: 4 was taken after going back to 1.
             try expectReply(try e.answer(&.{ .checkpoints = .{ .list = .{ .computer = @fromBackingInt(1), .after = null } } }));
             const rows = e.reply.read.checkpoints_list.rows.constSlice();
-            try std.testing.expectEqual(@as(?u64, 1), if (rows[2].parent) |p| @backingInt(p) else null);
-            const ending = try receiptFor(e, arena, loaded, .{ .by_id = @fromBackingInt(3) });
+            try std.testing.expectEqual(@as(?u64, 1), if (rows[3].parent) |p| @backingInt(p) else null);
+            const ending = try receiptFor(e, arena, loaded, .{ .by_id = @fromBackingInt(4) });
             try std.testing.expectEqual(@as(?u64, 1), ending.from_checkpoint);
         }
     }.run);
 }
 
-test "across a restore: a receipt from 1 to 3 holds nothing of the branch the restore left" {
+test "across a restore: a receipt from 1 to 4 holds nothing of the branch the restore left" {
     try withAcrossRestore(struct {
         fn run(e: *Engine, arena: std.mem.Allocator, loaded: *Engine.Loaded) !void {
-            const span = try receiptFor(e, arena, loaded, spanOf(1, 1, 3));
+            const span = try receiptFor(e, arena, loaded, spanOf(1, 1, 4));
             var saw_restore = false;
             var left: usize = 0;
             for (span.lines) |*l| {
                 const cp = receipts.intField(l.object, "checkpoint");
                 const of_branch = std.mem.indexOf(u8, l.raw, "a.example") != null or
-                    (std.mem.eql(u8, l.kind, "computer_checkpoint") and cp != null and cp.? == 2);
+                    (std.mem.eql(u8, l.kind, "computer_checkpoint") and cp != null and (cp.? == 2 or cp.? == 3));
                 if (of_branch) left += 1;
                 if (std.mem.eql(u8, l.kind, "computer_checkpoint") and cp == 1 and
-                    !receipt_index.takenMark(l) and receipts.intField(l.object, "parent") == 2)
+                    !receipt_index.takenMark(l) and receipts.intField(l.object, "parent") == 3)
                 {
                     saw_restore = true;
                 }
             }
             try std.testing.expect(saw_restore);
             const markdown = try receipts.render(arena, &span, .markdown, false, false);
-            try std.testing.expect(std.mem.indexOf(u8, markdown, "went back to `#1` from `#2`") != null);
+            try std.testing.expect(std.mem.indexOf(u8, markdown, "went back to `#1` from `#3`") != null);
             try std.testing.expectEqual(@as(usize, 0), left);
         }
     }.run);
 }
 
-test "across a restore: no receipt runs to 3 from 2, which is not on its way" {
+test "across a restore: no receipt runs to 4 from 2, which is not on its way" {
     try withAcrossRestore(struct {
         fn run(e: *Engine, arena: std.mem.Allocator, loaded: *Engine.Loaded) !void {
-            switch (try e.resolveReceipt(arena, loaded, spanOf(1, 2, 3), .kept)) {
+            switch (try e.resolveReceipt(arena, loaded, spanOf(1, 2, 4), .kept)) {
                 .refused => |code| try std.testing.expectEqual(api.ErrorCode.unknown_checkpoint, code),
                 .ok => {
                     return error.TestUnexpectedResult;

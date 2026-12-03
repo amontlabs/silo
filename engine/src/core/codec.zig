@@ -1,10 +1,15 @@
-//! The engine's saved formats (`formats-carry-versions`): a saved state, of version 4, and a slot
-//! of the log, of version 1. Both start with their format's version, carry a SHA-256 checksum,
+//! The engine's saved formats (`formats-carry-versions`): a saved state, of version 6, and a slot
+//! of the log, of version 2. Both start with their format's version, carry a SHA-256 checksum,
 //! and encode every field explicitly through the protocol's codec, never as raw memory. A reader
 //! states the formats it reads and refuses any other with a named error.
 //!
-//! The saved state is version 4: the events of its ring name their computer and, for a checkpoint
-//! reached, whether it was taken and its label. Version 3, which held the same rows, had events
+//! The saved state is version 6: it keeps each computer's mark, every computer that may hold a
+//! secret's value, and each port's time. Version 5 held none of them, and in it first a
+//! computer's row held its helper generation and policy numbers,
+//! the state holds the digest of each secret's value, and an operation under way holds the save
+//! a restore or a drop takes first. Version 4 held none of them. In version 4 the events of its
+//! ring first named their computer and, for a checkpoint reached, whether it was taken and its
+//! label. Version 3, which held the same rows, had events
 //! without them. Version 3 also gave a computer's row the computer and the checkpoint it was
 //! forked from in place of a role, which version 2 held; version 1 kept a session's last call and
 //! each operation under way in another layout. A state saved as any of them is refused by name,
@@ -26,11 +31,13 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const State = state_mod.State;
 
 /// The format of the saved state this build writes, and the ones it reads.
-pub const state_format_version: u16 = 4;
-pub const state_formats_read = [_]u16{4};
+pub const state_format_version: u16 = 6;
+pub const state_formats_read = [_]u16{6};
 /// The format of a slot of the log this build writes, and the ones it reads.
-pub const slot_format_version: u16 = 1;
-pub const slot_formats_read = [_]u16{1};
+/// Version 2: an observation names the generation of the helper that saw it, a driver may say
+/// it gave up, and a computer's exit is an observation. Version 1 had none of them.
+pub const slot_format_version: u16 = 2;
+pub const slot_formats_read = [_]u16{2};
 
 // ---------------------------------------------------------------------------------------------
 // The saved state
