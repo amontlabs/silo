@@ -133,8 +133,10 @@ pub const Store = struct {
     newest: u64 = 0,
     paused: bool = false,
     disk_unsure: bool = false,
-    /// A merge whose flush has not succeeded in this run (`thin.zig`).
-    merge_unsynced: ?u64 = null,
+    /// The merges whose flush has not succeeded in this run (`thin.zig`), one per checkpoint
+    /// being dropped: a drop of another never clears a failed one's.
+    unsynced: [chain_mod.deltas_max]u64 = undefined,
+    unsynced_count: usize = 0,
     /// The deltas made, laid over and removed since the store opened: what a crash test reads.
     copies: u64 = 0,
 
@@ -246,6 +248,25 @@ pub const Store = struct {
             o.batch_data_off = o.data_off;
             o.batch_idx_off = o.idx_off;
         }
+    }
+
+    pub fn hasUnsynced(self: *const Store, id: u64) bool {
+        return std.mem.indexOfScalar(u64, self.unsynced[0..self.unsynced_count], id) != null;
+    }
+
+    /// Notes that the merge of checkpoint `id` has appended and not yet flushed.
+    pub fn addUnsynced(self: *Store, id: u64) Error!void {
+        if (self.hasUnsynced(id)) return;
+        if (self.unsynced_count == self.unsynced.len) return error.TooMany;
+        self.unsynced[self.unsynced_count] = id;
+        self.unsynced_count += 1;
+    }
+
+    /// The merge of checkpoint `id`, and only it, has flushed.
+    pub fn removeUnsynced(self: *Store, id: u64) void {
+        const i = std.mem.indexOfScalar(u64, self.unsynced[0..self.unsynced_count], id) orelse return;
+        self.unsynced[i] = self.unsynced[self.unsynced_count - 1];
+        self.unsynced_count -= 1;
     }
 
     pub fn closeOpen(self: *Store) void {

@@ -94,9 +94,8 @@ fn mergeInto(store: *delta.Store, older: u64, id: u64) delta.Error!void {
     // After a flush of this merge failed in this run, its own appends may be pages the flush
     // dropped: they count as absent and are appended again. After a start, every entry is one
     // the start flushed, and counts.
-    const unsynced = if (store.merge_unsynced) |m| m == id else false;
-    _ = try chain_mod.applyOne(s, oidx, odata, store.disk_blocks, &done, .none, store.planted.skip_crc, if (unsynced) mergeTag(id) else null);
-    store.merge_unsynced = id;
+    _ = try chain_mod.applyOne(s, oidx, odata, store.disk_blocks, &done, .none, store.planted.skip_crc, if (store.hasUnsynced(id)) mergeTag(id) else null);
+    try store.addUnsynced(id);
     var append: chain_mod.Append = .{
         .data = odata,
         .idx = oidx,
@@ -108,7 +107,7 @@ fn mergeInto(store: *delta.Store, older: u64, id: u64) delta.Error!void {
         error.NotFound => {
             try s.fullsync(odata);
             try s.fullsync(oidx);
-            store.merge_unsynced = null;
+            store.removeUnsynced(id);
             return;
         },
         error.NoSpace, error.AlreadyExists, error.Failed, error.Crashed => return err,
@@ -121,7 +120,7 @@ fn mergeInto(store: *delta.Store, older: u64, id: u64) delta.Error!void {
     // hold alone.
     try s.fullsync(odata);
     try s.fullsync(oidx);
-    store.merge_unsynced = null;
+    store.removeUnsynced(id);
 }
 
 const testing = std.testing;
@@ -279,6 +278,37 @@ test "crashes again and again between a merge's flush and its unlink append noth
     for (sizes[1..]) |s| try testing.expectEqual(sizes[0], s);
     var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{ .kept = &.{ 1, 3 } });
     defer store.deinit();
+    const image = try chain_mod.readImage(testing.allocator, sim.storage(), 1, 4, false);
+    defer testing.allocator.free(image);
+    try testing.expectEqualSlices(u8, one, image);
+}
+
+test "a drop that succeeds between a failed drop and its retry leaves the retry's state alone" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try delta.testDisk(&sim, 4);
+    var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
+    try store.moment(1);
+    _ = try store.flushDisk();
+    const one = try testing.allocator.dupe(u8, sim.contents(chain_mod.disk_name).?);
+    defer testing.allocator.free(one);
+    try writeBlock(&store, 1, 0, 0xA1);
+    try store.moment(2);
+    _ = try store.flushDisk();
+    try writeBlock(&store, 2, 1, 0xA2);
+    try store.moment(3);
+    _ = try store.flushDisk();
+    try writeBlock(&store, 3, 2, 0xA3);
+    try store.moment(4);
+    _ = try store.flushDisk();
+    // Drop 2's flush drops its pages; drop 3 succeeds; drop 2 runs again; the power goes.
+    sim.fault = .{ .at = sim.op_calls[@intFromEnum(io_mod.Op.fullsync)] + 1, .op = .fullsync, .effect = .fail_dropping };
+    try testing.expectError(error.NoSpace, drop(&store, 2));
+    try drop(&store, 3);
+    try drop(&store, 2);
+    store.deinit();
+    sim.crashAs(.lose_all);
+    sim.restart();
     const image = try chain_mod.readImage(testing.allocator, sim.storage(), 1, 4, false);
     defer testing.allocator.free(image);
     try testing.expectEqualSlices(u8, one, image);
