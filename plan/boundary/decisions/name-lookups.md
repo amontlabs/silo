@@ -75,7 +75,8 @@ Four cases the answer does not settle:
 - **How long a resolved address stays valid.** The boundary sets a resolved address's expiry to
   `max(TTL, 60 s) + 60 s` (`engine/src/helper/boundary/dns.zig`). Upstream TTLs are capped at
   3,600 s. Another lookup refreshes the expiry. The bounded cache can also evict an address before
-  expiry. A program that holds an address past expiry or eviction, such as a long-lived worker or a
-  runtime with a fixed cache, has its next connection refused until it looks the name up again. How
-  long Silo keeps a resolved address, and whether to match or extend the DNS TTL, is polarzero's to
-  rule.
+  expiry. In a limited computer, for a host without a configured address, a program that holds an
+  address past expiry or eviction has its next connection to that address refused until it looks the
+  name up again. For example, a long-lived worker or a runtime with a fixed address cache hits this
+  refusal. How long Silo keeps a resolved address, and whether to match or extend the DNS TTL, is
+  polarzero's to rule.
