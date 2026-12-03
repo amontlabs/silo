@@ -271,7 +271,7 @@ test "crashes again and again between a merge's flush and its unlink append noth
     var sizes: [13]usize = undefined;
     // Checkpoint 2 is being dropped: each start folds it, and dies just before its unlink.
     for (&sizes) |*size| {
-        sim.fault = .{ .at = sim.op_calls[@intFromEnum(io_mod.Op.unlink)] + 1, .op = .unlink, .effect = .crash, .crash = .lose_all };
+        sim.fault = .{ .at = sim.op_calls[@backingInt(io_mod.Op.unlink)] + 1, .op = .unlink, .effect = .crash, .crash = .lose_all };
         try testing.expectError(error.Crashed, delta.Store.init(testing.allocator, sim.storage(), .{}, .{ .kept = &.{ 1, 3 } }));
         sim.restart();
         size.* = sim.contents(chain_mod.idx_name(&nb, 1)).?.len;

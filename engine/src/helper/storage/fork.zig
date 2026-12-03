@@ -51,12 +51,7 @@ pub const Job = struct {
         var tb: [io_mod.name_max]u8 = undefined;
         var rb: [io_mod.name_max]u8 = undefined;
         if (try s.exists(chain_mod.fork_raw(&rb, id))) return error.Made;
-        // A fork more than the folder holds would keep the store from listing it.
-        var names: io_mod.Names = .{};
-        try s.list(&names);
-        var forks: usize = 0;
-        for (names.slice()) |*n| forks += @intFromBool(std.mem.startsWith(u8, n.slice(), "fork-"));
-        if (forks >= chain_mod.forks_max) return error.TooMany;
+        try roomForOne(s);
         try s.unlinkIfThere(chain_mod.fork_tmp(&tb, id));
         return .{ .id = id, .source = source, .tokens = tokens };
     }
@@ -83,6 +78,8 @@ pub const Job = struct {
         const scrub_first = store.planted.scrub_before_apply;
         switch (self.step) {
             .clone => {
+                // Again as its file is made: another fork started since may have made its own.
+                try roomForOne(s);
                 try clone(store, self.source, tmp);
                 self.step = if (scrub_first) .scrub else .apply;
             },
@@ -139,6 +136,16 @@ pub const Job = struct {
         self.step = .clone;
     }
 };
+
+/// Refuses a fork more than the folder holds, which would keep the store from listing it: every
+/// fork's file counts, made or being made.
+fn roomForOne(s: StorageIo) Error!void {
+    var names: io_mod.Names = .{};
+    try s.list(&names);
+    var forks: usize = 0;
+    for (names.slice()) |*n| forks += @intFromBool(std.mem.startsWith(u8, n.slice(), "fork-"));
+    if (forks >= chain_mod.forks_max) return error.TooMany;
+}
 
 fn clone(store: *delta.Store, source: Source, tmp: []const u8) Error!void {
     const s = store.s;
@@ -236,4 +243,21 @@ test "a fork stops cleanly at the most forks a folder holds" {
     try store.moment(1);
     _ = try store.flushDisk();
     try testing.expectError(error.TooMany, Job.start(&store, .{ .checkpoint = 1 }, forks_max + 1, &.{"SILOTOKEN-"}));
+}
+
+test "two forks started at one short of the most cannot both be made" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try testFolder(&sim);
+    var rb: [io_mod.name_max]u8 = undefined;
+    for (1..forks_max) |f| try sim.writeDurable(chain_mod.fork_raw(&rb, f), "made");
+    var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
+    defer store.deinit();
+    try store.moment(1);
+    _ = try store.flushDisk();
+    var a = try Job.start(&store, .{ .checkpoint = 1 }, 500, &.{"SILOTOKEN-"});
+    var b = try Job.start(&store, .{ .checkpoint = 1 }, 501, &.{"SILOTOKEN-"});
+    try a.advance(&store);
+    try testing.expectError(error.TooMany, b.advance(&store));
+    try testing.expect(sim.contents(chain_mod.fork_tmp(&rb, 501)) == null);
 }
