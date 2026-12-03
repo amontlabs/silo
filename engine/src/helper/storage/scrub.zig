@@ -302,7 +302,8 @@ fn punchFree(s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo) Error!void {
 /// The pass over the whole disk in its own order: what the file-order pass cannot reach, free
 /// blocks before their punch, metadata, and blocks no file names.
 fn overwriteTokens(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, size: u64, tokens: []const []const u8) Error!void {
-    const chunk = 16 * block_size;
+    // 1 MiB a read: the bytes read twice for what runs past a chunk are 1.5% of the disk.
+    const chunk = 256 * block_size;
     const buf = try gpa.alloc(u8, chunk + pem_max);
     defer gpa.free(buf);
     var dirty: [(chunk + pem_max) / block_size]bool = undefined;
@@ -313,9 +314,29 @@ fn overwriteTokens(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, size:
         @memset(&dirty, false);
         const final = at + got >= size;
         // A token or key is found where it starts: in this chunk, read whole with what follows.
-        if (try files.scrubWindow(buf[0..got], @min(got, chunk), tokens, &dirty, &carry, final)) try s.pwrite(h, buf[0..got], at);
+        if (try files.scrubWindow(buf[0..got], @min(got, chunk), tokens, &dirty, &carry, final)) try writeDirty(s, h, buf[0..got], at, &dirty);
         // A key that runs on goes on in the next window, `chunk` bytes later.
         if (carry.active) carry.at -= chunk;
+    }
+}
+
+/// Writes back the blocks of `buf`, read at `at`, that `dirty` marks, each run of them in one
+/// write: a block left as it was is not written, and stays shared with the disk it was cloned
+/// from.
+fn writeDirty(s: StorageIo, h: io_mod.Handle, buf: []const u8, at: u64, dirty: []const bool) Error!void {
+    var b: usize = 0;
+    while (b < dirty.len) {
+        if (!dirty[b]) {
+            b += 1;
+            continue;
+        }
+        var e = b;
+        while (e < dirty.len and dirty[e]) e += 1;
+        const lo = b * block_size;
+        if (lo >= buf.len) return;
+        const hi = @min(buf.len, e * block_size);
+        try s.pwrite(h, buf[lo..hi], at + lo);
+        b = e;
     }
 }
 
@@ -1080,4 +1101,35 @@ test "a private key goes whole with CR LF, a blank line, a header line, or a NUL
         try testing.expect(std.mem.indexOf(u8, out, "before ") != null);
         try testing.expect(std.mem.indexOf(u8, out, "after") != null);
     }
+}
+
+test "the pass over the disk writes back only the blocks it changed" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const s = sim.storage();
+    const h = try s.create("fork.tmp", true);
+    defer s.close(h);
+    const size = 3 * 1024 * 1024;
+    const bytes = try testing.allocator.alloc(u8, size);
+    defer testing.allocator.free(bytes);
+    @memset(bytes, 'x');
+    // A token across the edge of two blocks, and one in the last block.
+    const at = 1536 * 1024 - 6;
+    @memcpy(bytes[at..][0..21], "ghp_0123456789abcdef ");
+    @memcpy(bytes[size - 30 ..][0..21], "ghp_fedcba9876543210 ");
+    try s.pwrite(h, bytes, 0);
+    try s.fullsync(h);
+    try overwriteTokens(testing.allocator, s, h, size, &.{"ghp_"});
+    var written: usize = 0;
+    for (sim.pending.items) |ch| switch (ch) {
+        .write => |w| {
+            try testing.expect(w.off % block_size == 0 and w.bytes.len % block_size == 0);
+            written += w.bytes.len;
+        },
+        .entry => {},
+    };
+    try testing.expectEqual(@as(usize, 3 * block_size), written);
+    const out = sim.contents("fork.tmp").?;
+    try testing.expect(!holdsToken(out, &.{"ghp_"}));
+    try testing.expectEqual(@as(usize, size - 42), std.mem.count(u8, out, "x"));
 }

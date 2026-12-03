@@ -450,9 +450,7 @@ pub const Fs = struct {
                 if (f.inode.flags & (ext4.extents_flag | ext4.inline_flag) == 0) {
                     try self.blockMapPass(stream, tokens, &f.inode.iblock);
                 } else {
-                    for (try self.extentsOf(&f.inode)) |e| {
-                        for (0..e.len) |k| try self.feed(stream, tokens, @as(u64, e.lblk) + k, e.pblk + k);
-                    }
+                    for (try self.extentsOf(&f.inode)) |e| try self.feedRun(stream, tokens, e.lblk, e.pblk, e.len);
                 }
                 try self.flush(stream, tokens, true);
             }
@@ -469,6 +467,23 @@ pub const Fs = struct {
         stream.pblk[stream.n] = pblk;
         stream.n += 1;
         stream.next = lblk + 1;
+    }
+
+    /// Feeds the `len` blocks from `pblk`, the file's logical blocks from `lblk`, as `feed` feeds
+    /// each in turn, reading as many as the stream has room for in one read.
+    fn feedRun(self: *Fs, stream: *Stream, tokens: []const []const u8, lblk: u64, pblk: u64, len: u64) Error!void {
+        var k: u64 = 0;
+        while (k < len) {
+            if (stream.n > 0 and lblk + k != stream.next) try self.flush(stream, tokens, true);
+            if (stream.n == stream_blocks) try self.flush(stream, tokens, false);
+            const take: usize = @intCast(@min(len - k, stream_blocks - stream.n));
+            // Read as the block reader reads: a block it could not get is unreadable.
+            self.s.preadExact(self.h, stream.bytes[stream.n * block_size ..][0 .. take * block_size], (pblk + k) * block_size) catch return error.Unreadable;
+            for (0..take) |j| stream.pblk[stream.n + j] = pblk + k + j;
+            stream.n += take;
+            k += take;
+            stream.next = lblk + k;
+        }
     }
 
     /// Feeds a file mapped by ext2's block map, not extents (the resize inode mke2fs makes, or a
@@ -680,10 +695,104 @@ fn pemStart(window: []const u8, i: usize) bool {
     return printed;
 }
 
+/// Whether any of `tokens` starts in `window[0..starts]`, read through to the window's end. One
+/// pass for them all: 16 bytes at a time are held against the tokens' first bytes, and only where
+/// one matches are the tokens that start with it compared.
+fn anyTokenStarts(window: []const u8, starts: usize, tokens: []const []const u8) bool {
+    var first: [256]bool = @splat(false);
+    var bytes: [8]u8 = undefined;
+    var n: usize = 0;
+    for (tokens) |t| {
+        if (t.len == 0 or first[t[0]]) continue;
+        first[t[0]] = true;
+        if (n < bytes.len) bytes[n] = t[0];
+        n += 1;
+    }
+    if (n == 0) return false;
+    const lanes = 16;
+    const V = @Vector(lanes, u8);
+    var i: usize = 0;
+    if (n <= bytes.len) {
+        while (i + lanes <= starts) : (i += lanes) {
+            const v: V = window[i..][0..lanes].*;
+            var hit: V = @splat(0);
+            for (bytes[0..n]) |b| hit |= @select(u8, v == @as(V, @splat(b)), @as(V, @splat(1)), @as(V, @splat(0)));
+            if (@reduce(.Or, hit) == 0) continue;
+            for (i..i + lanes) |k| {
+                if (first[window[k]] and tokenAt(window, k, tokens)) return true;
+            }
+        }
+    }
+    while (i < starts) : (i += 1) {
+        if (first[window[i]] and tokenAt(window, i, tokens)) return true;
+    }
+    return false;
+}
+
+fn tokenAt(window: []const u8, i: usize, tokens: []const []const u8) bool {
+    for (tokens) |t| {
+        if (std.mem.startsWith(u8, window[i..], t)) return true;
+    }
+    return false;
+}
+
 /// Overwrites every token and private key that starts in `window[0..starts]`, reading what
 /// follows up to the window's end, and first the rest of a key `carry` says runs on into it.
 /// `final` says no window follows. Marks the blocks it changed in `dirty`; returns whether any.
 pub fn scrubWindow(window: []u8, starts: usize, tokens: []const []const u8, dirty: []bool, carry: *Carry, final: bool) error{Pem}!bool {
+    // Nothing starts in bytes that are all zero, and most of a disk is.
+    if (!carry.active and std.mem.allEqual(u8, window[0..starts], 0)) return false;
+    var any = false;
+    var from: usize = 0;
+    if (carry.active) {
+        from = try wipePem(window, carry.at, final, dirty, carry);
+        any = true;
+    }
+    // A token's bytes are never zero and a wipe writes only zeros: where no token starts in the
+    // window as read, none starts after any wipe, and the scan of each token in turn is skipped.
+    if (anyTokenStarts(window, starts, tokens)) for (tokens) |t| {
+        var at: usize = 0;
+        while (at < starts) {
+            const i = std.mem.indexOfPos(u8, window, at, t) orelse break;
+            if (i >= starts) break;
+            var end = i + t.len;
+            while (end < window.len and end - i < t.len + token_span_max and tokenChar(window[end])) end += 1;
+            wipe(window, i, end, dirty);
+            any = true;
+            at = end;
+        }
+    };
+    const begin = "-----BEGIN ";
+    while (from < starts and !carry.active) {
+        // The next "-----BEGIN " from `from`: each dash in turn, found a vector at a time.
+        const i = blk: {
+            var d = from;
+            while (std.mem.indexOfScalarPos(u8, window[0..starts], d, '-')) |dash| : (d = dash + 1) {
+                if (std.mem.startsWith(u8, window[dash..], begin)) break :blk dash;
+            }
+            break;
+        };
+        if (!pemStart(window, i)) {
+            from = i + begin.len;
+            continue;
+        }
+        carry.wiped = 0;
+        from = try wipePem(window, i, final, dirty, carry);
+        any = true;
+    }
+    return any;
+}
+
+/// Whether `c` can be part of a token after its prefix.
+pub fn tokenChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.';
+}
+
+const testing = std.testing;
+
+/// `scrubWindow` as it was before its fast paths: a scan of the window per token and per key
+/// header. The fast one must do the same on every window.
+fn scrubWindowRef(window: []u8, starts: usize, tokens: []const []const u8, dirty: []bool, carry: *Carry, final: bool) error{Pem}!bool {
     var any = false;
     var from: usize = 0;
     if (carry.active) {
@@ -717,7 +826,53 @@ pub fn scrubWindow(window: []u8, starts: usize, tokens: []const []const u8, dirt
     return any;
 }
 
-/// Whether `c` can be part of a token after its prefix.
-pub fn tokenChar(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.';
+test "the scrub's fast window scan does what the scan of each token in turn does" {
+    const tokens = [_][]const u8{ "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "sk-ant-", "xoxb-", "xoxp-", "ya29." };
+    const pieces = [_][]const u8{
+        "ghp_",                                                                   "ghp_abc",     "github_pat_11AB", "glpat-x", "sk-ant-api03-k",                                                                   "xoxb-1-2", "ya29.a0", "gh", "g", "sk-", "x",
+        "-----BEGIN RSA PRIVATE KEY-----\nTUlJ\n-----END RSA PRIVATE KEY-----\n", "-----BEGIN ", "-----",           "-",       "-----BEGIN OPENSSH PRIVATE KEY-----\n\x00\x00-----END OPENSSH PRIVATE KEY-----\n", "\x00",     "\n",      " ",
+    };
+    const window_len = 3 * block_size;
+    var prng = std.Random.DefaultPrng.init(0x5c4b);
+    const r = prng.random();
+    var a: [window_len]u8 = undefined;
+    var b: [window_len]u8 = undefined;
+    for (0..4000) |round| {
+        // Zeros, text or binary bytes, then pieces at the lanes' edges and anywhere.
+        switch (round % 3) {
+            0 => @memset(&a, 0),
+            1 => for (&a) |*x| {
+                x.* = 0x20 + r.uintLessThan(u8, 95);
+            },
+            else => r.bytes(&a),
+        }
+        for ([_]usize{ 0, 15, 16, 17, 31, 32 }) |at| {
+            if (r.boolean()) {
+                const p = pieces[r.uintLessThan(usize, pieces.len)];
+                @memcpy(a[at..][0..p.len], p);
+            }
+        }
+        for (0..r.uintLessThan(usize, 12)) |_| {
+            const p = pieces[r.uintLessThan(usize, pieces.len)];
+            const at = r.uintLessThan(usize, window_len - p.len);
+            @memcpy(a[at..][0..p.len], p);
+        }
+        b = a;
+        const starts = r.uintLessThan(usize, window_len + 1);
+        const final = r.boolean();
+        var da: [3]bool = @splat(false);
+        var db: [3]bool = @splat(false);
+        var ca: Carry = .{};
+        var cb: Carry = .{};
+        if (r.uintLessThan(u8, 8) == 0) {
+            ca = .{ .active = true, .at = r.uintLessThan(usize, window_len), .wiped = 0 };
+            cb = ca;
+        }
+        const ra = scrubWindow(&a, starts, &tokens, &da, &ca, final);
+        const rb = scrubWindowRef(&b, starts, &tokens, &db, &cb, final);
+        if (ra) |x| try testing.expectEqual(try rb, x) else |err| try testing.expectError(err, rb);
+        try testing.expectEqualSlices(u8, &b, &a);
+        try testing.expectEqualSlices(bool, &db, &da);
+        try testing.expectEqual(cb, ca);
+    }
 }
