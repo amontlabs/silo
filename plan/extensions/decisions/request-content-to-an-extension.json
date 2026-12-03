@@ -5,5 +5,6 @@
     "what-wakes-an-extension",
     "extension-manifest",
     "ending-the-encrypted-connection"
-  ]
+  ],
+  "verdict": "take"
 }
