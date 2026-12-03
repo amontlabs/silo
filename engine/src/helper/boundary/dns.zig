@@ -954,8 +954,11 @@ pub const Server = struct {
     /// Its write end is closed when the server stops: every wait of every query, on the computer
     /// or on the upstream, ends at once.
     cancel_pipe: [2]net.Fd = .{ -1, -1 },
-    /// Tests only: the TCP loop's thread cannot be started.
+    /// Tests only: the TCP loop's thread cannot be started, and this runs just before it is tried.
     test_no_tcp_thread: bool = false,
+    test_before_tcp_thread: ?*const fn (s: *Server) void = null,
+    /// Tests only: a UDP worker waits this long after its answer, before it ends.
+    test_answer_hold_ms: u32 = 0,
 
     /// Queries over UDP answered at once; past it a query is dropped, and the computer asks
     /// again. TCP connections have a limit of their own, so slow ones never hold UDP's places.
@@ -981,7 +984,11 @@ pub const Server = struct {
                 return error.ListenFailed;
             };
             // Not blocking: a connection gone between `poll` and `accept` does not hold the loop.
-            net.setNonBlocking(tcp);
+            net.setNonBlocking(tcp) catch {
+                net.close(tcp);
+                net.close(udp);
+                return error.ListenFailed;
+            };
             s.udp = udp;
             s.tcp = tcp;
             s.port = port;
@@ -989,6 +996,9 @@ pub const Server = struct {
         }
         errdefer s.closeSockets();
         s.udp_thread = try std.Thread.spawn(.{}, udpLoop, .{s});
+        if (builtin.is_test) {
+            if (s.test_before_tcp_thread) |f| f(s);
+        }
         const spawned = if (builtin.is_test and s.test_no_tcp_thread) error.SystemResources else std.Thread.spawn(.{}, tcpLoop, .{s});
         s.tcp_thread = spawned catch |err| {
             // As `stop` does: every wait ends, the UDP loop is joined and each query it took has
@@ -1078,6 +1088,10 @@ pub const Server = struct {
         var out: [message_max]u8 = undefined;
         const deadline = net.monotonicMs() + s.resolver.upstream.budgetMs();
         const reply = s.resolver.answerBy(d.buf[0..d.len], false, &out, deadline, s.cancel_pipe[0]) orelse return;
+        if (builtin.is_test and s.test_answer_hold_ms > 0) {
+            var ts: c.timespec = .{ .sec = 0, .nsec = @as(c_long, s.test_answer_hold_ms) * 1_000_000 };
+            _ = c.nanosleep(&ts, null);
+        }
         // A computer that is gone asks again, or not: nothing to do.
         net.sendTo(s.udp, reply, d.from) catch |err| switch (err) {
             error.Closed, error.TimedOut => {},
@@ -1970,10 +1984,33 @@ test "a resolver that cannot start its TCP loop ends its UDP loop and closes eve
     const cache = try testing.allocator.create(ResolvedCache);
     defer testing.allocator.destroy(cache);
     cache.* = .{};
-    var r: Resolver = .{ .policy = p.of(), .upstream = .{ .address = net.Address.loopback(1), .dial = .{ .test_unchecked = true } }, .cache = cache };
-    var server: Server = .{ .resolver = &r, .test_no_tcp_thread = true };
+    // An upstream that never answers: the query below waits on it until the server stops.
+    const silent = try net.listenUdp(net.Address.loopback(0));
+    defer net.close(silent);
+    var r: Resolver = .{ .policy = p.of(), .upstream = .{ .address = net.Address.loopback(net.boundPort(silent)), .dial = .{ .test_unchecked = true } }, .cache = cache };
+    const InFlight = struct {
+        var client: net.Fd = -1;
+        var seen: u32 = 0;
+        /// Sends a query and waits until a UDP worker has taken it.
+        fn send(s: *Server) void {
+            var qbuf: [512]u8 = undefined;
+            client = net.udpSocket(s.address(), .{ .test_unchecked = true }) catch return;
+            net.sendTo(client, testQuery(71, "example.com", type_a, false, &qbuf), s.address()) catch return;
+            const deadline = net.monotonicMs() + 2000;
+            while (s.udp_inflight.load(.acquire) < 1 and net.monotonicMs() < deadline) {
+                var ts: c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+                _ = c.nanosleep(&ts, null);
+            }
+            seen = s.udp_inflight.load(.acquire);
+        }
+    };
+    defer if (InFlight.client >= 0) net.close(InFlight.client);
+    // The worker stays a while after its answer: a start that did not wait for it returns first.
+    var server: Server = .{ .resolver = &r, .test_no_tcp_thread = true, .test_before_tcp_thread = InFlight.send, .test_answer_hold_ms = 200 };
     const t0 = net.monotonicMs();
     try testing.expectError(error.SystemResources, server.start());
+    // A worker was answering a query when the start failed: it was ended and waited for.
+    try testing.expectEqual(@as(u32, 1), InFlight.seen);
     try testing.expect(net.monotonicMs() - t0 < 1000);
     try testing.expectEqual(@as(u32, 0), server.udp_inflight.load(.acquire));
     try testing.expectEqual(@as(net.Fd, -1), server.udp);

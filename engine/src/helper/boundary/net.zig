@@ -22,16 +22,19 @@ pub fn close(fd: Fd) void {
     _ = c.close(fd);
 }
 
-pub fn setNonBlocking(fd: Fd) void {
+/// Makes `fd` not block. A socket that would still block could hold a thread past every limit,
+/// so the caller does not use one this fails on.
+pub fn setNonBlocking(fd: Fd) error{NotNonBlocking}!void {
     const flags = c.fcntl(fd, c.F.GETFL);
-    _ = c.fcntl(fd, c.F.SETFL, flags | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
+    if (flags < 0) return error.NotNonBlocking;
+    if (c.fcntl(fd, c.F.SETFL, flags | @as(c_int, @bitCast(c.O{ .NONBLOCK = true }))) < 0) return error.NotNonBlocking;
 }
 
-fn prepare(fd: Fd) void {
+fn prepare(fd: Fd) error{NotNonBlocking}!void {
     const one: c_int = 1;
     if (@hasDecl(c.SO, "NOSIGPIPE")) _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
     _ = c.setsockopt(fd, c.IPPROTO.TCP, c.TCP.NODELAY, &one, @sizeOf(c_int));
-    setNonBlocking(fd);
+    try setNonBlocking(fd);
 }
 
 pub fn ipv4(a: u8, b: u8, cc: u8, d: u8) u32 {
@@ -264,7 +267,10 @@ pub fn accept(listener: Fd) ?Fd {
     while (true) {
         const fd = c.accept(listener, null, null);
         if (fd >= 0) {
-            prepare(fd);
+            prepare(fd) catch {
+                close(fd);
+                return null;
+            };
             return fd;
         }
         switch (c.errno(fd)) {
@@ -315,7 +321,7 @@ pub fn connectTcpWith(address: Address, timeout_ms: i32, dial: Dial) DialError!F
         error.TunnelDefault => error.TunnelDefault,
         error.NoRoute, error.BindFailed => error.NoRoute,
     };
-    prepare(fd);
+    prepare(fd) catch return error.Closed;
     const rc = c.connect(fd, @ptrCast(&sa.storage), sa.len);
     if (rc != 0) {
         switch (c.errno(rc)) {
@@ -341,7 +347,7 @@ pub fn udpSocket(address: Address, dial: Dial) DialError!Fd {
         error.TunnelDefault => error.TunnelDefault,
         error.NoRoute, error.BindFailed => error.NoRoute,
     };
-    setNonBlocking(fd);
+    setNonBlocking(fd) catch return error.Closed;
     return fd;
 }
 
@@ -501,7 +507,7 @@ pub fn listenUnix(path: []const u8) UnixListenError!UnixListener {
     errdefer close(fd);
     // Not blocking: a connection that goes away between `poll` and `accept` makes `accept` fail
     // at once rather than wait for the next.
-    setNonBlocking(fd);
+    setNonBlocking(fd) catch return error.ListenFailed;
     if (c.bind(fd, @ptrCast(&temp_sa), @sizeOf(c.sockaddr.un)) != 0) return error.ListenFailed;
     errdefer _ = c.unlink(temp_z);
     if (c.chmod(temp_z, 0o600) != 0) return error.ListenFailed;
@@ -518,6 +524,10 @@ pub fn listenUnix(path: []const u8) UnixListenError!UnixListener {
         if (c.unlink(temp_z) != 0) switch (c.errno(-1)) {
             .NOENT => {},
             else => {
+                // Still under the lock: the path is ours, and is taken back. Should that fail
+                // too, the socket behind it is closed on return all the same (`errdefer` above),
+                // so what stays at the path is a socket no server answers on, which the next
+                // start replaces.
                 _ = c.unlink(path_z);
                 return error.ListenFailed;
             },
@@ -553,8 +563,8 @@ fn checkFree(sa: *const c.sockaddr.un, path_z: [*:0]const u8) UnixListenError!vo
     if (probe < 0) return error.ListenFailed;
     defer close(probe);
     // Not blocking, so a server too busy to take it cannot hold the directory's lock: busy is
-    // taken as live.
-    setNonBlocking(probe);
+    // taken as live, and so is a probe that could block.
+    setNonBlocking(probe) catch return error.InUse;
     if (c.connect(probe, @ptrCast(sa), @sizeOf(c.sockaddr.un)) == 0) return error.InUse;
     switch (c.errno(-1)) {
         .NOENT => return,
@@ -883,7 +893,7 @@ test "a stream's waits end as soon as its cancel pipe is closed, whatever they w
     try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &a));
     try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &b));
     defer for ([_]Fd{ a[0], a[1], b[0], b[1] }) |fd| close(fd);
-    setNonBlocking(a[0]);
+    try setNonBlocking(a[0]);
     var s: Stream = .{ .fd = a[0], .cancel = pipe[0] };
     const other: Stream = .{ .fd = b[0], .cancel = pipe[0] };
     // Nothing comes on either side: both waits would run for a minute.
@@ -908,7 +918,7 @@ test "a write that keeps making a little progress still ends at its limit" {
     var pair: [2]Fd = undefined;
     try std.testing.expectEqual(@as(c_int, 0), c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair));
     defer close(pair[1]);
-    setNonBlocking(pair[0]);
+    try setNonBlocking(pair[0]);
     if (@hasDecl(c.SO, "NOSIGPIPE")) {
         const one: c_int = 1;
         _ = c.setsockopt(pair[0], c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));

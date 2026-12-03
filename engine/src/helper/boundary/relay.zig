@@ -2371,7 +2371,7 @@ const Harness = struct {
         const h = try gpa.create(Harness);
         errdefer gpa.destroy(h);
         if (c.pipe(&h.log) != 0) return error.NoPipe;
-        net.setNonBlocking(h.log[0]);
+        try net.setNonBlocking(h.log[0]);
         h.record = .{ .fd = h.log[1], .gpa = gpa, .computer = "c1" };
         h.text = .empty;
         const first = try Applied.create(gpa, try config.parse(gpa, cfg_text));
@@ -2432,8 +2432,8 @@ const TestConn = struct {
             const one: c_int = 1;
             for ([_]c.fd_t{ a[0], a[1], b[0], b[1] }) |fd| _ = c.setsockopt(fd, c.SOL.SOCKET, c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
         }
-        net.setNonBlocking(a[0]);
-        net.setNonBlocking(b[0]);
+        try net.setNonBlocking(a[0]);
+        try net.setNonBlocking(b[0]);
         const t = try gpa.create(TestConn);
         t.* = .{
             .conn = .{ .shared = h.shared, .id = h.shared.next_id.fetchAdd(1, .monotonic), .client = .{ .fd = a[0] }, .upstream = .{ .fd = b[0] }, .asked = null, .named = null, .port = 443 },
