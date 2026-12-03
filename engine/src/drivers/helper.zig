@@ -85,6 +85,9 @@ pub const Config = struct {
     silo_bin: []const u8 = "/usr/local/bin/silo",
     /// The user each SSH entry logs in as, in the computer.
     ssh_user: []const u8 = "silo",
+    /// The user's own SSH settings, `~/.ssh/config`: read to tell whether they include Silo's
+    /// entries, never written by the driver. Null: they are taken as not including them.
+    user_ssh_config: ?[]const u8 = null,
     /// What opens a link in the browser; null for `/usr/bin/open`, run with no shell. A test
     /// gives its own, so that no test opens a browser.
     opener_runner: ?signin.opener.Runner = null,
@@ -271,7 +274,58 @@ pub const HelperDriver = struct {
     }
 
     pub fn driver(self: *HelperDriver) driver_mod.Driver {
-        return .{ .ctx = self, .issue_fn = issue, .name = "helper", .attach_fn = attach, .view_fn = setView };
+        return .{ .ctx = self, .issue_fn = issue, .name = "helper", .attach_fn = attach, .view_fn = setView, .ssh_info_fn = sshInfo, .ssh_alias_fn = sshAlias, .supports_diff = true };
+    }
+
+    /// The alias of the computer named `name`, its name when ssh takes it as a host: a
+    /// computer whose name ssh cannot take has no entry (`writeSsh`).
+    fn sshAlias(ctx: *anyopaque, computer: core.ids.ComputerId, name: []const u8) ?api.SshAlias {
+        _ = ctx;
+        _ = computer;
+        if (!ssh.names.validAlias(name)) return null;
+        return api.SshAlias.init(name) catch null;
+    }
+
+    /// How a Mac reaches the computer named `name`: its alias, its user, and the command, which
+    /// names Silo's entries file unless the user's settings include it first.
+    fn sshInfo(ctx: *anyopaque, computer: core.ids.ComputerId, name: []const u8) ?api.SshInfo {
+        const self: *HelperDriver = @ptrCast(@alignCast(ctx));
+        const alias = sshAlias(ctx, computer, name) orelse return null;
+        var entries_buf: sys.PathBuf = undefined;
+        const entries = sys.pathZ(&entries_buf, "{s}/ssh/{s}", .{ self.config.data_dir, self.config.ssh_config_name }) catch |err| switch (err) {
+            error.NameTooLong => return null,
+        };
+        const installed = self.includesEntries(entries);
+        var cmd_buf: [256]u8 = undefined;
+        const cmd = (if (installed)
+            std.fmt.bufPrint(&cmd_buf, "ssh {s}", .{name})
+        else
+            std.fmt.bufPrint(&cmd_buf, "ssh -F \"{s}\" {s}", .{ entries, name })) catch |err| switch (err) {
+            error.NoSpaceLeft => return null,
+        };
+        return .{
+            .ssh_alias = alias,
+            .user = api.SshUser.init(self.config.ssh_user) catch return null,
+            .config_installed = installed,
+            .ssh_command = api.SshCommand.init(cmd) catch return null,
+        };
+    }
+
+    /// Whether the user's SSH settings include `entries` as their first setting, so it applies
+    /// to every host. Settings that cannot be read include nothing.
+    fn includesEntries(self: *HelperDriver, entries: []const u8) bool {
+        const user = self.config.user_ssh_config orelse return false;
+        var buf: sys.PathBuf = undefined;
+        const path = sys.pathZ(&buf, "{s}", .{user}) catch |err| switch (err) {
+            error.NameTooLong => return false,
+        };
+        const where = ssh.include.state(self.gpa, path, entries) catch |err| switch (err) {
+            else => return false,
+        };
+        return switch (where) {
+            .first => true,
+            .absent, .misplaced => false,
+        };
     }
 
     /// Whether the monitor watches a helper of `computer`, and of which generation.

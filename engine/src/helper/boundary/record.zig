@@ -3,11 +3,21 @@
 //! Every line passes through a last search for the values of the computer's secrets before it is
 //! written (`secret-never-written-down`). A line that would have held one is written with the
 //! value replaced, so the file can be searched afterwards to check that none ever is.
+//!
+//! A line can also go to `on_line`, after that search: the helper sends it on to the record of
+//! its computer, where the recorder searches it again for the values it knows.
 
 const std = @import("std");
 const redact = @import("redact.zig");
 const escaped = @import("escaped.zig");
 const c = std.c;
+
+/// Takes each line the record writes, under its lock, its secrets' values already replaced. It
+/// never waits: every connection's thread writes through the same lock.
+pub const LineHook = struct {
+    ctx: *anyopaque,
+    line_fn: *const fn (ctx: *anyopaque, line: []const u8) void,
+};
 
 pub const Record = struct {
     fd: c.fd_t,
@@ -21,6 +31,8 @@ pub const Record = struct {
     lines: u64 = 0,
     /// Lines in which the last search found a value.
     scrubbed: u64 = 0,
+    /// Where each line goes besides the file, once searched.
+    on_line: ?LineHook = null,
 
     pub fn open(gpa: std.mem.Allocator, path: [:0]const u8, computer: []const u8) !Record {
         const fd = c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
@@ -43,6 +55,7 @@ pub const Record = struct {
         for (r.values_older) |set| found = (r.scrub(set, text) catch return) or found;
         if (found) r.scrubbed += 1;
         r.lines += 1;
+        if (r.on_line) |hook| hook.line_fn(hook.ctx, text);
         var done: usize = 0;
         while (done < text.len) {
             const rc = c.write(r.fd, text[done..].ptr, text.len - done);
@@ -125,4 +138,27 @@ test "a string cut to its buffer is never cut inside a character" {
         const out = esc(buf[0..n], "é😀\\a€");
         try std.testing.expect(std.unicode.utf8ValidateSlice(out));
     }
+}
+
+test "a line reaches its hook only once the values of secrets are taken out" {
+    const Seen = struct {
+        buf: [512]u8 = undefined,
+        len: usize = 0,
+        fn take(ctx: *anyopaque, line: []const u8) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            @memcpy(s.buf[0..line.len], line);
+            s.len = line.len;
+        }
+    };
+    var set = try redact.Set.init(std.testing.allocator, &.{.{ .value = "hook-secret-41", .mask = "XXXXXXXXXXXXXX" }}, .{ .mode = .runs });
+    defer set.deinit(std.testing.allocator);
+    var r: Record = .{ .fd = -1, .gpa = std.testing.allocator, .computer = "00aa" };
+    r.setValues(&set, &.{});
+    var seen: Seen = .{};
+    r.on_line = .{ .ctx = &seen, .line_fn = Seen.take };
+    r.write("\"kind\":\"first-seen-host\",\"host\":\"{s}\"", .{"hook-secret-41.example"});
+    const line = seen.buf[0..seen.len];
+    try std.testing.expect(std.mem.indexOf(u8, line, "first-seen-host") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "hook-secret-41") == null);
+    try std.testing.expectEqual(@as(u64, 1), r.scrubbed);
 }

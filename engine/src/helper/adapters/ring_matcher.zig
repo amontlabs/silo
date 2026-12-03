@@ -247,6 +247,9 @@ pub const Bridge = struct {
     next_line: u64,
     /// The root disk the disk source reads: what a raw write must change to account for a fact.
     disk: Disk,
+    /// Reads every record as it is read, before the matcher hears it: the helper's lines of the
+    /// kernel's reports for the record.
+    tap: ?ring_drain.Sink = null,
 
     /// A bridge over `m`, at the count `m` has open, with the record's next fact at `first_line`.
     pub fn init(m: *matcher.Matcher, first_line: u64, disk: Disk) InitError!Bridge {
@@ -281,6 +284,7 @@ pub const Bridge = struct {
     // --- Reports.
 
     pub fn onRecord(self: *Bridge, r: *const ring_drain.Record) void {
+        if (self.tap) |t| t.record(t.ctx, r);
         self.stats.records += 1;
         const ring = matcherRing(r.ring);
         const lost = lossBefore(r);

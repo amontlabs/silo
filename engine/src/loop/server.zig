@@ -22,6 +22,7 @@ pub const recording = @import("recording.zig");
 pub const inputs = @import("inputs.zig");
 pub const runtime = @import("runtime.zig");
 pub const receipt_index = @import("receipt_index.zig");
+pub const record_server = @import("record_server.zig");
 
 const api = engine.api;
 const core = engine.core;
@@ -197,6 +198,9 @@ pub const Engine = struct {
     wake: sys.Wake,
     listen_fd: sys.Fd,
     conns: [conns_max]Conn = @splat(.{}),
+    /// `{data}/run/record.sock`, where the helpers send their computers' lines, which never
+    /// reach the core.
+    records: *record_server.Server,
     stop_requested: std.atomic.Value(bool) = .init(false),
     stats: Stats = .{},
     next_clock_ns: u64,
@@ -265,10 +269,23 @@ pub const Engine = struct {
             error.SocketPathTooLong => return error.SocketPathTooLong,
             error.ListenFailed => return error.ListenFailed,
         };
+        // An engine that does not start leaves no socket a caller would find and be refused on.
+        errdefer socket.removeSocketFile(sock) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
         errdefer socket.close(self.listen_fd);
         socket.setNonBlocking(self.listen_fd) catch |err| switch (err) {
             // A listening socket that waits would hold up the loop on every caller.
             error.NonBlockingFailed => return error.ListenFailed,
+        };
+        var record_buf: sys.PathBuf = undefined;
+        const record_sock = self.rt.dir.recordSocketPath(&record_buf) catch |err| switch (err) {
+            error.NameTooLong => return error.SocketPathTooLong,
+        };
+        self.records = record_server.Server.open(gpa, record_sock, self.recordTarget(), opts.io_timeout_ms, opts.idle_timeout_ms) catch |err| switch (err) {
+            error.SocketPathTooLong => return error.SocketPathTooLong,
+            error.ListenFailed => return error.ListenFailed,
+            error.OutOfMemory => return error.OutOfMemory,
         };
         return self;
     }
@@ -294,6 +311,18 @@ pub const Engine = struct {
             error.DataDirectoryGone, error.ReadFailed => {},
         };
         socket.close(self.listen_fd);
+        self.records.close();
+        var record_buf: sys.PathBuf = undefined;
+        const record_sock = self.rt.dir.recordSocketPath(&record_buf) catch |err| switch (err) {
+            error.NameTooLong => @as(?[:0]const u8, null),
+        };
+        if (record_sock) |p| if (self.rt.dir.checkInPlace()) |_| {
+            socket.removeSocketFile(p) catch |err| switch (err) {
+                error.WriteFailed => {},
+            };
+        } else |err| switch (err) {
+            error.DataDirectoryGone, error.ReadFailed => {},
+        };
         std.crypto.secureZero(u8, self.out_buf);
         std.crypto.secureZero(u8, std.mem.asBytes(self.read_request));
         std.crypto.secureZero(u8, std.mem.asBytes(self.reply));
@@ -311,6 +340,42 @@ pub const Engine = struct {
         }
         const gpa = self.gpa;
         gpa.destroy(self);
+    }
+
+    /// What the record's server is given of the engine: each computer's counts, and the check
+    /// of its peers.
+    fn recordTarget(self: *Engine) record_server.Target {
+        return .{ .ctx = self, .counts_fn = recordCounts, .allows_fn = recordAllows };
+    }
+
+    /// The counts of `computer`'s sources, for a computer the engine holds.
+    fn recordCounts(ctx: *anyopaque, computer: u64) ?*record_server.Counts {
+        const self: *Engine = @ptrCast(@alignCast(ctx));
+        const id: api.ComputerId = @fromBackingInt(computer);
+        _ = indexOf(&self.rt.store.state.computers, id) orelse return null;
+        const sc = self.rt.recording.countsFor(computer) catch |err| switch (err) {
+            // Its record cannot be opened or read now: the source is closed, and comes again.
+            else => return null,
+        };
+        return &sc.counts;
+    }
+
+    fn recordAllows(ctx: *anyopaque, fd: sys.Fd) bool {
+        const self: *Engine = @ptrCast(@alignCast(ctx));
+        return self.opts.peer_auth.allows(self.ops, fd);
+    }
+
+    /// The awake time `now` passed for every count open: a source silent past its interval gets
+    /// a silence. What it wrote is made durable and answered.
+    fn tickCounts(self: *Engine, now: u64) void {
+        var it = self.rt.recording.counts.iterator();
+        while (it.next()) |kv| {
+            kv.value_ptr.*.counts.tick(now) catch |err| switch (err) {
+                // The silence is written at the next tick.
+                else => continue,
+            };
+            self.records.flushCounts(kv.key_ptr.*, now);
+        }
     }
 
     /// What a driver may read of the engine while it is handed an effect, on this thread.
@@ -372,7 +437,7 @@ pub const Engine = struct {
         self.tellSinkLive();
         for (self.rt.store.state.operations.constSlice()) |*op| self.issue(&op.effectRow());
         self.next_clock_ns = (try self.awake()) + ms(self.opts.clock_interval_ms);
-        var fds: [conns_max + 2]socket.PollFd = undefined;
+        var fds: [conns_max + 2 + record_server.conns_max + 1]socket.PollFd = undefined;
         var owners: [conns_max + 2]?usize = undefined;
         while (!self.stop_requested.load(.acquire)) {
             self.stats.add(.turns, 1);
@@ -380,6 +445,7 @@ pub const Engine = struct {
             try self.tickClock();
             const now = try self.awake();
             self.expireConns(now);
+            self.records.expire(now);
             if (self.accept_paused_until) |until| {
                 if (now >= until) self.accept_paused_until = null;
             }
@@ -402,6 +468,10 @@ pub const Engine = struct {
                 n += 1;
                 wait_ns = @min(wait_ns, self.deadlineOf(c) -| now);
             }
+            // The helpers' sockets come after the callers'.
+            const callers_end = n;
+            n += self.records.fillPoll(fds[n..]);
+            if (self.records.deadline()) |d| wait_ns = @min(wait_ns, d -| now);
             const timeout: i32 = @intCast(@min(wait_ns / std.time.ns_per_ms + 1, 60_000));
             // A wait that fails would fail again at once, for ever: the loop stops with its name
             // instead of turning without waiting. One a signal cut short finds nothing ready.
@@ -413,7 +483,8 @@ pub const Engine = struct {
             _ = try self.awake();
             if (fds[0].revents != 0) self.wake.drain();
             if (fds[1].revents & socket.poll_in != 0) try self.acceptAll();
-            for (fds[2..n], owners[2..n]) |pfd, owner| {
+            self.records.onPoll(fds[callers_end..n], self.now_ns);
+            for (fds[2..callers_end], owners[2..callers_end]) |pfd, owner| {
                 if (pfd.revents == 0) continue;
                 const c = &self.conns[owner.?];
                 if (!c.live()) continue;
@@ -880,6 +951,7 @@ pub const Engine = struct {
         if (now < self.next_clock_ns) return;
         self.next_clock_ns = now + ms(self.opts.clock_interval_ms);
         try self.rt.tick(now, DriverSink{ .engine = self });
+        self.tickCounts(now);
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1090,7 +1162,7 @@ pub const Engine = struct {
                 .list => {
                     self.reply.* = .{ .read = .{ .computers_list = .{ .rows = .{} } } };
                     const rows = &self.reply.read.computers_list.rows;
-                    for (st.computers.constSlice()) |*row| rows.append(summaryOf(row)) catch |err| switch (err) {
+                    for (st.computers.constSlice()) |*row| rows.append(summaryOf(row, self.opts.driver)) catch |err| switch (err) {
                         // The table holds as many computers as the list.
                         error.Full => break,
                     };
@@ -1098,23 +1170,19 @@ pub const Engine = struct {
                 },
                 .get => |r| {
                     const i = indexOf(&st.computers, r.computer) orelse return self.refuse(.unknown_computer);
-                    self.reply.* = .{ .read = .{ .computers_get = summaryOf(&st.computers.items[i]) } };
+                    self.reply.* = .{ .read = .{ .computers_get = summaryOf(&st.computers.items[i], self.opts.driver) } };
                     return .reply;
                 },
                 .ssh_info => |r| {
-                    if (indexOf(&st.computers, r.computer) == null) return self.refuse(.unknown_computer);
-                    // The helper that runs the computer and its SSH lands with a later feature.
-                    return self.refuse(.not_supported_in_mvp);
+                    const i = indexOf(&st.computers, r.computer) orelse return self.refuse(.unknown_computer);
+                    // A driver with no SSH, or a computer whose name is no alias ssh takes.
+                    const info = sshInfoOf(&st.computers.items[i], self.opts.driver) orelse return self.refuse(.not_supported_in_mvp);
+                    self.reply.* = .{ .read = .{ .computers_ssh_info = info } };
+                    return .reply;
                 },
             },
             .network => |n| switch (n) {
-                .list_hosts => |r| {
-                    const i = indexOf(&st.computers, r.computer) orelse return self.refuse(.unknown_computer);
-                    // Hosts seen and denied are the network boundary's, which lands with a later
-                    // feature: until then a computer reaches no host, and none is seen or denied.
-                    self.reply.* = .{ .read = .{ .network_list_hosts = .{ .allowed = st.computers.items[i].hosts, .seen = .{}, .denied = .{} } } };
-                    return .reply;
-                },
+                .list_hosts => |r| return self.listHosts(r.computer),
             },
             .secrets => |s| switch (s) {
                 .list => |q| {
@@ -1148,8 +1216,12 @@ pub const Engine = struct {
                     for ([_]api.CheckpointId{ d.from, d.to }) |id| {
                         if (core.ids.raw(id) == 0 or core.ids.raw(id) >= next) return self.refuse(.unknown_checkpoint);
                     }
-                    // Diffs come from the checkpoint driver, which lands with a later feature.
-                    return self.refuse(.not_supported_in_mvp);
+                    // Without the disk tap's file changes in the record, there is nothing to
+                    // compare checkpoints by.
+                    if (!self.opts.driver.supports_diff) return self.refuse(.not_supported_in_mvp);
+                    // The paths are text of the record (`VaultGate`).
+                    if (!self.rt.vaultComplete()) return self.refuse(.not_allowed);
+                    return self.checkpointDiff(&d);
                 },
             },
             .links => |l| switch (l) {
@@ -1427,6 +1499,98 @@ pub const Engine = struct {
                     // before it, which is its parent unless the computer went back since.
                     .not_written => if (i == 0) null else @fromBackingInt(taken[i - 1].checkpoint),
                 },
+            }) catch |err| switch (err) {
+                error.Full => break,
+            };
+        }
+        return .reply;
+    }
+
+    /// The hosts a computer may reach, and those its record shows it reached and was refused.
+    fn listHosts(self: *Engine, computer: api.ComputerId) error{OutOfMemory}!Answered {
+        const st = self.rt.store.state;
+        const i = indexOf(&st.computers, computer) orelse return self.refuse(.unknown_computer);
+        // The hosts are text of the record: while a secret has no value in the vault, nothing
+        // it holds is known to be free of it (`VaultGate`).
+        if (!self.rt.vaultComplete()) return self.refuse(.not_allowed);
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const p = switch (try self.indexed(arena.allocator(), computer)) {
+            .refused => |code| return self.refuse(code),
+            .ok => |p| p,
+        };
+        self.reply.* = .{ .read = .{ .network_list_hosts = .{ .allowed = st.computers.items[i].hosts, .seen = .{}, .denied = .{} } } };
+        const out = &self.reply.read.network_list_hosts;
+        for ([_]struct { *const receipt_index.Hosts, *api.List(api.Host, 64) }{ .{ &p.index.seen, &out.seen }, .{ &p.index.denied, &out.denied } }) |pair| {
+            for (pair[0].items.items) |host| {
+                // A host recorded before a secret whose value it holds was added: refused, as a
+                // page of the record that holds it is.
+                if (vaultHolds(&self.rt.vault, host)) return self.refuse(.not_allowed);
+                // A name the boundary saw that is no host the API names is left out.
+                const h = api.Host.init(host) catch continue;
+                pair[1].append(h) catch |err| switch (err) {
+                    error.Full => break,
+                };
+            }
+        }
+        return .reply;
+    }
+
+    /// The files that changed from checkpoint `d.from` to `d.to`, as the disk tap's
+    /// `file_change` facts between them say, a page from row `d.after` on. The engine reads no
+    /// disk: it folds the facts of the record, read a line at a time, and keeps only what each
+    /// path did.
+    fn checkpointDiff(self: *Engine, d: *const api.Diff) error{OutOfMemory}!Answered {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const p = switch (try self.indexed(arena, d.computer)) {
+            .refused => |code| return self.refuse(code),
+            .ok => |p| p,
+        };
+        const taken = p.taken();
+        const from = taken[p.index.takenOf(@backingInt(d.from)) orelse return self.refuse(.unknown_checkpoint)];
+        const to = taken[p.index.takenOf(@backingInt(d.to)) orelse return self.refuse(.unknown_checkpoint)];
+        const span_pieces = switch (try self.causalPieces(arena, &p, from, to)) {
+            .refused => |code| return self.refuse(code),
+            .ok => |pieces| pieces,
+        };
+        const before_pieces = switch (try self.causalPieces(arena, &p, null, from)) {
+            .refused => |code| return self.refuse(code),
+            .ok => |pieces| pieces,
+        };
+        var fold: DiffFolder = .{ .gpa = arena, .sizes_gpa = self.gpa };
+        defer fold.deinit();
+        for ([_]struct { []const Piece, bool }{ .{ before_pieces, false }, .{ span_pieces, true } }) |part| {
+            var src: PieceSource = .{ .engine = self, .pieces = part[0] };
+            defer src.deinit();
+            while (src.next() catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Damaged => return self.refuse(.log_damaged),
+            }) |l| {
+                if (!isFileChange(l)) continue;
+                if (part[1]) {
+                    // A path recorded before a secret whose value it holds was added.
+                    if (self.linesLeak(@as(*const [1]receipts.Line, l))) return self.refuse(.not_allowed);
+                    try fold.inSpan(l);
+                } else try fold.before(l);
+            }
+        }
+        const rows = try fold.rows();
+        self.reply.* = .{ .read = .{ .checkpoints_diff = .{ .rows = .{}, .next = null } } };
+        const out = &self.reply.read.checkpoints_diff;
+        var at: usize = if (d.after) |a| @as(usize, a) else 0;
+        while (at < rows.len) : (at += 1) {
+            if (out.rows.isFull()) {
+                out.next = std.math.cast(u32, at) orelse return self.refuse(.invalid_input);
+                break;
+            }
+            const row = rows[at];
+            out.rows.append(.{
+                .path = api.Path.init(row.path) catch continue,
+                .kind = row.kind,
+                .size_before = row.size_before,
+                .size_after = row.size_after,
             }) catch |err| switch (err) {
                 error.Full => break,
             };
@@ -2156,19 +2320,155 @@ fn removeStaging(ops: *const sys.Sys, dir: [:0]const u8) void {
 
 const chunk_size = @FieldType(api.StateChunk, "bytes").capacity;
 
-fn summaryOf(row: *const api.ComputerRow) api.ComputerSummary {
+fn summaryOf(row: *const api.ComputerRow, driver: drivers.Driver) api.ComputerSummary {
     return .{
         .id = row.id,
         .name = row.name,
         .state = row.state,
         .network_mode = row.network_mode,
-        // SSH lands with the helper: until then a computer has no alias.
-        .ssh_alias = .{},
+        // A driver with no SSH gives no alias. The alias is read from the name alone: a list of
+        // computers reads no file of the user's.
+        .ssh_alias = if (driver.ssh_alias_fn) |f| f(driver.ctx, row.id, row.name.slice()) orelse .{} else .{},
         .last_checkpoint = row.last_checkpoint,
         .parent_computer = row.parent_computer,
         .parent_checkpoint = row.parent_checkpoint,
         .op = row.op,
     };
+}
+
+/// How a Mac reaches the computer of `row` over SSH, as `driver` says; null with no SSH.
+fn sshInfoOf(row: *const api.ComputerRow, driver: drivers.Driver) ?api.SshInfo {
+    const f = driver.ssh_info_fn orelse return null;
+    return f(driver.ctx, row.id, row.name.slice());
+}
+
+/// One file changed between two checkpoints, before it is a row of the answer.
+const DiffFold = struct {
+    path: []const u8,
+    kind: api.DiffKind,
+    size_before: ?u64,
+    size_after: ?u64,
+};
+
+/// What a path did across the span: whether it was made there, whether it is gone at its end,
+/// and its size at its end.
+const PathFold = struct {
+    made: bool = false,
+    gone: bool = false,
+    size: ?u64 = null,
+};
+
+/// Folds `file_change` facts into one row a path, sorted by path: `added` for a path made in
+/// the span (created, linked, or a rename's new name), `removed` for one gone at its end,
+/// `changed` for any other; a path made and gone in the span has none. The size before is the
+/// last the facts before the span gave the path; a rename is its old path gone and its new one
+/// made. Each path is copied in: the line it came from is let go once folded.
+const DiffFolder = struct {
+    /// What the rows are made in: the request's arena.
+    gpa: std.mem.Allocator,
+    /// What `sizes` and its paths are made in, each path freed when it goes: a path made and
+    /// removed again and again before the span holds memory only while it is there.
+    sizes_gpa: std.mem.Allocator,
+    sizes: std.StringHashMapUnmanaged(u64) = .empty,
+    folds: std.StringArrayHashMapUnmanaged(PathFold) = .empty,
+
+    fn deinit(f: *DiffFolder) void {
+        var it = f.sizes.keyIterator();
+        while (it.next()) |k| f.sizes_gpa.free(k.*);
+        f.sizes.deinit(f.sizes_gpa);
+    }
+
+    fn forgetSize(f: *DiffFolder, path: []const u8) void {
+        if (f.sizes.fetchRemove(path)) |kv| f.sizes_gpa.free(kv.key);
+    }
+
+    /// A fact up to the span's first checkpoint.
+    fn before(f: *DiffFolder, l: *const receipts.Line) error{OutOfMemory}!void {
+        const path = receipts.strField(l.object, "path") orelse return;
+        const op = receipts.strField(l.object, "op") orelse return;
+        if (std.mem.eql(u8, op, "rename")) if (receipts.strField(l.object, "old_path")) |old| f.forgetSize(old);
+        if (std.mem.eql(u8, op, "unlink")) {
+            f.forgetSize(path);
+            return;
+        }
+        const size = receipts.intField(l.object, "size") orelse return;
+        const g = try f.sizes.getOrPut(f.sizes_gpa, path);
+        if (!g.found_existing) {
+            g.key_ptr.* = f.sizes_gpa.dupe(u8, path) catch |err| {
+                f.sizes.removeByPtr(g.key_ptr);
+                return err;
+            };
+        }
+        g.value_ptr.* = size;
+    }
+
+    /// A fact of the span.
+    fn inSpan(f: *DiffFolder, l: *const receipts.Line) error{OutOfMemory}!void {
+        const path = receipts.strField(l.object, "path") orelse return;
+        const op = receipts.strField(l.object, "op") orelse return;
+        if (std.mem.eql(u8, op, "unowned")) return;
+        if (std.mem.eql(u8, op, "rename")) if (receipts.strField(l.object, "old_path")) |old| {
+            const g = try f.entry(old, false);
+            g.gone = true;
+            g.size = null;
+        };
+        const made = std.mem.eql(u8, op, "create") or std.mem.eql(u8, op, "link") or std.mem.eql(u8, op, "rename");
+        const g = try f.entry(path, made);
+        if (std.mem.eql(u8, op, "unlink")) {
+            g.gone = true;
+            g.size = null;
+            return;
+        }
+        if (g.gone) {
+            // Made again after it was gone in the span.
+            g.gone = false;
+            if (!f.sizes.contains(path)) g.made = true;
+        }
+        if (receipts.intField(l.object, "size")) |size| g.size = size;
+    }
+
+    fn entry(f: *DiffFolder, path: []const u8, made: bool) error{OutOfMemory}!*PathFold {
+        const g = try f.folds.getOrPut(f.gpa, path);
+        if (!g.found_existing) {
+            g.key_ptr.* = try f.gpa.dupe(u8, path);
+            g.value_ptr.* = .{ .made = made };
+        }
+        return g.value_ptr;
+    }
+
+    fn rows(f: *DiffFolder) error{OutOfMemory}![]const DiffFold {
+        var out: std.ArrayList(DiffFold) = .empty;
+        var it = f.folds.iterator();
+        while (it.next()) |kv| {
+            const fold = kv.value_ptr.*;
+            const path = kv.key_ptr.*;
+            const was = f.sizes.get(path);
+            if (fold.made and fold.gone) continue;
+            const kind: api.DiffKind = if (fold.made and was == null) .added else if (fold.gone) .removed else .changed;
+            try out.append(f.gpa, .{
+                .path = path,
+                .kind = kind,
+                .size_before = switch (kind) {
+                    .added => null,
+                    .removed, .changed => was,
+                },
+                .size_after = switch (kind) {
+                    .removed => null,
+                    .added, .changed => fold.size orelse was,
+                },
+            });
+        }
+        std.mem.sort(DiffFold, out.items, {}, struct {
+            fn lessThan(_: void, a: DiffFold, b: DiffFold) bool {
+                return std.mem.lessThan(u8, a.path, b.path);
+            }
+        }.lessThan);
+        return out.items;
+    }
+};
+
+fn isFileChange(l: *const receipts.Line) bool {
+    return l.is_fact and std.mem.eql(u8, l.kind, "file_change");
 }
 
 fn summaryOfReceipt(r: *const receipts.Receipt, computer: api.ComputerId) api.ReceiptSummary {
@@ -2502,6 +2802,10 @@ test "a parent that is there and does not read is damage, never a line written b
 
 /// What the runtime hands out to a test that calls it without a socket: the answer to the last
 /// call.
+/// The driver of an engine a test builds by hand: one that issues nothing, with no SSH and no
+/// diffs, as the reads it answers ask of its driver.
+var test_mock: drivers.MockDriver = .{};
+
 const TestSink = struct {
     answered: ?runtime.Answer = null,
 
@@ -2576,7 +2880,7 @@ fn openForReads(e: *Engine, gpa: std.mem.Allocator, ops: *const sys.Sys) !HostCa
     e.now_ns = 0;
     e.accept_paused_until = null;
     e.indexes = .empty;
-    e.opts = .{ .data = "/data", .driver = undefined, .ops = ops };
+    e.opts = .{ .data = "/data", .driver = test_mock.driver(), .ops = ops };
     e.reply = try setup_gpa.create(api.ReplyBody);
     errdefer setup_gpa.destroy(e.reply);
     try e.rt.open(setup_gpa, ops, .{ .data = "/data", .segment_size_max = 700 });
@@ -2640,6 +2944,8 @@ fn readsLife(gpa: std.mem.Allocator) !void {
         e.rt.close(.crash);
         std.testing.allocator.destroy(e.reply);
     }
+    // A driver whose computers' records hold file changes: `checkpoints.diff` reads them.
+    e.opts.driver.supports_diff = true;
     const st = e.rt.state();
     const main = st.computers.items[0].id;
     const one: api.CheckpointId = @fromBackingInt(1);
@@ -2658,6 +2964,7 @@ fn readsLife(gpa: std.mem.Allocator) !void {
         .{ .network = .{ .list_hosts = .{ .computer = main } } },
         .{ .secrets = .{ .list = .{ .after = null } } },
         .{ .checkpoints = .{ .list = .{ .computer = main, .after = null } } },
+        .{ .checkpoints = .{ .diff = .{ .computer = main, .from = one, .to = two, .after = null } } },
         .{ .links = .{ .list_pending = .{ .after = null } } },
         .{ .ports = .{ .list = .{ .computer = null } } },
         .{ .record = .{ .query = .{ .computer = main, .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = null, .after_seq = null } } },
@@ -2783,7 +3090,7 @@ test "a follower that takes its events is active, and one that stopped reading i
     const e = try gpa.create(Engine);
     defer gpa.destroy(e);
     e.gpa = gpa;
-    e.opts = .{ .data = "/data", .driver = undefined };
+    e.opts = .{ .data = "/data", .driver = test_mock.driver() };
     e.stats = .{};
     e.conns = @splat(.{});
     e.accept_paused_until = null;
@@ -2829,7 +3136,7 @@ test "a full engine refuses a newcomer with engine_unreachable, and never closes
     defer gpa.destroy(e);
     e.gpa = gpa;
     e.ops = &ops;
-    e.opts = .{ .data = "/data", .driver = undefined, .ops = &ops };
+    e.opts = .{ .data = "/data", .driver = test_mock.driver(), .ops = &ops };
     e.stats = .{};
     e.conns = @splat(.{});
     e.accept_paused_until = null;
@@ -3942,7 +4249,7 @@ test "a half-close during a frame drains replies owed for earlier requests" {
     defer gpa.destroy(e);
     e.gpa = gpa;
     e.ops = &ops;
-    e.opts = .{ .data = "/data", .driver = undefined, .ops = &ops };
+    e.opts = .{ .data = "/data", .driver = test_mock.driver(), .ops = &ops };
     e.stats = .{};
     e.now_ns = 0;
     e.accept_paused_until = null;
@@ -4085,4 +4392,71 @@ test "the engine cuts a count that closes between two checkpoints as the receipt
     }
     // Each line a source wrote is in one receipt of the two.
     try std.testing.expectEqual(@as(usize, 2), hosts);
+}
+
+test "with a secret whose value the vault does not hold, the hosts seen and the diff of checkpoints are refused" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    var h = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    e.opts.driver.supports_diff = true;
+    try h.run(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+    const main = e.rt.state().computers.items[0].id;
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    try h.run(.{ .checkpoints = .{ .create = .{ .computer = main, .label = null } } });
+    var hosts: api.SecretHosts = .{};
+    try hosts.append(try api.Host.init("api.github.com"));
+    try h.run(.{ .secrets = .{ .add = .{ .name = try api.SecretName.init("token"), .allowed_hosts = hosts, .value = try api.SecretValue.init("gate-value-91") } } });
+    const reads = [_]api.ReadCall{
+        .{ .network = .{ .list_hosts = .{ .computer = main } } },
+        .{ .checkpoints = .{ .diff = .{ .computer = main, .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = null } } },
+    };
+    // With every value held, both are answered.
+    for (&reads) |*call| {
+        try expectReply(try e.answer(call));
+        switch (e.reply.read) {
+            .refused => return error.TestUnexpectedResult,
+            else => {},
+        }
+    }
+    const secret = e.rt.state().secrets.items[0].id;
+    e.rt.vault.remove(secret);
+    try std.testing.expect(!e.rt.vaultComplete());
+    for (&reads) |*call| {
+        try expectReply(try e.answer(call));
+        switch (e.reply.read) {
+            .refused => |code| try std.testing.expectEqual(api.ErrorCode.not_allowed, code),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+}
+
+test "the sizes a diff keeps before its span hold only the paths there: a path made and removed again and again holds nothing" {
+    var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var fold: DiffFolder = .{ .gpa = arena.allocator(), .sizes_gpa = counting.allocator() };
+    defer fold.deinit();
+    const made = try receipts.parseLines(arena.allocator(),
+        \\{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"create","path":"/work/a-rather-long-name-for-a-temporary-file.tmp","size":3}
+        \\{"v":1,"seq":2,"prev":"00","time":"2026-11-28T10:00:01.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"unlink","path":"/work/a-rather-long-name-for-a-temporary-file.tmp","size":0}
+        \\
+    );
+    try fold.before(&made[0]);
+    try fold.before(&made[1]);
+    const after_one = counting.allocated_bytes - counting.freed_bytes;
+    for (0..1000) |_| {
+        try fold.before(&made[0]);
+        try fold.before(&made[1]);
+    }
+    try std.testing.expectEqual(@as(u32, 0), fold.sizes.count());
+    try std.testing.expectEqual(after_one, counting.allocated_bytes - counting.freed_bytes);
 }

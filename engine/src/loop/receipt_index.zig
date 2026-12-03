@@ -1,9 +1,11 @@
-//! What the engine keeps in memory of a computer's record to answer `checkpoints.list` and
-//! `receipts.*` without reading the whole record for each read (`mvp-api`): the checkpoints its
-//! record shows taken, where each one's line is, where its first `computer_added` line is, and
-//! the time of its first line. Numbers and places only, never a line's text, so it holds nothing
-//! a secret's value could be in. It is made the first time a read needs it, then brought up to
-//! the record's last line before each read: every line is read once, through the scope's checked
+//! What the engine keeps in memory of a computer's record to answer `checkpoints.list`,
+//! `receipts.*` and `network.list_hosts` without reading the whole record for each read
+//! (`mvp-api`): the checkpoints its record shows taken, where each one's line is, where its first
+//! `computer_added` line is, the time of its first line, and the hosts its boundary's
+//! `host_reached` facts name, seen and denied. Of a line's text it keeps only those hosts, which
+//! reached the record through the secret vault's filter: a secret's value in one was replaced
+//! before it was written. It is made the first time a read needs it, then brought up to the
+//! record's last line before each read: every line is read once, through the scope's checked
 //! reader (`recorder.Scope.walk`), and read as a receipt reads it (`receipts.parseLines`).
 
 const std = @import("std");
@@ -17,6 +19,31 @@ pub const Taken = struct {
     parent: ?u64,
     restored_at: u64,
     at: recorder.Located,
+};
+
+/// The most hosts kept seen, and denied: those past them are not kept.
+pub const hosts_max = 64;
+
+/// Hosts, each once, in the order the record first names them.
+pub const Hosts = struct {
+    items: std.ArrayList([]u8) = .empty,
+
+    pub fn deinit(self: *Hosts, gpa: std.mem.Allocator) void {
+        for (self.items.items) |h| gpa.free(h);
+        self.items.deinit(gpa);
+    }
+
+    pub fn has(self: *const Hosts, host: []const u8) bool {
+        for (self.items.items) |h| if (std.mem.eql(u8, h, host)) return true;
+        return false;
+    }
+
+    /// Keeps `host` when it is new and there is room.
+    fn note(self: *Hosts, gpa: std.mem.Allocator, host: []const u8) error{OutOfMemory}!void {
+        if (self.items.items.len >= hosts_max or self.has(host)) return;
+        try self.items.ensureUnusedCapacity(gpa, 1);
+        self.items.appendAssumeCapacity(try gpa.dupe(u8, host));
+    }
 };
 
 pub const Index = struct {
@@ -34,9 +61,14 @@ pub const Index = struct {
     unreadable: bool = false,
     restored_at: u64 = 0,
     restored_to: ?u64 = null,
+    /// The hosts the computer reached, and those the boundary refused it.
+    seen: Hosts = .{},
+    denied: Hosts = .{},
 
     pub fn deinit(self: *Index, gpa: std.mem.Allocator) void {
         self.taken.deinit(gpa);
+        self.seen.deinit(gpa);
+        self.denied.deinit(gpa);
         self.* = .{};
     }
 
@@ -112,11 +144,27 @@ const Reader = struct {
             }
         }
         if (index.added == null and l.is_fact and std.mem.eql(u8, l.kind, "computer_added")) index.added = line.at;
+        if (l.is_fact and std.mem.eql(u8, l.kind, "host_reached")) {
+            if (receipts.strField(l.object, "host")) |host| {
+                const list = if (deniedLine(l)) &index.denied else &index.seen;
+                try list.note(r.gpa, host);
+            }
+        }
         if (index.first_time_ns == null) index.first_time_ns = l.time_ns;
         index.upto = line.at.seq;
         return true;
     }
 };
+
+/// Whether a `host_reached` line says the boundary refused the connection.
+fn deniedLine(l: *const receipts.Line) bool {
+    if (l.object.get("denied")) |v| switch (v) {
+        .bool => |b| if (b) return true,
+        .null, .integer, .float, .number_string, .string, .array, .object => {},
+    };
+    const way = receipts.strField(l.object, "way") orelse return false;
+    return std.mem.eql(u8, way, "refused");
+}
 
 /// Whether a checkpoint's line says it was taken, not restored.
 pub fn takenMark(l: *const receipts.Line) bool {
