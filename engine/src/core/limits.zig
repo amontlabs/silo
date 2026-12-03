@@ -90,10 +90,16 @@ pub const failed_checkpoints: comptime_int = sizes.failed_checkpoints;
 /// The most effects one input can put out: a tick of the clock asks again for what waited, and
 /// closes ports whose time passed, up to this many.
 pub const effects_per_input_max = 2;
-/// The most times a failed effect is asked again, and the wait before its first new try, which
-/// doubles at each one.
+/// The most times a failed bind is asked again, and the wait before the first new try of any
+/// effect, which doubles at each one. A narrowing or a deletion is asked until it holds.
 pub const retries_max = 6;
 pub const retry_first_ns: u64 = 1_000_000_000;
+/// The longest wait before a narrowing or a deletion is asked again: they are asked until they
+/// hold, never given up.
+pub const retry_wait_max_ns: u64 = 30_000_000_000;
+/// The most failed policy changes kept of one computer by number; past them, the lowest and the
+/// highest of those let go are kept.
+pub const policy_failures_kept: comptime_int = 4;
 /// The most computers that may hold one secret's value: each, at most once.
 pub const holders: comptime_int = secrets * computers;
 /// The most events one read of the ring hands out.

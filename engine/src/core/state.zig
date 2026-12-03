@@ -2,6 +2,7 @@
 //! (`tigerstyle-by-place`). Growing history, such as the catalog of checkpoints and the record,
 //! lives outside it, on disk.
 
+const std = @import("std");
 const api = @import("../protocol/api.zig");
 const ids = @import("ids.zig");
 const limits = @import("limits.zig");
@@ -53,8 +54,8 @@ pub const Restoring = struct {
     checkpoint: ids.CheckpointId,
     before: api.ComputerState,
     save: Save,
-    /// The generation of the helper the computer runs under once restored: a new one when it
-    /// ran or was paused.
+    /// The generation of the helper the computer runs under: the one it ran under until the
+    /// save is taken, then, when it ran or was paused, the new one the swap launches.
     helper_gen: u32,
 };
 
@@ -71,6 +72,8 @@ pub const Binding = struct {
     /// The generation of the helper whose program asked: the browser is sent only while it runs.
     helper_gen: u32,
     retry: effects.Retry = .{},
+    /// A try gave up: the port may be bound, and is closed should the bind end unwanted.
+    maybe_bound: bool = false,
 };
 
 pub const OpeningPort = struct {
@@ -80,14 +83,96 @@ pub const OpeningPort = struct {
     helper_gen: u32,
 };
 
+/// Policy numbers from `low` to `high`.
+pub const EpochRange = struct { low: u64, high: u64 };
+
 /// What the core keeps of a computer beside its row, never shown to a client: the highest policy
-/// number its helper confirmed, the lowest it failed to apply since, and whether its current
-/// helper exited while an operation held it, which the operation's end then takes in.
+/// number its helper confirmed, the highest a helper read whole when it started, the changes
+/// above that one its helper failed to apply, and whether its current helper exited while an
+/// operation held it, which the operation's end then takes in.
 pub const ComputerMark = struct {
     id: ids.ComputerId,
     done_max: u64,
-    failed_min: ?u64,
+    whole: u64,
+    /// Failed changes above `whole`, by number, lowest first.
+    failed: api.List(u64, limits.policy_failures_kept),
+    /// When more failed than `failed` holds: the lowest and highest of those let go, each above
+    /// every one it holds.
+    failed_beyond: ?EpochRange,
     helper_exited: bool,
+    /// While a restore's swap is out: whether the helper it replaces, of the generation before
+    /// the computer's, exited. A swap that fails leaves the computer under that helper.
+    replaced_exited: bool,
+
+    pub fn init(id: ids.ComputerId) ComputerMark {
+        return .{ .id = id, .done_max = 0, .whole = 0, .failed = .{}, .failed_beyond = null, .helper_exited = false, .replaced_exited = false };
+    }
+
+    /// The helper failed to apply change `epoch`. A change a helper already read whole, at or
+    /// below `whole`, is in force all the same: its failure says nothing.
+    pub fn fail(m: *ComputerMark, epoch: u64) void {
+        if (epoch <= m.whole) return;
+        for (m.failed.constSlice()) |f| {
+            if (f == epoch) return;
+        }
+        var kept = epoch;
+        if (m.failed.isFull()) {
+            const highest = m.failed.items[m.failed.len - 1];
+            if (epoch > highest) {
+                m.letGo(epoch);
+                return;
+            }
+            m.failed.orderedRemove(m.failed.len - 1);
+            m.letGo(highest);
+            kept = epoch;
+        }
+        m.failed.appendAssumeCapacity(kept);
+        // Kept lowest first: the one appended moves down to its place.
+        var i: usize = m.failed.len - 1;
+        while (i > 0 and m.failed.items[i - 1] > m.failed.items[i]) : (i -= 1) {
+            const swap = m.failed.items[i - 1];
+            m.failed.items[i - 1] = m.failed.items[i];
+            m.failed.items[i] = swap;
+        }
+    }
+
+    fn letGo(m: *ComputerMark, epoch: u64) void {
+        m.failed_beyond = if (m.failed_beyond) |b| .{ .low = @min(b.low, epoch), .high = @max(b.high, epoch) } else .{ .low = epoch, .high = epoch };
+    }
+
+    /// A helper started with policy `epoch` read every change up to it whole: those are in force,
+    /// a failed one among them, and a failure above it still counts.
+    pub fn readWhole(m: *ComputerMark, epoch: u64) void {
+        m.whole = @max(m.whole, epoch);
+        m.done_max = @max(m.done_max, epoch);
+        while (m.failed.len > 0 and m.failed.items[0] <= m.whole) m.failed.orderedRemove(0);
+        if (m.failed_beyond) |b| {
+            if (b.high <= m.whole) {
+                m.failed_beyond = null;
+            } else if (b.low <= m.whole) {
+                // Which of those let go were at or below it is not known: the lowest that may
+                // still count is the one just above it.
+                m.failed_beyond = .{ .low = m.whole + 1, .high = b.high };
+            }
+        }
+    }
+
+    /// The lowest failed change that still counts, when one does.
+    pub fn lowestFailed(m: *const ComputerMark) ?u64 {
+        const kept: ?u64 = if (m.failed.len > 0) m.failed.items[0] else null;
+        const beyond: ?u64 = if (m.failed_beyond) |b| b.low else null;
+        if (kept) |k| return if (beyond) |b| @min(k, b) else k;
+        return beyond;
+    }
+
+    /// The highest policy number the helper is confirmed to apply: the highest applied below the
+    /// first change under way, `pending`, or failed, and at least the one read whole.
+    pub fn confirmed(m: *const ComputerMark, pending: ?u64) u64 {
+        var limit: u64 = std.math.maxInt(u64);
+        if (m.lowestFailed()) |f| limit = f - 1;
+        if (pending) |p| limit = @min(limit, p - 1);
+        return @max(@min(m.done_max, limit), m.whole);
+    }
 };
 
 /// A computer that may hold a secret's value: one it was attached to, until a detach of it is

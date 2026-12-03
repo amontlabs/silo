@@ -413,7 +413,7 @@ pub const Race = enum {
     restore_names_the_checkpoint_left,
     /// A restore failed: the computer is in the state it was in, at the checkpoint it was at.
     failed_restore_changes_nothing,
-    /// A secret was deleted while attached: its attachments went with it.
+    /// A secret's deletion was asked while it was attached: its attachments went with the call.
     deleted_secret_takes_its_attachments,
     /// A link's callback was refused: its port was taken.
     callback_port_busy,
@@ -500,15 +500,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
             .open_port => |*w| if (w.port_finished and !failed) met(races, .port_finished_before_it_opened),
             .bind_callback => |*w| if (w.port_finished and !failed) met(races, .port_finished_before_it_opened),
             .close_port => |w| if (w.port_finished and failed) met(races, .port_finished_while_its_closing_failed),
-            .delete_secret => |w| if (!failed) {
-                for (before.attachments.constSlice()) |*a| {
-                    if (a.secret == w.secret) {
-                        met(races, .deleted_secret_takes_its_attachments);
-                        break;
-                    }
-                }
-            },
-            .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .open_link => {},
+            .set_mode, .delete_secret, .allow_host, .revoke_host, .attach_secret, .detach_secret, .open_link => {},
         }
     }
     if (laws.carriedOut(t)) |r| {
@@ -525,6 +517,17 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                             .setup, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => {},
                             .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback => {},
                             .open_port, .close_port => {},
+                        }
+                    }
+                }
+                break :blk null;
+            },
+            .secrets_delete => |a| blk: {
+                if (reply.* == .accepted) {
+                    for (before.attachments.constSlice()) |*at| {
+                        if (at.secret == a.secret) {
+                            met(races, .deleted_secret_takes_its_attachments);
+                            break;
                         }
                     }
                 }
@@ -548,7 +551,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
             },
             .computers_start, .computers_stop, .computers_pause, .computers_resume => null,
             .network_set_mode, .network_allow_host, .network_revoke_host, .secrets_add, .secrets_attach => null,
-            .secrets_detach, .secrets_delete, .checkpoints_create, .links_deny, .ports_open, .ports_close => null,
+            .secrets_detach, .checkpoints_create, .links_deny, .ports_open, .ports_close => null,
         };
         if (asked) |checkpoint| {
             if (laws.refusedWith(reply, &.{.unknown_checkpoint})) {

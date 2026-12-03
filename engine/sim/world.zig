@@ -131,6 +131,68 @@ const Asked = struct {
     restarted: bool,
 };
 
+/// What a driver's result says of a computer's policy: a change applied or failed, or a start's
+/// helper that read it whole.
+const PolicyAnswer = struct {
+    computer: ids.ComputerId,
+    op: ids.OperationId,
+    epoch: u64,
+    whole: bool,
+    ok: bool,
+};
+
+fn policyAnswered(state: *const core.State, in: *const core.input.Body) ?PolicyAnswer {
+    const r = switch (in.*) {
+        .driver => |r| r,
+        .register, .request, .observation, .clock => return null,
+    };
+    const op = laws.rowOf(&state.operations, r.op) orelse return null;
+    if (op.effect != r.effect) return null;
+    const ok = switch (r.outcome) {
+        .ok => true,
+        .failed, .gave_up => false,
+    };
+    return switch (op.work) {
+        .set_mode => |w| .{ .computer = w.change.computer, .op = op.id, .epoch = w.epoch, .whole = false, .ok = ok },
+        .allow_host, .revoke_host => |*w| .{ .computer = w.change.computer, .op = op.id, .epoch = w.epoch, .whole = false, .ok = ok },
+        .attach_secret => |*w| .{ .computer = w.change.computer, .op = op.id, .epoch = w.epoch, .whole = false, .ok = ok },
+        .detach_secret => |w| .{ .computer = w.change.computer, .op = op.id, .epoch = w.epoch, .whole = false, .ok = ok },
+        .control => |w| switch (w.control) {
+            .start => if (ok) .{ .computer = w.computer, .op = op.id, .epoch = w.policy_epoch, .whole = true, .ok = true } else null,
+            .stop, .pause, .@"resume", .drop => null,
+        },
+        else => null,
+    };
+}
+
+/// What a driver's result says of the helper that runs in a computer: one launched, of its
+/// generation, or none any more.
+const HelperChange = struct { computer: ids.ComputerId, gen: ?u32 };
+
+fn helperChanged(state: *const core.State, in: *const core.input.Body) ?HelperChange {
+    const r = switch (in.*) {
+        .driver => |r| r,
+        .register, .request, .observation, .clock => return null,
+    };
+    const op = laws.rowOf(&state.operations, r.op) orelse return null;
+    if (op.effect != r.effect) return null;
+    // A driver that gave up may have done what it was asked: its helper is taken to run.
+    const done = switch (r.outcome) {
+        .ok, .gave_up => true,
+        .failed => false,
+    };
+    if (!done) return null;
+    return switch (op.effectRow().effect) {
+        .start_computer => |e| .{ .computer = e.computer, .gen = e.helper_gen },
+        .restore_checkpoint => |e| switch (op.work) {
+            .restore => |w| if (w.before == .running or w.before == .paused) .{ .computer = e.computer, .gen = e.helper_gen } else null,
+            else => null,
+        },
+        .stop_computer, .drop_computer => |ref| if (r.outcome == .ok) .{ .computer = ref.computer, .gen = null } else null,
+        else => null,
+    };
+}
+
 /// Whether `effect` makes a checkpoint, restores one or forks one.
 fn checkpointWork(effect: *const core.Effect) bool {
     return switch (effect.*) {
@@ -200,6 +262,13 @@ pub fn World(comptime core_fault: core.Planted) type {
         /// The helpers seen gone, each by its computer and generation: a helper that exited
         /// tells nothing more.
         dead: std.ArrayList(Helper) = .empty,
+        /// What the drivers answered of each computer's policy changes, by computer: the
+        /// numbers applied, failed and read whole, as a helper told them.
+        policies: std.AutoHashMapUnmanaged(u64, core.ComputerMark) = .empty,
+        /// The generation of the helper that runs in each computer, as its drivers launched
+        /// it: a start's, or a restore's swap of a computer that ran. Gone once it exits, or is
+        /// stopped or dropped.
+        live: std.AutoHashMapUnmanaged(u64, u32) = .empty,
         next_history: u128 = first_history,
         awake: u64 = 0,
 
@@ -262,6 +331,8 @@ pub fn World(comptime core_fault: core.Planted) type {
             w.digests.deinit(gpa);
             w.asked.deinit(gpa);
             w.dead.deinit(gpa);
+            w.policies.deinit(gpa);
+            w.live.deinit(gpa);
             w.asked_again.deinit(gpa);
             w.delivered.deinit(gpa);
             w.catalog.deinit(gpa);
@@ -369,6 +440,8 @@ pub fn World(comptime core_fault: core.Planted) type {
             w.delivered.clearRetainingCapacity();
             w.catalog.clear();
             w.dead.clearRetainingCapacity();
+            w.policies.clearRetainingCapacity();
+            w.live.clearRetainingCapacity();
             w.cov.newHistory();
             same.project(w.scratch_view, w.state);
             w.lockstep.resetTo(w.scratch_view);
@@ -464,6 +537,8 @@ pub fn World(comptime core_fault: core.Planted) type {
                 .none, .torn_write, .after_flush => {},
             }
             laws.snapshot(w.before, w.state);
+            const answered = policyAnswered(w.state, &in.body);
+            const launched = helperChanged(w.state, &in.body);
             var out: core.Outputs = undefined;
             try core.applyPlanted(core_fault, w.state, &in, &out);
             const t: laws.Transition = .{ .before = w.before, .after = w.state, .input = &in.body, .out = &out };
@@ -471,10 +546,11 @@ pub fn World(comptime core_fault: core.Planted) type {
                 w.fail(broken.law, broken.detail);
                 return .lost;
             }
+            if (launched) |l| try w.tellHelper(l);
             w.markShownGone();
             if (!out.changed) {
                 w.cov.record(&t);
-                return .{ .applied = .{ .out = out, .reply_lost = false } };
+                return w.taken(answered, .{ .out = out, .reply_lost = false });
             }
 
             const slot = try codec.encodeSlot(.{
@@ -521,11 +597,11 @@ pub fn World(comptime core_fault: core.Planted) type {
                     // The input is on disk; what it put out never left.
                     w.cov.fault(.stopped_after_a_flush);
                     try w.stopAndStart(around.reconnect);
-                    return .{ .applied = .{ .out = out, .reply_lost = true } };
+                    return w.taken(answered, .{ .out = out, .reply_lost = true });
                 },
                 .none, .before_write, .torn_write => {},
             }
-            return .{ .applied = .{ .out = out, .reply_lost = false } };
+            return w.taken(answered, .{ .out = out, .reply_lost = false });
         }
 
         /// The transport: checks the frame and seals its body, so a secret's value goes to the
@@ -851,14 +927,12 @@ pub fn World(comptime core_fault: core.Planted) type {
                     e.helper_gen = w.helperGen(e.computer, e.helper_gen);
                     // A helper exits once.
                     if (w.isDead(e.computer, e.helper_gen)) return;
-                    if (laws.rowOf(&w.state.computers, e.computer)) |row| {
-                        // Only a helper that may run in the computer's state can be seen gone.
-                        const runs = switch (core.moves.exited(row.state)) {
-                            .ignored => false,
-                            .stopped, .held => true,
-                        };
-                        if (runs and row.helper_gen == e.helper_gen) exit = .{ .computer = e.computer, .gen = e.helper_gen };
-                    } else w.cov.fault(.observation_of_nothing);
+                    if (laws.rowOf(&w.state.computers, e.computer) == null) w.cov.fault(.observation_of_nothing);
+                    // The helper seen gone is the one that runs in the computer, as the world
+                    // knows it from what its drivers launched, whatever the engine holds.
+                    if (w.live.get(ids.raw(e.computer))) |live_gen| {
+                        if (live_gen == e.helper_gen) exit = .{ .computer = e.computer, .gen = e.helper_gen };
+                    }
                 },
                 .port_finished => |ref| if (laws.rowOf(&w.state.ports, ref.port)) |port| {
                     switch (port.state) {
@@ -871,7 +945,10 @@ pub fn World(comptime core_fault: core.Planted) type {
                 .refused => w.fail(.refused_input_never_reaches_the_core, "an observation was refused by validation"),
                 // An exit the engine lost is told again: the helper is gone only once one is taken.
                 .lost => {},
-                .applied => if (exit) |h| try w.dead.append(w.gpa, h),
+                .applied => if (exit) |h| {
+                    try w.dead.append(w.gpa, h);
+                    _ = w.live.remove(ids.raw(h.computer));
+                },
             }
         }
 
@@ -885,7 +962,7 @@ pub fn World(comptime core_fault: core.Planted) type {
                     continue;
                 };
                 if (row.op != null) continue;
-                if (laws.deadHelperGone(w.state, h.computer, h.gen) == null) h.shown_gone = true;
+                if (laws.deadHelperGone(w.state, h.computer) == null) h.shown_gone = true;
             }
         }
 
@@ -904,6 +981,40 @@ pub fn World(comptime core_fault: core.Planted) type {
                 if (!skipped) return i;
             }
             return null;
+        }
+
+        /// An input the engine took for good: what it told of a policy is kept.
+        fn taken(w: *Self, answered: ?PolicyAnswer, applied: @FieldType(Fed, "applied")) !Fed {
+            try w.tellPolicy(answered);
+            return .{ .applied = applied };
+        }
+
+        /// Keeps what a driver said of a computer's policy. A change asked again after a failure
+        /// is not failed yet: only one whose operation ended failed is.
+        fn tellPolicy(w: *Self, told: ?PolicyAnswer) !void {
+            const a = told orelse return;
+            const entry = try w.policies.getOrPut(w.gpa, ids.raw(a.computer));
+            if (!entry.found_existing) entry.value_ptr.* = .init(a.computer);
+            const mark = entry.value_ptr;
+            if (a.whole) {
+                mark.readWhole(a.epoch);
+            } else if (a.ok) {
+                mark.done_max = @max(mark.done_max, a.epoch);
+            } else if (laws.rowOf(&w.state.operations, a.op) == null) {
+                mark.fail(a.epoch);
+            }
+        }
+
+        /// Keeps which helper runs in a computer. A helper seen gone before one launched in its
+        /// place, or before its computer was stopped, has its end told: the one launched since
+        /// is another run's.
+        fn tellHelper(w: *Self, change: HelperChange) !void {
+            if (change.gen) |launched_gen| {
+                try w.live.put(w.gpa, ids.raw(change.computer), launched_gen);
+            } else _ = w.live.remove(ids.raw(change.computer));
+            for (w.dead.items) |*h| {
+                if (h.computer == change.computer) h.shown_gone = true;
+            }
         }
 
         /// Whether operation `op` makes a checkpoint or restores one: not the save of a control
@@ -1272,12 +1383,12 @@ pub fn World(comptime core_fault: core.Planted) type {
                 if (h.shown_gone) continue;
                 // Still held: the operation that holds it is the law of operations' to end.
                 if (laws.rowOf(&w.state.computers, h.computer)) |row| if (row.op != null) continue;
-                if (laws.deadHelperGone(w.state, h.computer, h.gen)) |detail| return w.fail(.dead_helper_never_shown_alive, detail);
+                if (laws.deadHelperGone(w.state, h.computer)) |detail| return w.fail(.dead_helper_never_shown_alive, detail);
             }
             if (w.dead.items.len != 0) w.cov.checked(.dead_helper_never_shown_alive);
             if (laws.checkpointWorkSettled(w.state)) |detail| return w.fail(.checkpoint_work_settles, detail);
             if (checkpoint_work) w.cov.checked(.checkpoint_work_settles);
-            if (laws.policyConverged(w.state)) |detail| return w.fail(.policy_converges, detail);
+            if (laws.policyConverged(w.state, &w.policies)) |detail| return w.fail(.policy_converges, detail);
             if (w.state.computers.len != 0) w.cov.checked(.policy_converges);
             if (laws.signInsCompleted(w.state, &wanted, ring_before)) |detail| return w.fail(.a_fault_free_sign_in_completes, detail);
             if (wanted.len != 0) w.cov.checked(.a_fault_free_sign_in_completes);

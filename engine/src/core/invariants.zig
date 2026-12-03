@@ -815,7 +815,15 @@ fn checkMarks(state: *const State) InvariantError!void {
     for (state.computers.constSlice(), state.computer_marks.constSlice()) |*c, *m| {
         if (c.id != m.id) return error.MarkMismatch;
         if (m.done_max > c.policy_epoch) return error.EpochAhead;
-        if (m.failed_min) |f| if (f == 0 or f > c.policy_epoch) return error.EpochAhead;
+        if (m.whole > c.policy_epoch) return error.EpochAhead;
+        for (m.failed.constSlice(), 0..) |f, i| {
+            if (f <= m.whole or f > c.policy_epoch) return error.EpochAhead;
+            if (i > 0 and m.failed.items[i - 1] >= f) return error.EpochAhead;
+        }
+        if (m.failed_beyond) |b| {
+            if (b.low <= m.whole or b.low > b.high or b.high > c.policy_epoch) return error.EpochAhead;
+            if (m.failed.len > 0 and b.low <= m.failed.items[m.failed.len - 1]) return error.EpochAhead;
+        }
         if (m.helper_exited and c.op == null) return error.ComputerHeldWrongly;
     }
 }
@@ -1263,7 +1271,7 @@ pub fn fixture(state: *State) void {
 
     state.failed_checkpoints.appendAssumeCapacity(ids.make(ids.CheckpointId, 2));
     for ([_]ids.ComputerId{ base, starting, stopped }) |id| {
-        state.computer_marks.appendAssumeCapacity(.{ .id = id, .done_max = 0, .failed_min = null, .helper_exited = false });
+        state.computer_marks.appendAssumeCapacity(.init(id));
     }
     // The secret attached to the base computer, and the one being attached to the stopped one.
     state.holders.appendAssumeCapacity(.{ .secret = github, .computer = base });

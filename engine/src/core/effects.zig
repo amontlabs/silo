@@ -21,8 +21,8 @@ pub const CreateCheckpoint = struct {
 /// `policy_epoch`, which it reads whole from the computer's lease.
 pub const StartComputer = struct { computer: ids.ComputerId, helper_gen: u32, policy_epoch: u64 };
 
-/// How often an effect was asked again, and the awake time before which it is not: a failed one
-/// waits longer at each try, and a try past `limits.retries_max` ends its operation.
+/// How often an effect was asked again, up to `limits.retries_max`, and the awake time before
+/// which it is not: a failed one waits longer at each try, up to `limits.retry_wait_max_ns`.
 pub const Retry = struct {
     tries: u8 = 0,
     /// Null while the effect is out with its driver.

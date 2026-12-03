@@ -94,8 +94,12 @@ fn deadline(state: *const State) ?u64 {
         const due = op.waitingUntil() orelse continue;
         next = if (next) |n| @min(n, due) else due;
     }
+    // A port whose time passed waits for room for its close: an operation's end makes it, and
+    // the deadline after that end asks for the clock again.
+    const room = !state.operations.isFull();
     for (state.ports.constSlice()) |*p| {
         if (!portExpires(p)) continue;
+        if (!room and p.expires_awake_ns <= state.awake_ns) continue;
         next = if (next) |n| @min(n, p.expires_awake_ns) else p.expires_awake_ns;
     }
     const n = next orelse return null;
@@ -313,24 +317,22 @@ fn policyAnswered(ctx: *Ctx, computer: ids.ComputerId, epoch: u64, done: bool) E
     if (done) {
         mark.done_max = @max(mark.done_max, epoch);
     } else {
-        mark.failed_min = if (mark.failed_min) |f| @min(f, epoch) else epoch;
+        mark.fail(epoch);
     }
-    try confirm(ctx, computer, null);
+    try confirm(ctx, computer);
 }
 
 /// Raises `computer`'s confirmed policy number to the highest one applied below which no change
-/// is under way, nor failed since; and to `whole` at least, a policy a helper read whole.
-fn confirm(ctx: *Ctx, computer: ids.ComputerId, whole: ?u64) Error!void {
+/// is under way, nor failed since a helper read its policy whole; and to that one at least.
+fn confirm(ctx: *Ctx, computer: ids.ComputerId) Error!void {
     const state = ctx.state;
-    const mark = markOf(state, computer);
-    var limit: u64 = std.math.maxInt(u64);
-    if (mark.failed_min) |f| limit = f - 1;
+    var pending: ?u64 = null;
     for (state.operations.constSlice()) |*op| {
-        const pending = policyEpoch(op, computer) orelse continue;
-        limit = @min(limit, pending - 1);
+        const epoch = policyEpoch(op, computer) orelse continue;
+        pending = if (pending) |p| @min(p, epoch) else epoch;
     }
     const c = rowOf(&state.computers, computer);
-    const reached = @max(@min(mark.done_max, limit), whole orelse 0);
+    const reached = markOf(state, computer).confirmed(pending);
     if (reached <= c.acked_epoch) return;
     c.acked_epoch = reached;
     try emitEpochs(ctx, c);
@@ -352,12 +354,8 @@ fn policyEpoch(op: *const Operation, computer: ids.ComputerId) ?u64 {
 /// A helper launched with policy `epoch` read the whole of it from the lease: every change up to
 /// it is applied, a failed one among them.
 fn confirmWhole(ctx: *Ctx, computer: ids.ComputerId, epoch: u64) Error!void {
-    const mark = markOf(ctx.state, computer);
-    mark.done_max = @max(mark.done_max, epoch);
-    if (mark.failed_min) |f| if (f <= epoch) {
-        mark.failed_min = null;
-    };
-    try confirm(ctx, computer, epoch);
+    markOf(ctx.state, computer).readWhole(epoch);
+    try confirm(ctx, computer);
 }
 
 /// `computer` holds no value of a secret any more: it stopped, its helper gone with them.
@@ -624,7 +622,7 @@ fn addComputer(ctx: *Ctx, row: *const api.ComputerRow) Error!void {
     std.debug.assert(row.helper_gen == 0 and row.policy_epoch == 0 and row.acked_epoch == 0);
     ctx.state.computers.appendAssumeCapacity(row.*);
     // Both tables have `limits.computers` rows, one per computer.
-    ctx.state.computer_marks.appendAssumeCapacity(.{ .id = row.id, .done_max = 0, .failed_min = null, .helper_exited = false });
+    ctx.state.computer_marks.appendAssumeCapacity(.init(row.id));
     try emit(ctx, .{ .computer_added = .{
         .computer = row.id,
         .name = row.name,
@@ -783,8 +781,9 @@ fn attachSecret(ctx: *Ctx, a: *const api.Attach) Error!api.Reply {
     // Attachments under way count against the table, so their completion always has room.
     if (state.attachments.len + pending.attaches >= limits.secret_attachments or !roomForOperation(ctx)) return refuse(.table_full);
     const epoch = try nextEpoch(ctx, a.computer);
-    // From now on the computer may hold the value: until a detach is confirmed, or it stops.
-    if (holderIndex(state, a.secret, a.computer) == null) state.holders.appendAssumeCapacity(.{ .secret = a.secret, .computer = a.computer });
+    // From now on a helper that runs in the computer may hold the value: until a detach is
+    // confirmed, or it stops. One that does not run is handed it when it starts.
+    if (mayRun(state, a.computer) and holderIndex(state, a.secret, a.computer) == null) state.holders.appendAssumeCapacity(.{ .secret = a.secret, .computer = a.computer });
     const op = try startOperation(ctx, .{ .attach_secret = .{ .change = a.*, .epoch = epoch } });
     return accept(.{ .attachment = .{
         .op = op,
@@ -810,12 +809,23 @@ fn detachSecret(ctx: *Ctx, a: api.Detach) Error!api.Reply {
 }
 
 /// A secret is deleted once every helper that holds it wiped it (`DeleteConverges`). A driver
-/// that fails is asked again: a deletion is never undone.
+/// that fails is asked again: a deletion is never undone. From the call on the secret is
+/// attached nowhere, so no helper launched while it is deleted is handed it.
 fn deleteSecret(ctx: *Ctx, secret: ids.SecretId) Error!api.Reply {
     const state = ctx.state;
     if (state_mod.indexOf(&state.secrets, secret) == null) return refuse(.unknown_secret);
     if (pendingSecret(state, .{ .delete = secret }).conflict) return refuse(.operation_under_way);
     if (!roomForOperation(ctx)) return refuse(.table_full);
+    var a: usize = 0;
+    while (a < state.attachments.len) {
+        const row = state.attachments.items[a];
+        if (row.secret == secret) {
+            state.attachments.orderedRemove(a);
+            try emit(ctx, .{ .secret_detached = .{ .secret = secret, .computer = row.computer } });
+        } else {
+            a += 1;
+        }
+    }
     var holders: api.List(ids.ComputerId, limits.computers) = .{};
     for (state.holders.constSlice()) |*row| {
         // A computer may hold a secret once: holders are unique by secret and computer.
@@ -859,19 +869,6 @@ fn restoreCheckpoint(ctx: *Ctx, a: api.Restore) Error!api.Reply {
     try emit(ctx, .{ .computer_state = .{ .computer = a.computer, .state = .restoring } });
     // The run the restore ends holds nothing for programs inside it any more.
     try endRun(ctx, a.computer);
-    // A computer that ran comes back under a helper of its own: what the one it replaces says
-    // of the computer is no longer heard (`StaleAnswerIgnored`).
-    switch (before) {
-        .running, .paused => {
-            c.helper_gen = checked.add(u32, c.helper_gen, 1) catch |err| switch (err) {
-                error.Overflow => return error.CountersExhausted,
-            };
-            try emitEpochs(ctx, c);
-        },
-        // A restore starts only from a state `observedAndSettled` takes: these leave the helper
-        // as it is.
-        .stopped, .setting_up, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => {},
-    }
     // The restore takes a checkpoint of where the computer is first, and swaps its disk only
     // once that is taken (`PreRestoreSaveHolds`).
     const save: state_mod.Save = .{ .checkpoint = try nextId(ids.CheckpointId, &state.next.checkpoint), .taken = false };
@@ -1179,14 +1176,27 @@ fn driverResult(ctx: *Ctx, r: effects.DriverResult) Error!void {
         };
         // An operation of more than one step goes on with its next effect, in the same row.
         if (try advance(ctx, i, outcome)) return;
-        const op = state.operations.items[i];
-        state.operations.orderedRemove(i);
-        if (op.holds()) |id| rowOf(&state.computers, id).op = null;
         const finished: api.OperationOutcome = switch (r.outcome) {
             .ok => .done,
             .failed => |f| .{ .failed = f.code() },
             .gave_up => .{ .failed = .outcome_unknown },
         };
+        try endOperation(ctx, i, outcome, finished);
+    } else {
+        // A result for an effect no longer under way changes nothing: a driver may answer
+        // twice, or answer an engine that has since started again.
+    }
+}
+
+/// Ends the operation at `index` as `outcome` says, told as `finished`, and starts what follows
+/// from it.
+fn endOperation(ctx: *Ctx, index: usize, outcome: moves.Outcome, finished: api.OperationOutcome) Error!void {
+    const state = ctx.state;
+    {
+        const i = index;
+        const op = state.operations.items[i];
+        state.operations.orderedRemove(i);
+        if (op.holds()) |id| rowOf(&state.computers, id).op = null;
         // A helper that exited while the operation held its computer: the computer is stopped
         // once the operation ends, whatever it would have left.
         if (op.holds()) |id| {
@@ -1196,13 +1206,14 @@ fn driverResult(ctx: *Ctx, r: effects.DriverResult) Error!void {
         }
         const follow_up = try finish(ctx, &op.work, outcome);
         ctx.exited = false;
+        // What a swap kept of the helper it replaced ends with it.
+        if (op.holds()) |id| if (state_mod.indexOf(&state.computer_marks, id)) |m| {
+            state.computer_marks.items[m].replaced_exited = false;
+        };
         try emit(ctx, .{ .operation_finished = .{ .op = op.id, .outcome = finished, .computer = op.computer() } });
         // Started once the operation before it is told finished, so a client never holds more
         // operations than the table does.
         if (follow_up) |work| _ = try startOperation(ctx, work);
-    } else {
-        // A result for an effect no longer under way changes nothing: a driver may answer
-        // twice, or answer an engine that has since started again.
     }
 }
 
@@ -1234,23 +1245,34 @@ fn endExited(ctx: *Ctx, computer: ids.ComputerId) Error!void {
 }
 
 /// The wait before try `tries` of an effect asked again: `limits.retry_first_ns`, doubled at
-/// each try.
+/// each try, and never longer than `limits.retry_wait_max_ns`.
 fn backoff(tries: u8) u64 {
     var wait: u64 = limits.retry_first_ns;
     var i: u8 = 0;
-    while (i < tries) : (i += 1) wait = checked.addClamped(wait, wait);
-    return wait;
+    while (i < tries and wait < limits.retry_wait_max_ns) : (i += 1) wait = checked.addClamped(wait, wait);
+    return @min(wait, limits.retry_wait_max_ns);
+}
+
+/// Whether a helper may run in `computer`, and so must apply a narrowing of its policy. One that
+/// does not run reads the whole policy when it starts.
+fn mayRun(state: *const State, computer: ids.ComputerId) bool {
+    const c = state.computers.items[state_mod.indexOf(&state.computers, computer) orelse return false];
+    return switch (c.state) {
+        .setting_up, .stopped, .dropping => false,
+        .starting, .running, .stopping, .pausing, .paused, .resuming, .restoring, .not_observed => true,
+    };
 }
 
 /// Whether the operation at `index`, whose effect failed or gave up, is asked again: a
-/// narrowing, a deletion, or a bind whose link still waits for it, each up to
+/// narrowing while a helper may run in its computer, and a deletion, until they hold
+/// (`NarrowingNotRolledBack`, `DeleteConverges`); a bind whose link still waits for it, up to
 /// `limits.retries_max` times.
 fn retried(state: *const State, op: *const Operation) bool {
     switch (op.work) {
-        .set_mode => |w| if (!w.narrowing or w.retry.tries >= limits.retries_max) return false,
-        .revoke_host => |*w| if (w.retry.tries >= limits.retries_max) return false,
-        .detach_secret => |w| if (w.retry.tries >= limits.retries_max) return false,
-        .delete_secret => |*w| if (w.retry.tries >= limits.retries_max) return false,
+        .set_mode => |w| if (!w.narrowing or !mayRun(state, w.change.computer)) return false,
+        .revoke_host => |*w| if (!mayRun(state, w.change.computer)) return false,
+        .detach_secret => |w| if (!mayRun(state, w.change.computer)) return false,
+        .delete_secret => {},
         // `RetryBind`: another program may hold the port for a while; it is tried again while the
         // link waits for it, its time has not passed and the run that asked goes on.
         .bind_callback => |*w| {
@@ -1289,6 +1311,28 @@ fn advance(ctx: *Ctx, index: usize, outcome: moves.Outcome) Error!bool {
             .done => {
                 w.save.taken = true;
                 try reachCheckpoint(ctx, w.computer, w.save.checkpoint, .{ .taken = null });
+                // A computer that ran comes back from the swap under a helper of its own: what
+                // the one it replaces says of the computer is no longer heard
+                // (`StaleAnswerIgnored`). Until the swap is asked, the helper it ran under is
+                // still the one heard, so a save that fails leaves it as it was.
+                switch (w.before) {
+                    .running, .paused => {
+                        const c = rowOf(&state.computers, w.computer);
+                        c.helper_gen = checked.add(u32, c.helper_gen, 1) catch |err| switch (err) {
+                            error.Overflow => return error.CountersExhausted,
+                        };
+                        w.helper_gen = c.helper_gen;
+                        // An exit seen so far is of the helper the swap replaces: it counts
+                        // again only if the swap fails.
+                        const mark = markOf(state, w.computer);
+                        mark.replaced_exited = mark.helper_exited;
+                        mark.helper_exited = false;
+                        try emitEpochs(ctx, c);
+                    },
+                    // A restore starts only from a state `observedAndSettled` takes: these leave
+                    // the helper as it is.
+                    .stopped, .setting_up, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => {},
+                }
             },
             .failed, .gave_up => return false,
         } else return false,
@@ -1308,9 +1352,19 @@ fn advance(ctx: *Ctx, index: usize, outcome: moves.Outcome) Error!bool {
                 .done => return false,
                 .failed, .gave_up => if (!retried(state, op)) return false,
             }
+            switch (op.work) {
+                .bind_callback => |*w| switch (outcome) {
+                    .gave_up => w.maybe_bound = true,
+                    .done, .failed => {},
+                },
+                .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => {},
+                .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port => {},
+            }
             const r = checked.present(op.retry());
             r.wait_until = checked.addClamped(state.awake_ns, backoff(r.tries));
-            r.tries += 1;
+            // The count stops at `limits.retries_max`: past it, a bind ends and the wait of any
+            // other is at its longest.
+            if (r.tries < limits.retries_max) r.tries += 1;
             // The row's effect is replaced; it goes out once the clock passes its wait.
             op.effect = try nextId(ids.EffectId, &state.next.effect);
             ctx.out.changed = true;
@@ -1423,12 +1477,12 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
                             .done => try confirmWhole(ctx, w.computer, w.policy_epoch),
                             .failed, .gave_up => {},
                         },
-                        // A computer stopped holds no secret's value any more.
-                        .stop => switch (s) {
-                            .stopped => dropHolders(state, w.computer),
-                            .setting_up, .starting, .running, .stopping, .pausing, .paused, .resuming, .dropping, .restoring, .not_observed => {},
-                        },
-                        .pause, .@"resume", .drop => {},
+                        .stop, .pause, .@"resume", .drop => {},
+                    }
+                    // A computer stopped, or a start that failed, holds no secret's value.
+                    switch (s) {
+                        .stopped => dropHolders(state, w.computer),
+                        .setting_up, .starting, .running, .stopping, .pausing, .paused, .resuming, .dropping, .restoring, .not_observed => {},
                     }
                 },
                 .removed => try removeComputer(ctx, w.computer),
@@ -1443,15 +1497,30 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
                     try setComputerState(ctx, w.computer, landing(ctx, w.before));
                     try reachCheckpoint(ctx, w.computer, w.checkpoint, .gone_back);
                 },
-                .failed => try setComputerState(ctx, w.computer, landing(ctx, w.before)),
+                .failed => {
+                    // A swap that failed did not run: the computer is under the helper it ran
+                    // under before, its exit while the swap was out kept.
+                    if (swapReplaced(&w, outcome)) ctx.exited = markOf(state, w.computer).replaced_exited;
+                    try setComputerState(ctx, w.computer, landing(ctx, w.before));
+                },
                 // A swap that gave up may or may not have run, and a restart may have
                 // followed: where the computer is is not known.
                 .gave_up => try setComputerState(ctx, w.computer, landing(ctx, if (w.save.taken) .not_observed else w.before)),
             }
             try endExited(ctx, w.computer);
             // A computer left running or not observed has, or may have, a helper handed its
-            // secrets.
-            if (showsAHelper(rowOf(&state.computers, w.computer).state)) holdAttached(state, w.computer);
+            // secrets; one left stopped holds none.
+            switch (rowOf(&state.computers, w.computer).state) {
+                .running, .paused, .not_observed => holdAttached(state, w.computer),
+                .stopped => dropHolders(state, w.computer),
+                .setting_up, .starting, .stopping, .pausing, .resuming, .dropping, .restoring => {},
+            }
+            // The helper it ran under is heard again.
+            if (swapReplaced(&w, outcome)) {
+                const c = rowOf(&state.computers, w.computer);
+                c.helper_gen = w.helper_gen - 1;
+                try emitEpochs(ctx, c);
+            }
         },
         .set_mode => |w| switch (outcome) {
             .done => {
@@ -1475,8 +1544,8 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
             },
             .failed, .gave_up => try policyAnswered(ctx, w.change.computer, w.epoch, false),
         },
-        // A narrowing asked again until its tries end: one that failed for good holds the
-        // computer's confirmed number below it until a helper is launched with it.
+        // A narrowing is asked again while a helper may run: one that failed once none runs
+        // holds the computer's confirmed number below it until a helper is launched with it.
         .revoke_host => |*w| try policyAnswered(ctx, w.change.computer, w.epoch, switch (outcome) {
             .done => true,
             .failed, .gave_up => false,
@@ -1505,21 +1574,14 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
                 const index = checked.present(state_mod.indexOf(&state.secrets, w.secret));
                 state.secrets.orderedRemove(index);
                 state.secret_digests.orderedRemove(index);
-                var a: usize = 0;
-                while (a < state.attachments.len) {
-                    if (state.attachments.items[a].secret == w.secret) {
-                        state.attachments.orderedRemove(a);
-                    } else {
-                        a += 1;
-                    }
-                }
+                // Its attachments went with the call (`deleteSecret`).
                 var h: usize = 0;
                 while (h < state.holders.len) {
                     if (state.holders.items[h].secret == w.secret) state.holders.orderedRemove(h) else h += 1;
                 }
                 try emit(ctx, .{ .secret_deleted = .{ .secret = w.secret } });
             },
-            // Its tries ended: the secret stays, and a deletion may be asked again.
+            // A deletion is asked again until it holds (`retried`): no driver's failure ends it.
             .failed, .gave_up => {},
         },
         .create_checkpoint => |*w| {
@@ -1547,7 +1609,7 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
             }
             // Bound or not, no browser is sent: a link still waiting expires with it.
             if (link_index) |i| try resolveLink(ctx, i, .expired);
-            return try portUnwanted(ctx, w.port.port, w.port_finished, outcome);
+            return try portUnwanted(ctx, w.port.port, w.helper_gen, w.port_finished, outcome);
         },
         .open_port => |*w| {
             const c = rowOf(&state.computers, w.port.computer);
@@ -1559,7 +1621,7 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
                 },
                 .failed, .gave_up => {},
             }
-            return try portUnwanted(ctx, w.port.port, w.port_finished, outcome);
+            return try portUnwanted(ctx, w.port.port, w.helper_gen, w.port_finished, outcome);
         },
         .close_port => |w| switch (outcome) {
             .done => try removePort(ctx, w.port),
@@ -1574,10 +1636,12 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
     return null;
 }
 
-/// A port whose opening ended and that is not to stay open: one bound into a computer that
-/// still runs is closed by an operation of its own, and the row of any other goes. A one-shot
-/// port that already forwarded its response is closed by the helper that forwarded it.
-fn portUnwanted(ctx: *Ctx, port: ids.PortId, port_finished: bool, outcome: moves.Outcome) Error!?Work {
+/// A port whose opening ended and that is not to stay open: one bound into the helper of
+/// generation `helper_gen`, while that helper still is, or may be, the computer's, is closed by
+/// an operation of its own, even while a stop or a restore holds the computer, since its helper
+/// may outlive them; the row of any other goes. A one-shot port that already forwarded its
+/// response is closed by the helper that forwarded it.
+fn portUnwanted(ctx: *Ctx, port: ids.PortId, helper_gen: u32, port_finished: bool, outcome: moves.Outcome) Error!?Work {
     const state = ctx.state;
     const row = rowOf(&state.ports, port);
     const bound = switch (outcome) {
@@ -1585,7 +1649,8 @@ fn portUnwanted(ctx: *Ctx, port: ids.PortId, port_finished: bool, outcome: moves
         .failed => false,
     };
     const computer = row.computer;
-    if (bound and !port_finished and moves.listens(rowOf(&state.computers, computer).state)) {
+    const c = rowOf(&state.computers, computer);
+    if (bound and !port_finished and c.helper_gen == helper_gen and mayRun(state, computer)) {
         try setPortState(ctx, port, .closing);
         return .{ .close_port = .{ .port = port, .computer = computer, .port_finished = false } };
     }
@@ -1659,7 +1724,16 @@ fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
             const c = &state.computers.items[index];
             // An older helper's exit says nothing of the one launched since
             // (`StaleAnswerIgnored`).
-            if (e.helper_gen != c.helper_gen) return;
+            if (e.helper_gen != c.helper_gen) {
+                // The helper a restore's swap replaces: its exit counts if the swap fails.
+                if (swapReplaces(state, e.computer, e.helper_gen)) {
+                    const mark = markOf(state, e.computer);
+                    if (mark.replaced_exited) return;
+                    mark.replaced_exited = true;
+                    ctx.out.changed = true;
+                }
+                return;
+            }
             // A checkpoint being taken holds a computer that runs: its end takes the exit in.
             const exit: moves.Exit = switch (moves.exited(c.state)) {
                 .stopped => if (c.op != null) .held else .stopped,
@@ -1681,6 +1755,33 @@ fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
             // The exit of a computer the engine no longer holds changes nothing.
         },
     }
+}
+
+/// Whether `w`, a restore that ended this way, had its swap fail in a computer that ran: the
+/// swap did not run, and the computer is under the helper it ran under before.
+fn swapReplaced(w: *const state_mod.Restoring, outcome: moves.Outcome) bool {
+    if (!w.save.taken) return false;
+    switch (outcome) {
+        .failed => {},
+        .done, .gave_up => return false,
+    }
+    return switch (w.before) {
+        .running, .paused => true,
+        .stopped, .setting_up, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => false,
+    };
+}
+
+/// Whether a restore's swap of `computer` is out, replacing its helper of generation `gen`.
+fn swapReplaces(state: *const State, computer: ids.ComputerId, gen: u32) bool {
+    for (state.operations.constSlice()) |*op| switch (op.work) {
+        .restore => |w| if (w.computer == computer and w.save.taken) switch (w.before) {
+            .running, .paused => return w.helper_gen == gen + 1,
+            .stopped, .setting_up, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => return false,
+        },
+        .setup, .fork, .control, .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret => {},
+        .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+    };
+    return false;
 }
 
 fn oldestLinkOf(state: *const State, computer: ids.ComputerId) ?usize {
@@ -1735,13 +1836,39 @@ fn clock(ctx: *Ctx, c: input.Clock) Error!void {
     }
     // Effects whose wait passed go out again, and open one-shot ports whose time passed close
     // (`PortTTL`), up to what one input puts out; the deadline asks again for the rest.
-    for (state.operations.slice()) |*op| {
+    var o: usize = 0;
+    while (o < state.operations.len) {
         if (ctx.out.effects.isFull()) break;
-        const wait = op.waitingUntil() orelse continue;
-        if (wait > state.awake_ns) continue;
+        const op = &state.operations.items[o];
+        const wait = op.waitingUntil() orelse {
+            o += 1;
+            continue;
+        };
+        if (wait > state.awake_ns) {
+            o += 1;
+            continue;
+        }
+        // A bind whose link is no longer wanted is not asked again: it ends, its port closed
+        // where its last try may have bound it.
+        const unwanted: ?moves.Outcome = switch (op.work) {
+            .bind_callback => |*w| if (bindStillWanted(state, w)) null else if (w.maybe_bound) .gave_up else .failed,
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => null,
+            .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port => null,
+        };
+        if (unwanted) |outcome| {
+            // It ends as its last try did: failed, or not known to have bound its port.
+            const finished: api.OperationOutcome = switch (outcome) {
+                .gave_up => .{ .failed = .outcome_unknown },
+                .done, .failed => .{ .failed = .driver_failed },
+            };
+            try endOperation(ctx, o, outcome, finished);
+            ctx.out.changed = true;
+            continue;
+        }
         checked.present(op.retry()).wait_until = null;
         ctx.out.effects.appendAssumeCapacity(op.effectRow());
         ctx.out.changed = true;
+        o += 1;
     }
     var p: usize = 0;
     while (p < state.ports.len and roomForOperation(ctx)) : (p += 1) {

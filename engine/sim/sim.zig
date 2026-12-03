@@ -211,9 +211,13 @@ fn printViolation(what: []const u8, seed: u64, v: world.Violation) void {
     std.debug.print("{s}: seed {d}, step {d}: {s}: {s}\n", .{ what, seed, v.step, @tagName(v.law), v.detail });
 }
 
-/// The seeds and steps of the fixed run. Enough for every bucket the gate tracks.
+/// The seeds and steps of the fixed run. Enough for every bucket the gate tracks: the tiny
+/// limits keep fewer operations under way, so a run of them takes longer to meet each bucket.
 const fixed_seeds = 12;
-const fixed_steps = 9000;
+const fixed_steps = switch (api.limits_profile) {
+    .tiny => 12000,
+    .prod => 9000,
+};
 
 test "fixed seeds: every law holds, and every bucket the gate tracks is met" {
     var sim = try Sim(.none).init(testing.allocator, .{});
