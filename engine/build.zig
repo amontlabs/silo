@@ -62,6 +62,11 @@ const modules = [_]Mod{
     // the journal's observer fed to the matcher, and the write hook over the delta store. It
     // links no C of its own: the boundary's comes with its module.
     .{ .name = "helper_adapters", .root = "src/helper/adapters/adapters.zig", .imports = &.{ "decoders", "boundary", "helper_daemon", "matcher", "storage", "io" }, .step = "test-helper-adapters", .about = "The helper's adapters: decoders for the boundary, report rings and the observer into the matcher, and the write hook over the delta store" },
+    // `silo-helper`'s runs: the prep boot, a computer's managed helper, the control socket served
+    // to every connection, and the process's own path, libkrun, signals and pty.
+    .{ .name = "helper_runner", .root = "src/helper/runner.zig", .imports = &.{ "io", "helper_daemon", "helper_adapters", "boundary", "decoders", "storage", "matcher", "signin" }, .step = "test-helper-runner", .about = "silo-helper's runs: the prep boot, the managed helper against a stand-in libkrun, its control socket, boundary, storage and gvproxy" },
+    // `silo-helper`, the helper's program: its command line and its three ways of running.
+    .{ .name = "main_helper", .root = "src/main_helper.zig", .imports = &.{ "io", "helper_daemon", "helper_runner" }, .step = "test-main-helper", .about = "silo-helper's command line: the guard, the prep boot and run" },
     .{ .name = "storage_sim", .root = "sim/storage_sim.zig", .imports = &.{"storage"}, .step = "test-storage-sim", .about = "The storage's simulator's fixed seeds and planted faults" },
     .{ .name = "loop_sim", .root = "sim/loop_sim.zig", .imports = &.{ "engine", "io", "recorder", "receipts", "loop" }, .step = "test-loop-sim", .about = "The loop's simulator's fixed seeds and planted faults" },
     .{ .name = "helper_sim", .root = "sim/helper_sim.zig", .imports = &.{"helper_daemon"}, .step = "test-helper-sim", .about = "The helper world's simulator: fixed seeds, every action fired, every planted fault caught" },
@@ -139,6 +144,12 @@ pub fn build(b: *std.Build) void {
     const gvguard = b.addOptions();
     gvguard.addOptionPath("path", gvguard_exe.getEmittedBin());
     moduleOf(made, "helper_daemon").addOptions("gvguard", gvguard);
+
+    // The runner's tests start gvproxy under `gvguard` too. Its options hold the path under a
+    // name of their own: two modules of one file would not build.
+    const runner_guard = b.addOptions();
+    runner_guard.addOptionPath("gvguard_path", gvguard_exe.getEmittedBin());
+    moduleOf(made, "helper_runner").addOptions("runner_guard", runner_guard);
 
     // `silo`, the command, and its path for the suite that runs it as a program.
     const silo_exe = b.addExecutable(.{ .name = "silo", .root_module = moduleOf(made, "command") });
@@ -243,6 +254,10 @@ pub fn build(b: *std.Build) void {
     // `silo-engine`, the engine's program.
     const engine_exe = b.addExecutable(.{ .name = "silo-engine", .root_module = moduleOf(made, "main_engine") });
     b.installArtifact(engine_exe);
+
+    // `silo-helper`, the helper of a computer, and gvproxy's guard as `--gvproxy-guard`.
+    const helper_exe = b.addExecutable(.{ .name = "silo-helper", .root_module = moduleOf(made, "main_helper") });
+    b.installArtifact(helper_exe);
 
     // `silo`, the command.
     b.installArtifact(silo_exe);

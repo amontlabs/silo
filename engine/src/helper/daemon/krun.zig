@@ -272,6 +272,14 @@ fn str(s: []const u8) KrunStr {
     return .{ .data = s.ptr, .len = s.len };
 }
 
+/// A string libkrun reads as absent when empty: a null `data`. An empty string with a pointer is
+/// a path of its own, `""`, which libkrun tries to open (the initrd: "can't read initramfs
+/// metadata").
+fn optStr(s: []const u8) KrunStr {
+    if (s.len == 0) return .{ .data = null, .len = 0 };
+    return str(s);
+}
+
 // The library.
 
 pub const Lib = struct {
@@ -660,7 +668,7 @@ pub const Vm = struct {
         }
 
         var payload: KrunPayload = try lib.checkHandle(
-            s.krun_payload_load_external(str(cfg.kernel_path), kernel_format_raw, str(cfg.initrd_path), str(cfg.cmdline), &err),
+            s.krun_payload_load_external(str(cfg.kernel_path), kernel_format_raw, optStr(cfg.initrd_path), str(cfg.cmdline), &err),
             &err,
             "krun_payload_load_external",
             diag,
@@ -850,6 +858,9 @@ const Mock = struct {
     var kernel_format: u32 = 99;
     var cmdline: [128]u8 = undefined;
     var cmdline_len: usize = 0;
+    /// Whether the initrd was given as absent, a null pointer, rather than as a path.
+    var initrd_absent: bool = false;
+    var initrd_len: usize = 0;
     var vcpus: u8 = 0;
     var ram_mib: u32 = 0;
     var ring_bytes: usize = 0;
@@ -884,6 +895,8 @@ const Mock = struct {
         net_flags = 0;
         kernel_format = 99;
         cmdline_len = 0;
+        initrd_absent = false;
+        initrd_len = 0;
         vcpus = 0;
         ram_mib = 0;
         ring_bytes = 0;
@@ -1065,7 +1078,8 @@ const Mock = struct {
     }
     fn payload_external(kernel: KrunStr, format: u32, initrd: KrunStr, cmd: KrunStr, err_out: *KrunError) callconv(.c) KrunPayload {
         _ = kernel;
-        _ = initrd;
+        initrd_absent = initrd.data == null;
+        initrd_len = initrd.len;
         kernel_format = format;
         cmdline_len = @min(cmd.len, cmdline.len);
         if (cmd.data) |p| @memcpy(cmdline[0..cmdline_len], p[0..cmdline_len]);
@@ -1373,6 +1387,9 @@ test "a machine with every device builds, runs until its event loop fails, and f
     try testing.expectEqual(4096, Mock.ram_mib);
     try testing.expectEqual(kernel_format_raw, Mock.kernel_format);
     try testing.expectEqualStrings(default_cmdline, Mock.cmdline[0..Mock.cmdline_len]);
+    // No initrd is an absent string, never the path "".
+    try testing.expect(Mock.initrd_absent);
+    try testing.expectEqual(0, Mock.initrd_len);
     try testing.expectEqual(2, Mock.disks);
     try testing.expectEqual([2]bool{ false, true }, Mock.read_only[0..2].*);
     try testing.expectEqual([2]u32{ sync_mode_full, sync_mode_none }, Mock.sync_modes[0..2].*);
