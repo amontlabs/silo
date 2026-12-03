@@ -18,6 +18,7 @@
 //! - `console`: the reader of the console, escaped and budgeted;
 //! - `signin`: a sign-in's one-shot callback port;
 //! - `secrets`: the secret values the helper holds;
+//! - `control`: the engine's line to the helper, and SSH's way in;
 //! - `Helper`, here: a helper's lifecycle, rules 2 and 3.
 //!
 //! A helper's lifecycle:
@@ -46,6 +47,7 @@ pub const ring_drain = @import("ring_drain.zig");
 pub const console = @import("console.zig");
 pub const signin = @import("signin.zig");
 pub const secrets = @import("secrets.zig");
+pub const control = @import("control.zig");
 
 const sys = io.sys;
 const Lease = lease.Lease;
@@ -208,6 +210,7 @@ test {
     _ = console;
     _ = signin;
     _ = secrets;
+    _ = control;
 }
 
 const testing = std.testing;

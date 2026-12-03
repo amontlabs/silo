@@ -218,11 +218,20 @@ pub const ArgvError = error{
     DnsUpstreamMissing,
 };
 
+/// `v` in decimal: a u32 has at most 10 digits, which the buffer always holds.
 fn decimal(buf: *[10:0]u8, v: u32) [*:0]const u8 {
-    // A u32 has at most 10 digits: the buffer always holds it.
-    const text = std.fmt.bufPrint(buf, "{d}", .{v}) catch unreachable;
-    buf[text.len] = 0;
-    return buf[0..text.len :0].ptr;
+    var digits: [10]u8 = undefined;
+    var n: usize = 0;
+    var rest = v;
+    while (true) {
+        digits[n] = '0' + @as(u8, @intCast(rest % 10));
+        n += 1;
+        rest /= 10;
+        if (rest == 0) break;
+    }
+    for (0..n) |i| buf[i] = digits[n - 1 - i];
+    buf[n] = 0;
+    return buf[0..n :0].ptr;
 }
 
 /// The arguments gvproxy runs with for `policy`: `-closed` for a closed computer, `-sealed`
@@ -818,6 +827,9 @@ test "a budget is the single computer's, divided among the computers, never belo
     try testing.expectEqual(@as(u32, 21), three.max_pings);
     try testing.expectEqual(@as(u32, 42), three.max_dns_lookups);
     try testing.expectEqual(@as(u32, 1), three.handoff_large_buffers);
+    var text: BudgetText = .{};
+    try testing.expectEqualStrings("4294967295", std.mem.span(decimal(&text.udp, std.math.maxInt(u32))));
+    try testing.expectEqualStrings("0", std.mem.span(decimal(&text.udp, 0)));
     const many = Budget.forComputers(std.math.maxInt(u32));
     try testing.expectEqual(Budget{ .max_udp_flows = 1, .max_pings = 1, .max_dns_lookups = 1, .max_tcp_relays = 1, .handoff_large_buffers = 1 }, many);
     // The shares of n computers never exceed the single budget, and never reach 0.
