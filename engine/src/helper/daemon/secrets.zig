@@ -55,9 +55,12 @@ pub fn Vault(comptime cap: usize) type {
             return s.value[0..s.len];
         }
 
-        pub fn holds(v: *Self, ref: u64) bool {
+        pub fn holds(v: *const Self, ref: u64) bool {
             if (ref == 0) return false;
-            return v.find(ref) != null;
+            for (&v.slots) |*s| {
+                if (s.ref == ref) return true;
+            }
+            return false;
         }
 
         /// Wipes every value `l` no longer attaches; returns how many.

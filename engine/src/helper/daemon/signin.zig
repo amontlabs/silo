@@ -9,6 +9,8 @@
 //!   a favicon, a probe, a wrong path or a wrong `state` gets 404 and takes nothing.
 //! - **AtomicTake.** The port is taken once: of two requests accepted together, one is forwarded.
 //! - **StopCloses, RestoreCloses.** A stop, a restore or the port's time passing closes it.
+//! - **BindOnce, RetryBind.** A link's port is bound at most once: an ask repeated after its port
+//!   was taken or closed binds nothing, while one repeated after a failed bind tries again.
 
 const std = @import("std");
 
@@ -69,6 +71,33 @@ pub const Port = struct {
     }
 };
 
+/// What the helper does with an ask to open the port of the link of `effect`.
+pub const Ask = enum {
+    /// Bind the port: the first ask of this link, or one after a bind that failed.
+    bind,
+    /// Say again that the port listens: the ask was repeated while it does.
+    ack,
+    /// Nothing: an older link's ask, or this link's port was bound already and is gone.
+    ignore,
+};
+
+/// The asks a helper had: the newest link asked, and the newest whose port was bound.
+pub const Asks = struct {
+    asked: u64 = 0,
+    bound: u64 = 0,
+
+    pub fn on(a: *Asks, effect: u64, listening: bool) Ask {
+        if (effect < a.asked) return .ignore;
+        a.asked = effect;
+        if (effect != a.bound) return .bind;
+        return if (listening) .ack else .ignore;
+    }
+
+    pub fn didBind(a: *Asks, effect: u64) void {
+        a.bound = effect;
+    }
+};
+
 const testing = std.testing;
 
 fn port() Port {
@@ -108,4 +137,17 @@ test "the callback is forwarded once, into the run that asked, and nothing else 
     _ = q.bound(true, true);
     q.close();
     try testing.expect(q.request("/callback", &state) == .not_found);
+}
+
+test "a link's port is bound once, and a failed bind is tried again" {
+    var a: Asks = .{};
+    try testing.expect(a.on(5, false) == .bind);
+    // The bind failed: the engine's resend tries again.
+    try testing.expect(a.on(5, false) == .bind);
+    a.didBind(5);
+    try testing.expect(a.on(5, true) == .ack);
+    // Taken or closed: a resend binds nothing.
+    try testing.expect(a.on(5, false) == .ignore);
+    try testing.expect(a.on(4, false) == .ignore);
+    try testing.expect(a.on(6, false) == .bind);
 }

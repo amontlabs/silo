@@ -175,7 +175,7 @@ zig_engine() {
   # source check (which also checks every test the tree holds runs), every test with the limits
   # of a release and with the tiny ones, the C interface built for debugging (whose frames are
   # the largest, and must fit the stack of a thread an app starts), then the simulators of the
-  # core, at both limits, of its loop, and of the report-to-fact matcher.
+  # core, at both limits, of its loop, of the report-to-fact matcher, and of the helper's world.
   zig_tests_selfcheck || return 1
   (
     cd "$ENGINE" &&
@@ -189,7 +189,8 @@ zig_engine() {
       "$zig" build sim-tiny &&
       "$zig" build loop-sim &&
       "$zig" build matcher-sim &&
-      "$zig" build storage-sim
+      "$zig" build storage-sim &&
+      "$zig" build helper-sim
   )
 }
 
