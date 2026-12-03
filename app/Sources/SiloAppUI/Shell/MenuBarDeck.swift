@@ -253,15 +253,12 @@ private struct DeckComputerRow: View {
                         action("play", .start(computer: id))
                     case .running:
                         action("pause", .pause(computer: id))
-                        action("stop", .stop(computer: id))
                     case .paused:
                         action("play", .resume(computer: id))
-                        action("stop", .stop(computer: id))
-                    case .notObserved:
-                        action("stop", .stop(computer: id))
-                    case .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring:
+                    case .notObserved, .settingUp, .starting, .stopping, .pausing, .resuming, .dropping, .restoring:
                         EmptyView()
                     }
+                    if computer.state.canStop { action("stop", .stop(computer: id)) }
                 }
                 IconButton(symbol: "macwindow", title: "Open in window", compact: true) { open() }
             }

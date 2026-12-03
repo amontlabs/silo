@@ -146,7 +146,7 @@ struct DestructiveConfirmation: Equatable, Identifiable {
               let row = store.projection?.computer(computer), !store.computerIsHeld(computer)
         else { return false }
         switch kind {
-        case .stop: return row.state == .running || row.state == .paused
+        case .stop: return row.state.canStop
         default: return true
         }
     }

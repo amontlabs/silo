@@ -446,7 +446,7 @@ private struct ComputerActionsButton: View {
                 WorkspacePopoverHeader(computer.name)
                 lifecycleRow("Start", symbol: "play.fill", enabled: computer.state == .stopped, action: .start(computer: computer.id))
                 // Stop ends what runs in the computer: it asks first.
-                lifecycleRow("Stop…", symbol: "stop.fill", enabled: [.running, .paused].contains(computer.state), action: .stop(computer: computer.id)) {
+                lifecycleRow("Stop…", symbol: "stop.fill", enabled: computer.state.canStop, action: .stop(computer: computer.id)) {
                     ask(.stop)
                 }
                 lifecycleRow("Pause", symbol: "pause.fill", enabled: computer.state == .running, action: .pause(computer: computer.id))

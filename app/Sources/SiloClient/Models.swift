@@ -35,6 +35,18 @@ public enum ComputerState: String, Codable, Sendable, CaseIterable {
     case notObserved = "not_observed"
 }
 
+extension ComputerState {
+    /// Whether a stop may be asked of a computer in this state: one that runs or is paused, and
+    /// one the engine lost sight of, which a stop brings back to a state it knows. Every place
+    /// that offers Stop asks this.
+    public var canStop: Bool {
+        switch self {
+        case .running, .paused, .notObserved: true
+        case .settingUp, .stopped, .starting, .stopping, .pausing, .resuming, .dropping, .restoring: false
+        }
+    }
+}
+
 public enum PortKind: String, Codable, Sendable, CaseIterable {
     case oneshotCallback = "oneshot_callback"
     case forward
@@ -400,7 +412,7 @@ public enum ExportOutput: Hashable, Sendable {
     case written(path: String)
 
     /// Reads the answer of an export. Without a destination the answer is the export's own
-    /// text; with one it is `{"v":2,"kind":"written","data":"<path>"}`.
+    /// text; with one it is `{"v":3,"kind":"written","data":"<path>"}`.
     static func decode(_ data: Data, wroteToPath: Bool) throws(SiloError) -> ExportOutput {
         if !wroteToPath {
             guard let text = String(data: data, encoding: .utf8) else {
