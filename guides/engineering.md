@@ -28,14 +28,15 @@ Derive something new only when neither settles it.
 ## Protocol models before code
 
 Permanent checks of the engine are written in Zig and run the real code. Nothing in a second
-language is maintained beside the code (`protocol-model-before-code`). Before writing code for a
-concurrent or multi-actor protocol, however, an agent writes a small throwaway TLA+ model and
-checks it with `tools/tla/tlc` on a trial branch (`trial/<id>`), then deletes the branch once its
-findings are in the entry's notes.
+language is maintained beside `engine/` or run in CI (`protocol-model-before-code-v2`). Before
+writing code for a concurrent or multi-actor protocol, however, an agent writes a small TLA+ model
+and checks it with `tools/tla/tlc`. Once it passes, the passing `.tla` and `.cfg` files go into a
+dated folder under `research/` as dated evidence (never under `engine/`, never edited after their
+date to track later code), and any scratch files or trial branch (`trial/<id>`) are discarded.
 
 ### When it is mandatory (four binary triggers)
 
-Run a throwaway TLA+ trial before starting the first build worker if **any** of these four holds:
+Run an upfront TLA+ trial before starting the first build worker if **any** of these four holds:
 
 1. **Cross-process or cross-machine protocol.** Two or more processes or machines exchange
    messages and can crash, restart or lag on their own (for example, engine and helper, helper
@@ -90,19 +91,25 @@ run never counts. A trial counts only when every item below holds:
    passed. Then plant a fault on the fault-free path, so that the operation succeeds only after a
    fault, or fails with none, and confirm TLC catches it.
 
-### Handoff before deleting the trial branch
+### Handoff before writing code
 
-Write a `## Protocol model` section in the entry's notes before deleting the trial branch:
+Commit the passing `.tla` and `.cfg` files in a dated folder under `research/` (either the dated
+study folder or `research/<YYYY-MM-DD>-<id>-tla/`, with no TLC state dumps or scratch drafts).
+They are frozen dated evidence and are never edited after their date to track later code. When a
+protocol later changes, start a new dated folder under `research/` and re-check every assumption
+copied from an earlier model against the current plan and code.
 
-- date, machine, distinct states explored, graph depth, zero dead actions confirmed and the
-  planted faults TLC caught;
+Write a `## Protocol model` section in the entry's notes before starting the first build worker:
+
+- the `research/` folder path of the passing `.tla` and `.cfg` files, date, machine, distinct
+  states explored, graph depth, zero dead actions confirmed and the planted faults TLC caught;
 - every counterexample TLC found during design and how the protocol changed to fix it;
 - a mapping table with one row per TLA+ safety invariant, temporal liveness property and
   crash/fault transition naming the Zig check (`moves.zig`, `invariants.zig`, `laws.zig`,
   `explore.zig` or `loop_sim.zig`) that will enforce it in code.
 
-Then delete the trial branch and worktree. Never commit `.tla` or `.cfg` files to `engine/` or to
-any merged branch.
+Discard scratch files and delete any `trial/<id>` branch and worktree. Never commit `.tla` or
+`.cfg` files under `engine/`, and never run TLC in CI.
 
 ## Concepts
 

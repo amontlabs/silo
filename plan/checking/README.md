@@ -14,7 +14,7 @@ To show that what Silo promises always holds (`properties-are-checked`).
   idle memory is written before their code (`speed-budgets`) and measured in a way a laptop cannot fool
   (`how-speed-is-measured`). Where the time goes is said in `core-is-not-the-slow-part`.
 - The ways of checking Silo uses, and where, are settled in `model-of-access-first`, `model-tool`,
-  `four-ways-to-check`, `core-and-its-loop-simulated` and `protocol-model-before-code`.
+  `four-ways-to-check`, `core-and-its-loop-simulated` and `protocol-model-before-code-v2`.
 
 ## One example
 

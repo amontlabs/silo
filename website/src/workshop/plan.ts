@@ -279,7 +279,8 @@ export const DECISION_META: Readonly<Record<string, { head: string; sum: string;
 
   'engine-language': { head: 'Zig engine core', sum: 'Deterministic memory, compile-time exhaustiveness, C ABI', featured: 'decided' },
   'engine-shape': { head: 'Pure core + effect drivers', sum: 'Core decides transitions and touches zero I/O', featured: 'decided' },
-  'protocol-model-before-code': { head: 'Throwaway TLA+ before code', sum: 'TLC check on concurrent protocols; permanent checks in Zig', featured: 'decided' },
+  'protocol-model-before-code': { head: 'Throwaway TLA+ before code', sum: 'TLC check on concurrent protocols; permanent checks in Zig' },
+  'protocol-model-before-code-v2': { head: 'Upfront TLA+ archived in research', sum: 'TLC check before code, specs kept under research/; permanent checks in Zig', featured: 'decided' },
   'file-changes-from-outside': { head: 'Outside file diffs', sum: 'Compare virtual disks between checkpoints from outside', featured: 'decided' },
   'record-queried-with-ordinary-tools': { head: 'JSON-lines record export', sum: 'Read-only JSONL stream via silo for grep, jq, and SIEMs', featured: 'decided' },
   'security-framing': { head: 'Hostile-agent threat model', sum: 'Assume prompt injection inside; zero prompts, hard outside limits', featured: 'decided' },

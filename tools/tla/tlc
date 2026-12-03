@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs TLA+'s TLC model checker for throwaway upfront protocol trials (`protocol-model-before-code`).
+# Runs TLA+'s TLC model checker for upfront protocol trials (`protocol-model-before-code-v2`).
 #
 #   tools/tla/tlc [tlc-options...] SPEC.tla
 #   tools/tla/tlc --allow-dead-actions [tlc-options...] SPEC.tla

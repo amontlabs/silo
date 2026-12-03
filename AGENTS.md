@@ -13,7 +13,7 @@ of the features built so far.
 | `app/` | `Silo.app`, the Mac app, with the scripts that build it and start it with tracing on | [`app/README.md`](app/README.md), to build, test, trace or drive the Mac app |
 | `website/` | The home page and the Workshop, which shows the plan live. What Silo is belongs on the home page, not in the Workshop. GitHub is the Workshop's storage: issues of this repository, no database of ours and no separate backups. Agents post as a bot, not under the owner's name | [`website/README.md`](website/README.md), to work on the site |
 | `research/` | Dated reports and prototypes by agents, the evidence the plan's notes cite. Not product, and never the authority over the plan: where a report and the plan differ, the plan holds. `research/mac-test-kit/` is the kit a Mac runs to settle what only a Mac can answer | [`research/README.md`](research/README.md), only for the report a note cites, or to run the Mac kit |
-| `tools/` | `tools/plan/bin/plan`, written `plan` everywhere, reads the plan and writes the owner's verdicts. `tools/workshop/bin/workshop` holds what talks to GitHub for the Workshop. `tools/tla/tlc` runs TLC on throwaway upfront TLA+ protocol trials. `tools/ci/check.sh` is the whole check: the merge gate and CI both run it | |
+| `tools/` | `tools/plan/bin/plan`, written `plan` everywhere, reads the plan and writes the owner's verdicts. `tools/workshop/bin/workshop` holds what talks to GitHub for the Workshop. `tools/tla/tlc` runs TLC on upfront TLA+ protocol trials (passing `.tla`/`.cfg` files kept as dated evidence under `research/`). `tools/ci/check.sh` is the whole check: the merge gate and CI both run it | |
 
 | Guide | Read it |
 |---|---|
