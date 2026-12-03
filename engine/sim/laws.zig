@@ -819,7 +819,18 @@ fn sameOperation(t: *const Transition, was: *const Operation, now: *const Operat
 fn endedOnTick(t: *const Transition, id: ids.OperationId) ?*const Operation {
     switch (t.input.*) {
         .clock => {},
-        .register, .request, .driver, .observation => return null,
+        // A close waiting to be asked again ends with the stop or the swap that held its
+        // computer, once its helper is no longer the computer's.
+        .driver => {
+            const held = (endedOperation(t) orelse return null).holds() orelse return null;
+            const was = rowOf(&t.before.operations, id) orelse return null;
+            if (was.waitingUntil() == null) return null;
+            return switch (was.work) {
+                .close_port => |w| if (w.computer != held) null else if (rowOf(&t.after.computers, w.computer)) |c| (if (c.helper_gen == w.helper_gen and mayRun(c.state)) null else was) else was,
+                else => null,
+            };
+        },
+        .register, .request, .observation => return null,
     }
     const was = rowOf(&t.before.operations, id) orelse return null;
     const wait = was.waitingUntil() orelse return null;
@@ -830,6 +841,31 @@ fn endedOnTick(t: *const Transition, id: ids.OperationId) ?*const Operation {
         .close_port => |w| if (rowOf(&t.after.computers, w.computer)) |c| (if (c.helper_gen == w.helper_gen and mayRun(c.state)) null else was) else was,
         else => null,
     };
+}
+
+/// Whether `was`, under way before the input, is a close the change ends with the operation that
+/// held its computer: it waits to be asked again, and its helper is no longer the computer's
+/// once the change is made.
+fn retired(t: *const Transition, c: *const Change, was: *const Operation) bool {
+    const computer = c.retires orelse return false;
+    const w = switch (was.work) {
+        .close_port => |w| w,
+        else => return false,
+    };
+    if (w.computer != computer or was.waitingUntil() == null) return false;
+    const row = rowOf(&t.before.computers, computer) orelse return false;
+    const state = c.state orelse row.state;
+    const gen = c.helper_gen orelse row.helper_gen;
+    return !(gen == w.helper_gen and mayRun(state));
+}
+
+/// The close the port `port` of the state before is ended by, when `c` retires it.
+fn retiredPort(t: *const Transition, c: *const Change, port: ids.PortId) bool {
+    for (t.before.operations.constSlice()) |*was| switch (was.work) {
+        .close_port => |w| if (w.port == port and retired(t, c, was)) return true,
+        else => {},
+    };
+    return false;
 }
 
 /// Whether the browser may still be sent to a bind's link in `state`, as the core reads it on a
@@ -2542,6 +2578,9 @@ const Change = struct {
     detached: ?api.Detach = null,
     /// A secret being deleted: attached nowhere from the call on, each attachment told gone.
     unattached: ?ids.SecretId = null,
+    /// The computer a holding operation that ended held: its closes waiting to be asked again
+    /// whose helper is no longer its own end with it (`retired`).
+    retires: ?ids.ComputerId = null,
     secret_deleted: ?ids.SecretId = null,
     /// A port that is added, being opened.
     port_added: ?api.PortRow = null,
@@ -2969,6 +3008,7 @@ fn portsAre(t: *const Transition, c: *const Change) bool {
             }
         }
         if (portEnds(c, was)) continue;
+        if (retiredPort(t, c, was.id)) continue;
         if (j == after.len) return false;
         var want = was.*;
         if (c.port_state) |changed| {
@@ -2998,6 +3038,7 @@ fn operationsAre(t: *const Transition, c: *const Change) bool {
                 continue;
             }
         }
+        if (retired(t, c, was)) continue;
         var want = was.*;
         if (c.went_on) |next| {
             if (next.id == was.id) want = next;
@@ -3123,6 +3164,13 @@ fn tells(t: *const Transition, c: *const Change) bool {
     } });
     if (c.started == null) {
         if (c.ended) |ended| told.next(.{ .operation_finished = ended });
+    }
+    // The closes it retires end after it, each its port closed first.
+    for (t.before.operations.constSlice()) |*was| {
+        if (!retired(t, c, was)) continue;
+        const w = was.work.close_port;
+        told.next(.{ .port_closed = .{ .port = w.port, .computer = w.computer } });
+        told.next(.{ .operation_finished = .{ .op = was.id, .outcome = .{ .failed = .driver_failed }, .computer = w.computer } });
     }
     return told.as_told and told.events.next() == null;
 }
@@ -3502,6 +3550,9 @@ fn endsAs(before: *const Before, op: *const Operation, outcome: core.effects.Dri
         return c;
     }
     var c: Change = .{ .ended = .{ .op = op.id, .outcome = endedAs(op, result), .computer = op.computer() } };
+    // The closes of its computer waiting to be asked again whose helper the end leaves behind
+    // end with it.
+    c.retires = op.holds();
     // A helper that exited while the operation held its computer: stopped once it ends, when it
     // would be shown with a helper.
     const exited = exitedAtEnd(before, op, moved);

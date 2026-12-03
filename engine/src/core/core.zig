@@ -1228,6 +1228,29 @@ fn endOperation(ctx: *Ctx, index: usize, outcome: moves.Outcome, finished: api.O
         // Started once the operation before it is told finished, so a client never holds more
         // operations than the table does.
         if (follow_up) |work| _ = try startOperation(ctx, work);
+        if (op.holds()) |id| if (state_mod.indexOf(&state.computers, id) != null) try retireCloses(ctx, id);
+    }
+}
+
+/// Ends at once every close of `computer`'s ports waiting to be asked again whose helper is no
+/// longer the computer's, once the stop or the swap that held it ran: the port went with that
+/// helper, and its row and operation would only hold up what is asked next. A close out with
+/// its driver ends when the driver answers.
+fn retireCloses(ctx: *Ctx, computer: ids.ComputerId) Error!void {
+    const state = ctx.state;
+    var i: usize = 0;
+    while (i < state.operations.len) {
+        const op = &state.operations.items[i];
+        const gone = switch (op.work) {
+            .close_port => |*w| w.computer == computer and op.waitingUntil() != null and !helperMayHold(state, computer, w.helper_gen),
+            .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => false,
+            .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port => false,
+        };
+        if (gone) {
+            try endOperation(ctx, i, .failed, .{ .failed = .driver_failed });
+        } else {
+            i += 1;
+        }
     }
 }
 

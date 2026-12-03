@@ -2190,10 +2190,58 @@ test "a close asked again while a stop or a swap held the computer ends once tha
         try h.finish(closeOut(&h) orelse return error.TestUnexpectedResult, .{ .failed = .failed });
         // The close waits to be asked again; the stop or the swap runs meanwhile.
         try h.finish(holding, .ok);
-        try tickToDeadline(&h);
+        // Nothing waits for the clock any more; a tick sends no close all the same.
+        try h.run(.{ .clock = .{ .awake_ns = h.state.awake_ns + core.limits.retry_wait_max_ns } });
         try testing.expect(closeOut(&h) == null);
         try testing.expectEqual(@as(u16, 0), h.state.ports.len);
         try testing.expectEqual(@as(u16, 0), h.state.operations.len);
+        try h.follow();
+    }
+}
+
+test "a close asked again while a stop or a swap held the computer ends with that stop or swap, at once" {
+    const Held = enum { stop, swap };
+    for (std.enums.values(Held)) |held| {
+        var h = try Harness.init();
+        defer h.deinit();
+        errdefer std.debug.print("{s}\n", .{@tagName(held)});
+        const m = try withRunning(&h);
+        const s = m.session;
+        try h.run(try asked(m.base, "https://accounts.example.com/auth?redirect_uri=http://localhost:8085/cb"));
+        _ = try acceptedOf(try h.call(s, m.next, .{ .links = .{ .approve = .{ .link = h.state.links.items[0].id } } }));
+        const bind = h.lastEffect();
+        const holding: core.EffectRow = switch (held) {
+            .stop => blk: {
+                _ = try acceptedOf(try h.call(s, m.next + 1, .{ .computers = .{ .stop = .{ .computer = m.base } } }));
+                break :blk h.lastEffect();
+            },
+            .swap => blk: {
+                _ = try acceptedOf(try h.call(s, m.next + 1, .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } }));
+                try h.driverOk();
+                _ = try acceptedOf(try h.call(s, m.next + 2, .{ .checkpoints = .{ .restore = .{ .computer = m.base, .checkpoint = ids.make(ids.CheckpointId, 1) } } }));
+                try h.driverOk();
+                break :blk h.lastEffect();
+            },
+        };
+        try h.finish(bind, .ok);
+        try h.finish(closeOut(&h) orelse return error.TestUnexpectedResult, .{ .failed = .failed });
+        // The stop or the swap runs; no tick of the clock follows.
+        try h.finish(holding, .ok);
+        try testing.expectEqual(@as(u16, 0), h.state.ports.len);
+        try testing.expectEqual(@as(u16, 0), h.state.operations.len);
+        // The same port opens again at once, and a stopped computer is dropped at once.
+        switch (held) {
+            .stop => {
+                _ = try acceptedOf(try h.call(s, m.next + 2, .{ .computers = .{ .start = .{ .computer = m.base } } }));
+                try h.driverOk();
+                _ = try acceptedOf(try h.call(s, m.next + 3, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 8085, .kind = .oneshot_callback } } }));
+                try h.driverOk();
+                _ = try acceptedOf(try h.call(s, m.next + 4, .{ .computers = .{ .stop = .{ .computer = m.base } } }));
+                try h.driverOk();
+                _ = try acceptedOf(try h.call(s, m.next + 5, .{ .computers = .{ .drop = .{ .computer = m.base } } }));
+            },
+            .swap => _ = try acceptedOf(try h.call(s, m.next + 3, .{ .ports = .{ .open = .{ .computer = m.base, .guest_port = 8085, .kind = .oneshot_callback } } })),
+        }
         try h.follow();
     }
 }
