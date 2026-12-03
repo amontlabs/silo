@@ -101,6 +101,8 @@ pub const Planted = enum {
     launch_before_lease,
     /// The helper boots without claiming its generation (`daemon.claimBoot`).
     no_boot_claim,
+    /// gvproxy is switched between `-closed` and `-sealed` in place, never started again.
+    no_gvproxy_restart_on_sealed_flip,
 };
 
 pub const Law = enum {
@@ -152,6 +154,7 @@ pub fn caughtBy(p: Planted) []const Law {
         .drop_without_bootout => &.{.dropped_computer_leaves_nothing},
         .launch_before_lease => &.{ .a_start_with_no_fault_runs, .only_the_leased_helper_runs, .wanted_and_seen_agree },
         .no_boot_claim => &.{.a_generation_boots_once},
+        .no_gvproxy_restart_on_sealed_flip => &.{.one_network_stack_per_computer},
     };
 }
 
@@ -775,8 +778,12 @@ pub const World = struct {
             },
         }
         // `Supervisor.applyPolicy`: a policy across closed and sealed starts gvproxy again.
+        const restarts = switch (w.opts.planted) {
+            .no_gvproxy_restart_on_sealed_flip => false,
+            else => true,
+        };
         if (p.gv) |gv| {
-            if (hd.gvproxy.restartsGvproxy(gv.started_mode, p.h.applied.mode)) {
+            if (restarts and hd.gvproxy.restartsGvproxy(gv.started_mode, p.h.applied.mode)) {
                 p.gv = null;
                 p.belief.ended(p.belief.socket);
                 p.conns.clear();
@@ -1208,12 +1215,14 @@ pub const World = struct {
                 break :blk true;
             },
             .e_rebootstrap => blk: {
-                // A bootstrap that failed: once print shows no job, the engine asks again.
+                // A start the lease still wants run, while a fresh print shows no job: the
+                // bootstrap failed, or the engine restarted and forgot that it did. The engine
+                // asks launchd again; a second start of the generation finds its claim.
                 switch (c.phase) {
                     .starting, .restoring_start => {},
                     else => break :blk false,
                 }
-                if (!c.bootstrap_failed or !c.view_known or c.view_loaded or c.fencing()) break :blk false;
+                if (!c.lease.run or !c.view_known or c.view_loaded or c.fencing() or c.lease_late != null) break :blk false;
                 c.bootstrap_failed = false;
                 w.bootstrap(ci, c.lease.generation);
                 break :blk true;
@@ -1455,7 +1464,11 @@ pub const World = struct {
                 const gv = &(p.gv orelse break :blk false);
                 if (gv.policy.epoch >= p.h.applied.epoch) break :blk false;
                 // Across closed and sealed, gvproxy starts again (`Supervisor.applyPolicy`).
-                if (hd.gvproxy.restartsGvproxy(gv.started_mode, p.h.applied.mode)) break :blk false;
+                const in_place = switch (w.opts.planted) {
+                    .no_gvproxy_restart_on_sealed_flip => true,
+                    else => false,
+                };
+                if (!in_place and hd.gvproxy.restartsGvproxy(gv.started_mode, p.h.applied.mode)) break :blk false;
                 gv.policy = p.h.applied;
                 p.gv = gv.*;
                 break :blk true;
@@ -1618,40 +1631,10 @@ pub const World = struct {
             // Counted by `bootstrap`, where it happens.
             .f_bootstrap_fails => false,
             .f_engine_crash => blk: {
-                // The engine ends and starts again: its sockets and timers are new, and its
-                // record and the lease are what it knows. Rarer than the faults it would starve.
+                // The engine ends and starts again. Rarer than the faults it would starve.
                 if (!w.mayFault() or w.r().uintLessThan(u8, 8) != 0) break :blk false;
                 w.faults += 1;
-                for (&w.comps) |*x| {
-                    x.to_h.len = 0;
-                    x.to_e.len = 0;
-                    for ([_]*Deadline{ &x.op_deadline, &x.policy_deadline, &x.control_deadline, &x.heartbeat }) |d| {
-                        if (d.at_ns != null) {
-                            d.clear();
-                            d.set(w.now, deadline_span);
-                        }
-                    }
-                    x.stop_saw_free = false;
-                    // What the engine held in memory alone is gone: what launchd holds, a
-                    // bootstrap's failure, what the helper said it applies, a control under way.
-                    // What is under way is rebuilt from the record and the lease.
-                    x.view_known = false;
-                    x.bootstrap_failed = false;
-                    x.acked_epoch = x.told_epoch;
-                    x.control = null;
-                    x.control_deadline.clear();
-                    x.narrowing = false;
-                    x.pending_epoch = null;
-                    x.policy_deadline.clear();
-                    if (x.lease.policy.epoch > x.told_epoch) {
-                        x.pending_epoch = x.lease.policy.epoch;
-                        var e = x.acked_epoch;
-                        while (e < x.lease.policy.epoch) : (e += 1) {
-                            if (x.policies[e].widerThan(&x.lease.policy)) x.narrowing = true;
-                        }
-                        x.policy_deadline.set(w.now, deadline_span);
-                    }
-                }
+                w.crashEngine();
                 break :blk true;
             },
         };
@@ -1661,6 +1644,41 @@ pub const World = struct {
             w.trace_len += 1;
         }
         return did;
+    }
+
+    /// The engine ends and starts again: its sockets and timers are new, and its record and the
+    /// lease are what it knows.
+    fn crashEngine(w: *World) void {
+        for (&w.comps) |*x| {
+            x.to_h.len = 0;
+            x.to_e.len = 0;
+            for ([_]*Deadline{ &x.op_deadline, &x.policy_deadline, &x.control_deadline, &x.heartbeat }) |d| {
+                if (d.at_ns != null) {
+                    d.clear();
+                    d.set(w.now, deadline_span);
+                }
+            }
+            x.stop_saw_free = false;
+            // What the engine held in memory alone is gone: what launchd holds, a
+            // bootstrap's failure, what the helper said it applies, a control under way.
+            // What is under way is rebuilt from the record and the lease.
+            x.view_known = false;
+            x.bootstrap_failed = false;
+            x.acked_epoch = x.told_epoch;
+            x.control = null;
+            x.control_deadline.clear();
+            x.narrowing = false;
+            x.pending_epoch = null;
+            x.policy_deadline.clear();
+            if (x.lease.policy.epoch > x.told_epoch) {
+                x.pending_epoch = x.lease.policy.epoch;
+                var e = x.acked_epoch;
+                while (e < x.lease.policy.epoch) : (e += 1) {
+                    if (x.policies[e].widerThan(&x.lease.policy)) x.narrowing = true;
+                }
+                x.policy_deadline.set(w.now, deadline_span);
+            }
+        }
     }
 
     /// launchd starts the job's program: a new helper of the job's generation.
@@ -1947,7 +1965,15 @@ pub const World = struct {
                     if (!p.booted()) w.fail(.one_network_stack_per_computer, ci, "gvproxy runs without its helper");
                     // gvproxy's arguments tell `-closed` from `-sealed`: the mode it runs never
                     // crosses the two without a start.
-                    if (hd.gvproxy.restartsGvproxy(gv.started_mode, gv.policy.mode)) w.fail(.one_network_stack_per_computer, ci, "gvproxy crossed closed and sealed without starting again");
+                    const started_closed = switch (gv.started_mode) {
+                        .closed => true,
+                        .limited, .open => false,
+                    };
+                    const runs_closed = switch (gv.policy.mode) {
+                        .closed => true,
+                        .limited, .open => false,
+                    };
+                    if (started_closed != runs_closed) w.fail(.one_network_stack_per_computer, ci, "gvproxy crossed closed and sealed without starting again");
                     // KillHolds: once a deadline killed gvproxy for epoch k, it never runs older.
                     if (gv.policy.epoch < c.kill_floor) w.fail(.gvproxy_restarts_no_wider_than_the_lease, ci, "gvproxy runs a policy older than the one its kill was for");
                     // GvBeliefSound: the helper believes only what the gvproxy running now
@@ -2412,4 +2438,42 @@ test "a history is the same for the same seed" {
         try testing.expectEqual(va.law, b.?.law);
         try testing.expectEqual(va.step, b.?.step);
     }
+}
+
+test "a start whose bootstrap failed recovers after the engine restarts" {
+    var ran: usize = 0;
+    var seed: u64 = 1;
+    while (seed <= 20) : (seed += 1) {
+        const w = try std.testing.allocator.create(World);
+        defer std.testing.allocator.destroy(w);
+        w.init(.{ .seed = seed, .faults_max = 0 });
+        w.calm = true;
+        try testing.expect(w.run(.u_start, 0, 0));
+        // The bootstrap failed, the job not loaded (ELaunchA); then the engine restarted, which
+        // forgets that it failed.
+        const c = &w.comps[0];
+        c.job = null;
+        c.bootstrap_failed = true;
+        c.view_loaded = false;
+        w.crashEngine();
+        const Running = struct {
+            fn done(x: *World) bool {
+                return x.comps[0].phase == .running;
+            }
+        };
+        _ = w.settleUntil(probe_bound, Running.done);
+        if (w.violation) |v| {
+            std.debug.print("seed {d}: {s}: {s}\n", .{ seed, @tagName(v.law), v.what });
+            return error.TestUnexpectedResult;
+        }
+        // Never stranded: it runs, or its deadline gave the start up cleanly (A4).
+        switch (c.phase) {
+            .running => ran += 1,
+            .stopped => {},
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    // The lease still wants the generation and print shows no job: the engine bootstraps
+    // again, and the start runs before its deadline in some histories.
+    try testing.expect(ran > 0);
 }
