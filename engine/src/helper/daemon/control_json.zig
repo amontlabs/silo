@@ -111,6 +111,8 @@ const Parser = struct {
     fn hex4(p: *Parser) Error!u16 {
         if (p.in.len - p.i < 4) return error.Invalid;
         var v: u16 = 0;
+        // Part of a secret's character while it is read: wiped on every way out.
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&v));
         for (p.in[p.i..][0..4]) |h| {
             const d: u16 = switch (h) {
                 '0'...'9' => h - '0',
@@ -121,7 +123,8 @@ const Parser = struct {
             v = v * 16 + d;
         }
         p.i += 4;
-        return v;
+        const out = v;
+        return out;
     }
 
     /// A JSON string, decoded into the scratch: its bytes, there.
@@ -218,14 +221,21 @@ const Parser = struct {
         return list;
     }
 
-    fn key(p: *Parser) Error![]const u8 {
+    /// The longest key a frame's shapes name.
+    const key_max = 32;
+
+    /// A key, copied out of the scratch into `buf`: the value read next is decoded where the
+    /// key was, and must never change the key it is compared with. A key is a name, never a
+    /// secret; one longer than any name is refused.
+    fn key(p: *Parser, buf: *[key_max]u8) Error![]const u8 {
         p.blanks();
         const mark = p.low;
         const k = try p.string();
-        // A key is no value: its bytes need not stay.
+        if (k.len > key_max) return error.Invalid;
+        @memcpy(buf[0..k.len], k);
         p.low = mark;
         try p.take(':');
-        return k;
+        return buf[0..k.len];
     }
 
     fn object(p: *Parser, comptime T: type) Error!T {
@@ -236,7 +246,8 @@ const Parser = struct {
         try p.take('{');
         if (!p.takeIf('}')) {
             while (true) {
-                const k = try p.key();
+                var kb: [key_max]u8 = undefined;
+                const k = try p.key(&kb);
                 var known = false;
                 inline for (names, info.field_types, 0..) |name, FT, idx| {
                     if (std.mem.eql(u8, k, name)) {
@@ -262,7 +273,8 @@ const Parser = struct {
     fn tagged(p: *Parser, comptime T: type) Error!T {
         const info = @typeInfo(T).@"union";
         try p.take('{');
-        const k = try p.key();
+        var kb: [key_max]u8 = undefined;
+        const k = try p.key(&kb);
         var r: ?T = null;
         inline for (info.field_names, info.field_types) |name, FT| {
             if (std.mem.eql(u8, k, name)) r = @unionInit(T, name, try p.value(FT));
@@ -421,4 +433,18 @@ test "what is not exactly a shape is refused" {
     // A scratch too small for the strings refuses rather than cuts.
     var tiny: [8]u8 align(scratch_align) = undefined;
     try testing.expectError(error.Invalid, parse(Shape, "{\"a\":{\"n\":1,\"s\":\"123456789\"}}", &tiny));
+}
+
+test "a value that spells another field's or tag's name is that value, nothing else" {
+    var scratch: [256]u8 align(scratch_align) = undefined;
+    const Two = union(enum) {
+        a: struct { s: []const u8, t: []const u8 = "" },
+        b: void,
+    };
+    // The field `s` holds "t", the name of the field after it.
+    const r = try parse(Two, "{\"a\":{\"s\":\"t\",\"t\":\"x\"}}", &scratch);
+    try testing.expectEqualStrings("t", r.a.s);
+    try testing.expectEqualStrings("x", r.a.t);
+    // A payload whose first string spells the next tag.
+    try testing.expectEqualStrings("b", (try parse(Two, "{\"a\":{\"s\":\"b\"}}", &scratch)).a.s);
 }

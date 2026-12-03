@@ -412,8 +412,16 @@ pub const Listener = struct {
         defer _ = c.unlink(tmp.ptr);
         if (c.fchmodat(c.AT.FDCWD, tmp.ptr, 0o600, 0) != 0) return error.ListenFailed;
         if (c.listen(fd, 64) != 0) return error.ListenFailed;
+        // `accept` returns at once when no connection waits.
+        sys.setNonBlocking(fd) catch return error.ListenFailed;
         const info = sys.stat(tmp) catch return error.ListenFailed;
-        if (!publish(tmp, l.path())) return error.AddressInUse;
+        {
+            // Starters and closers of the same path take turns: what one probed stays so
+            // until it linked or unlinked.
+            const dir = lockDir(l.path()) orelse return error.ListenFailed;
+            defer sys.close(dir);
+            if (!publish(tmp, l.path())) return error.AddressInUse;
+        }
         l.fd = fd;
         l.dev = info.dev;
         l.ino = info.ino;
@@ -438,14 +446,38 @@ pub const Listener = struct {
         return c.link(from.ptr, to.ptr) == 0;
     }
 
+    /// The directory of `at`, open and locked exclusively; null when it cannot be. Closing it
+    /// lets the lock go.
+    fn lockDir(at: [:0]const u8) ?Fd {
+        const end = std.mem.lastIndexOfScalar(u8, at, '/') orelse return null;
+        var buf: [socket_path_max + 1]u8 = undefined;
+        const len = @max(end, 1);
+        @memcpy(buf[0..len], at[0..len]);
+        buf[len] = 0;
+        const fd = c.open(buf[0..len :0].ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
+        if (fd < 0) return null;
+        while (true) {
+            if (c.flock(fd, c.LOCK.EX) == 0) return fd;
+            switch (c.errno(@as(c_int, -1))) {
+                .INTR => continue,
+                else => {
+                    sys.close(fd);
+                    return null;
+                },
+            }
+        }
+    }
+
     /// Whether a process listens on the socket at `at`. Only a refused connection says no one
-    /// does; any other failure counts as someone, so nothing live is ever replaced.
+    /// does; any other answer counts as someone, so nothing live is ever replaced. The probe
+    /// never waits: a listener whose queue is full is busy, so live.
     fn listening(at: [:0]const u8) bool {
         var addr: c.sockaddr.un = .{ .path = @splat(0) };
         @memcpy(addr.path[0..at.len], at);
         const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
         if (fd < 0) return true;
         defer sys.close(fd);
+        sys.setNonBlocking(fd) catch return true;
         while (true) {
             if (c.connect(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.un)) == 0) return true;
             switch (c.errno(@as(c_int, -1))) {
@@ -461,12 +493,16 @@ pub const Listener = struct {
         return socket.acceptNext(l.fd);
     }
 
-    /// Removes the path while it still names this listener's socket, then closes it.
+    /// Removes the path while it still names this listener's socket, then closes it. Without
+    /// the directory's lock, the path is left: a starter that replaced it would lose its socket.
     pub fn close(l: *Listener) void {
-        if (sys.stat(l.path())) |info| {
-            if (info.dev == l.dev and info.ino == l.ino) _ = c.unlink(l.path().ptr);
-        } else |err| switch (err) {
-            error.NotFound, error.AccessDenied, error.NameTooLong, error.OpenFailed, error.AlreadyExists => {},
+        if (lockDir(l.path())) |dir| {
+            defer sys.close(dir);
+            if (sys.stat(l.path())) |info| {
+                if (info.dev == l.dev and info.ino == l.ino) _ = c.unlink(l.path().ptr);
+            } else |err| switch (err) {
+                error.NotFound, error.AccessDenied, error.NameTooLong, error.OpenFailed, error.AlreadyExists => {},
+            }
         }
         sys.close(l.fd);
         l.fd = -1;
@@ -1057,7 +1093,6 @@ test "a connection accepted from a non-blocking listener waits for a slow client
     const path = d.path();
     var listener = try Listener.open(path);
     defer listener.close();
-    try socket.setNonBlocking(listener.fd);
     var fake: Fake = .{};
     var l: Acceptor = .{ .listen_fd = listener.fd, .fake = &fake };
     l.thread = try std.Thread.spawn(.{}, Acceptor.run, .{&l});
@@ -1204,4 +1239,77 @@ test "a listener's close leaves a file that replaced its socket" {
     _ = c.close(f);
     l.close();
     try testing.expectEqual(sys.Info.Kind.file, (try sys.stat(d.path())).kind);
+}
+
+test "a secret whose value spells a field name, and a payload spelling a command, are read as given" {
+    var scratch: Scratch align(json.scratch_align) = undefined;
+    for ([_][]const u8{ "hosts", "id", "value" }) |v| {
+        var line: [128]u8 = undefined;
+        const l = try std.fmt.bufPrint(&line, "{{\"attach_secret\":{{\"id\":1,\"value\":\"{s}\"}}}}", .{v});
+        try testing.expectEqualStrings(v, (try json.parse(Command, l, &scratch)).attach_secret.value);
+    }
+    const f = try json.parse(Command, "{\"fork\":{\"dest_dir\":\"/x\",\"target_id\":2}}", &scratch);
+    try testing.expectEqualStrings("/x", f.fork.dest_dir);
+    const o = try json.parse(Command, "{\"open_port\":{\"link_url\":\"close_port\",\"port_id\":2}}", &scratch);
+    try testing.expectEqualStrings("close_port", o.open_port.link_url);
+}
+
+test "a listener does not wait in accept, without any setup from its caller" {
+    var d = try SockDir.make(47);
+    defer d.remove();
+    var l = try Listener.open(d.path());
+    defer l.close();
+    const nonblock: c_int = @bitCast(c.O{ .NONBLOCK = true });
+    try testing.expect(c.fcntl(l.fd, c.F.GETFL) & nonblock != 0);
+    try testing.expectEqual(@as(?Fd, null), try l.accept());
+}
+
+const Race = struct {
+    path: [:0]const u8,
+    go: *std.atomic.Value(bool),
+    won: ?Listener = null,
+    failed: bool = false,
+
+    fn run(r: *Race) void {
+        while (!r.go.load(.acquire)) std.atomic.spinLoopHint();
+        if (Listener.open(r.path)) |l| {
+            r.won = l;
+        } else |err| switch (err) {
+            error.AddressInUse => {},
+            error.PathTooLong, error.BadPath, error.ListenFailed => r.failed = true,
+        }
+    }
+};
+
+test "of starters racing over a stale socket, exactly one wins and its socket stays" {
+    var d = try SockDir.make(48);
+    defer d.remove();
+    var round: usize = 0;
+    while (round < 2000) : (round += 1) {
+        // A helper that ended without removing its socket.
+        const dead = try Listener.open(d.path());
+        sys.close(dead.fd);
+        var go: std.atomic.Value(bool) = .init(false);
+        var races: [8]Race = @splat(.{ .path = d.path(), .go = &go });
+        var threads: [8]std.Thread = undefined;
+        for (&races, &threads) |*r, *t| t.* = try std.Thread.spawn(.{}, Race.run, .{r});
+        go.store(true, .release);
+        for (threads) |t| t.join();
+        var winners: usize = 0;
+        var winner: ?*Listener = null;
+        for (&races) |*r| {
+            try testing.expect(!r.failed);
+            if (r.won) |*l| {
+                winners += 1;
+                winner = l;
+            }
+        }
+        defer for (&races) |*r| if (r.won) |*l| l.close();
+        try testing.expectEqual(@as(usize, 1), winners);
+        const w = winner.?;
+        const info = try sys.stat(d.path());
+        try testing.expectEqual(w.ino, info.ino);
+        const fd = try socket.connect(d.path());
+        sys.close(fd);
+    }
 }
