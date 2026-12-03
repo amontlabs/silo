@@ -1524,7 +1524,17 @@ fn writeUserConfig(path: [:0]const u8, text: []const u8) !void {
 }
 
 const test_identity = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
-const test_host_key = "AAAAC3NzaC1lZDI1NTE5AAAAIBn3Q3vYzM0c2lsby10ZXN0LWhvc3Qta2V5LTAwMDAw";
+/// An `ssh-ed25519` public key as a `.pub` file holds it: the base64 of its 51-byte blob.
+const test_host_key = b64Of("\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" ++ "silo-test-host-key-0123456789abc");
+
+fn b64Of(comptime blob: []const u8) *const [std.base64.standard.Encoder.calcSize(blob.len)]u8 {
+    const encoded = comptime blk: {
+        var out: [std.base64.standard.Encoder.calcSize(blob.len)]u8 = undefined;
+        _ = std.base64.standard.Encoder.encode(&out, blob);
+        break :blk out;
+    };
+    return &encoded;
+}
 
 /// Writes the base image's SSH files beside it, as `prep-base.sh` leaves them.
 fn writeSidecars(b: *Bench, pub_text: []const u8) !void {
@@ -1569,8 +1579,21 @@ test "a setup gives the computer the base's SSH key and pins the base's host key
     try testing.expectEqualStrings("silo-7 ssh-ed25519 KEPT\n", again);
 }
 
-test "a host key beside the base that is not one line of a type and a key is not pinned" {
-    for ([_][]const u8{ "ssh-ed25519\n", "ssh-ed25519 AAAA\nsilo-9 ssh-ed25519 BBBB\n", "ssh-ed25519 AA\x01AA\n", "" }) |bad| {
+test "a host key beside the base that is not one line of an ssh-ed25519 key is not pinned" {
+    const bads = [_][]const u8{
+        "ssh-ed25519\n",
+        "ssh-ed25519 " ++ test_host_key ++ "\nsilo-9 ssh-ed25519 " ++ test_host_key ++ "\n",
+        "ssh-ed25519 AA\x01AA\n",
+        "",
+        // Another type, with an ed25519 blob or its own.
+        "ssh-rsa " ++ test_host_key ++ "\n",
+        "ssh-rsa " ++ b64Of("\x00\x00\x00\x07ssh-rsa\x00\x00\x00\x03\x01\x00\x01") ++ "\n",
+        // Cut short, not base64, or a blob that is not an ed25519 key.
+        "ssh-ed25519 " ++ test_host_key[0..40] ++ "\n",
+        "ssh-ed25519 " ++ test_host_key[0..67] ++ "!\n",
+        "ssh-ed25519 " ++ b64Of("\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x21" ++ "silo-test-host-key-0123456789abc") ++ "\n",
+    };
+    for (bads) |bad| {
         var b: Bench = undefined;
         try b.make(.{});
         defer b.deinit();

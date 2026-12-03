@@ -55,8 +55,9 @@ pub const Error = error{
 };
 
 /// Pins the host key of the SSH server at `sock` in `{dir}/ssh/known_hosts` for computer
-/// `computer`, unless that file is already there: a pinned key is never replaced. The caller
-/// holds a lock no other pin of the computer runs without, so the check and the write are one.
+/// `computer`, unless that file is already there: a pinned key is never replaced. The check
+/// first only spares the exchange; the write itself creates the file or leaves the one another
+/// writer put there meanwhile.
 pub fn ensureKnownHosts(dir: [:0]const u8, computer: u64, sock: [:0]const u8) void {
     var kh_buf: sys.PathBuf = undefined;
     const kh = sys.pathZ(&kh_buf, "{s}/ssh/known_hosts", .{dir}) catch return;
@@ -71,7 +72,7 @@ pub fn ensureKnownHosts(dir: [:0]const u8, computer: u64, sock: [:0]const u8) vo
     var ssh_buf: sys.PathBuf = undefined;
     const ssh_dir = sys.pathZ(&ssh_buf, "{s}/ssh", .{dir}) catch return;
     sys.mkdirPrivate(ssh_dir) catch return;
-    sys.writeFileAtomic(ssh_dir, "known_hosts", text) catch return;
+    _ = sys.writeFileNew(ssh_dir, "known_hosts", text) catch return;
 }
 
 const b64_len = std.base64.standard.Encoder.calcSize(key_len);
@@ -287,6 +288,8 @@ const Script = struct {
     forged_len: ?u32 = null,
     /// Sends nothing after its banner.
     stall: bool = false,
+    /// A known_hosts another pin writes while the exchange runs, before the server's reply.
+    pinned_meanwhile: ?[]const u8 = null,
 };
 
 const test_key: Key = key_prefix.* ++ @as([32]u8, @splat(0x5a));
@@ -308,12 +311,14 @@ const Server = struct {
     path_buf: sys.PathBuf = undefined,
     path: [:0]const u8 = undefined,
     listener: Fd = -1,
+    dir: [:0]const u8 = undefined,
     script: Script,
     thread: std.Thread = undefined,
     /// How the server's one connection ended: a client that gives up ends it early.
     ended: anyerror!void = {},
 
-    fn start(s: *Server, dir: []const u8) !void {
+    fn start(s: *Server, dir: [:0]const u8) !void {
+        s.dir = dir;
         s.path = try sys.pathZ(&s.path_buf, "{s}/ssh.sock", .{dir});
         s.listener = try io.socket.listen(s.path);
         s.thread = try std.Thread.spawn(.{}, serve, .{s});
@@ -364,6 +369,12 @@ const Server = struct {
         try io.socket.sendAll(fd, kpkt);
         if (s.script.forged_len != null) return;
         // The client's version line, KEXINIT and ECDH_INIT are read and not checked here.
+        if (s.script.pinned_meanwhile) |text| {
+            var b: sys.PathBuf = undefined;
+            const ssh_dir = try sys.pathZ(&b, "{s}/ssh", .{s.dir});
+            try sys.mkdirPrivate(ssh_dir);
+            try sys.writeFileAtomic(ssh_dir, "known_hosts", text);
+        }
         var reply: std.ArrayList(u8) = .empty;
         defer reply.deinit(gpa);
         try reply.append(gpa, msg_kex_ecdh_reply);
@@ -495,4 +506,11 @@ test "a server that stalls after its version is left at the peek's time in all, 
     try testing.expectEqual(@as(?[]const u8, null), r.text());
     try testing.expect(took >= (peek_timeout_ms - 100) * std.time.ns_per_ms);
     try testing.expect(took < (peek_timeout_ms + 1000) * std.time.ns_per_ms);
+}
+
+test "a known_hosts another pin writes while the exchange runs is kept, never replaced" {
+    var r: Pinned = undefined;
+    try pinWith(&r, .{ .pinned_meanwhile = "silo-42 ssh-ed25519 FIRST\n" });
+    defer r.dir.remove();
+    try testing.expectEqualStrings("silo-42 ssh-ed25519 FIRST\n", r.text() orelse return error.TestUnexpectedResult);
 }
