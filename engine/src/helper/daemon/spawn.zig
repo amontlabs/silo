@@ -92,6 +92,7 @@ pub fn spawn(spec: Spec) SpawnError!c.pid_t {
 }
 
 extern "c" fn getpgrp() c.pid_t;
+extern "c" fn getpgid(pid: c.pid_t) c.pid_t;
 extern "c" fn posix_spawnattr_setsigdefault(attr: *c.posix_spawnattr_t, set: *const c.sigset_t) c_int;
 extern "c" fn posix_spawnattr_setsigmask(attr: *c.posix_spawnattr_t, set: *const c.sigset_t) c_int;
 
@@ -217,17 +218,25 @@ test "a child keeps no descriptor of the helper, gets a clean environment and st
     defer _ = c.close(fds[0]);
     defer _ = c.close(fds[1]);
     var script_buf: [256]u8 = undefined;
-    // The child exits 0 only when the pipe's descriptor is closed in it, its environment holds
-    // nothing but `clean_env`, and its process group is the helper's.
-    const script = try std.fmt.bufPrintSentinel(&script_buf, "[ ! -e /dev/fd/{d} ] && [ -z \"$HOME\" ] && [ \"$LANG\" = C ] && [ \"$(ps -o pgid= -p $$ | tr -d ' ')\" = {d} ]", .{ fds[1], getpgrp() }, 0);
+    // The child exits 0 only when the pipe's descriptor is closed in it and its environment
+    // holds nothing but `clean_env`. It reads its standard input first, so that the helper can
+    // ask its process group while it runs.
+    const script = try std.fmt.bufPrintSentinel(&script_buf, "read _; [ ! -e /dev/fd/{d} ] && [ -z \"$HOME\" ] && [ \"$LANG\" = C ]", .{fds[1]}, 0);
     const argv = [_:null]?[*:0]const u8{ "sh", "-c", script.ptr };
-    const pid = spawn(.{ .path = "/bin/sh", .argv = &argv, .env = &clean_env }) catch |err| switch (err) {
+    var gate: [2]c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&gate));
+    defer _ = c.close(gate[1]);
+    const pid = spawn(.{ .path = "/bin/sh", .argv = &argv, .env = &clean_env, .keep = &.{.{ .from = gate[0], .to = 0 }} }) catch |err| switch (err) {
         error.Unsupported => {
             try testing.expect(!is_darwin);
             return;
         },
         error.SpawnFailed, error.NotFound, error.BadSpec => return err,
     };
+    _ = c.close(gate[0]);
+    // The child is in the helper's process group: no `setsid`, no `setpgroup`.
+    try testing.expectEqual(getpgrp(), getpgid(pid));
+    try testing.expectEqual(@as(isize, 1), c.write(gate[1], "\n", 1));
     const exit = try wait(pid);
     try testing.expectEqual(Exit{ .code = 0 }, exit);
 }

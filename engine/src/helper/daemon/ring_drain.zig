@@ -34,11 +34,17 @@
 //! with old bytes; it publishes its tail with release semantics, after it has read the slots the
 //! tail frees.
 //!
-//! Every slot the reader inspects costs one slot of the caller's budget, a piece too. A record
-//! whose pieces are not all committed is kept, with the pieces read so far, across drains; if
-//! its pieces are still missing after `stall_drains_max` drains, the record and its whole
-//! reservation are passed over and counted, and the next record says how many slots were passed
-//! over before it: a guest cannot hold its ring, or the reader, by leaving a piece unwritten.
+//! Every slot the reader inspects costs one slot of the caller's budget, a piece too, and a probe
+//! of a slot not committed yet. A record whose pieces are not all committed is kept, with the
+//! pieces read so far, across drains.
+//!
+//! A slot the kernel has reserved (its head is past it) and not committed for `stall_drains_max`
+//! drains is passed over: a record whose pieces never came with its whole reservation, or a slot
+//! a vCPU that was paused wrote over with an older record's piece once the ring had wrapped (on
+//! SMP a vCPU commits a record's header before it writes its pieces). The slots passed over are
+//! counted, the next record says how many, and the host's generation moves on, so every record
+//! reserved before is marked stale: a guest cannot hold its ring, or the reader, by leaving a slot
+//! unwritten or writing one late.
 
 const std = @import("std");
 
@@ -239,6 +245,8 @@ pub const Stats = struct {
     /// Records passed over because a piece never came, and the slots they held.
     evicted: u64 = 0,
     evicted_slots: u64 = 0,
+    /// Slots inspected, committed or not.
+    probes: u64 = 0,
 };
 
 pub const Sink = struct {
@@ -278,6 +286,8 @@ pub const Reader = struct {
     staged: [rings]?Staged = .{ null, null },
     /// Slots passed over since the last record handed on, by ring.
     passed_over: [rings]u64 = .{ 0, 0 },
+    /// Drains that found the reader's next slot reserved and not committed, by ring.
+    stalls: [rings]u32 = .{ 0, 0 },
 
     pub fn init(region: Region) LayoutError!Reader {
         return .{ .layout = try Layout.parse(region) };
@@ -301,6 +311,15 @@ pub const Reader = struct {
         return copy;
     }
 
+    /// Whether the kernel has reserved sequence number `seq` of ring `ri`: its head is past it,
+    /// by no more than the ring holds. The head is the guest's: a forged one makes the reader
+    /// pass over only the guest's own records.
+    fn reserved(r: *const Reader, region: Region, ri: usize, seq: u64) bool {
+        const head = loadAcquire(region, ring_ctl_off + ri * ring_ctl_size + head_off);
+        const dist = ((head & seq_mask) -% (seq & seq_mask)) & seq_mask;
+        return dist != 0 and dist <= r.layout.nslots[ri];
+    }
+
     /// Reads ring `ring`'s committed records, inspecting at most `budget` slots, handing each
     /// whole record to `sink`, and publishes the new tail into the region.
     pub fn drain(r: *Reader, region: Region, ring: Ring, budget: usize, sink: Sink) Stop {
@@ -309,30 +328,32 @@ pub const Reader = struct {
         var used: usize = 0;
         defer storeRelease(region, ring_ctl_off + ri * ring_ctl_size + tail_off, r.tail[ri]);
         while (used < budget) {
+            const next = if (r.staged[ri]) |st| st.seq + 1 + st.have else r.tail[ri];
+            used += 1;
+            r.stats.probes += 1;
+            const slot_bytes = r.committed(region, ri, next) orelse {
+                if (r.staged[ri] == null and !r.reserved(region, ri, next)) {
+                    r.stalls[ri] = 0;
+                    return .empty;
+                }
+                r.stalls[ri] += 1;
+                if (r.stalls[ri] < stall_drains_max) {
+                    return if (r.staged[ri] != null) .pieces_pending else .empty;
+                }
+                r.passOver(region, ri);
+                continue;
+            };
+            r.stalls[ri] = 0;
             if (r.staged[ri]) |*st| {
-                const piece_seq = st.seq + 1 + st.have;
-                const p = r.committed(region, ri, piece_seq) orelse {
-                    st.stalls += 1;
-                    if (st.stalls < stall_drains_max) return .pieces_pending;
-                    // A piece that never comes: the reservation is passed over, counted.
-                    const slots = 1 + st.pieces;
-                    r.stats.evicted += 1;
-                    r.stats.evicted_slots += slots;
-                    r.passed_over[ri] += slots;
-                    r.tail[ri] = st.seq + slots;
-                    r.staged[ri] = null;
-                    continue;
-                };
-                used += 1;
                 if (st.whole) {
-                    const p_kind = rd(u16, &p, 8);
-                    const p_flags = rd(u16, &p, 10);
+                    const p_kind = rd(u16, &slot_bytes, 8);
+                    const p_flags = rd(u16, &slot_bytes, 10);
                     const index = p_flags & 0xff;
                     const bytes = p_flags >> 8;
                     if (p_kind != piece_kind or index != st.have or bytes > piece_bytes) {
                         st.whole = false;
                     } else {
-                        @memcpy(st.text[st.text_len..][0..bytes], p[16..][0..bytes]);
+                        @memcpy(st.text[st.text_len..][0..bytes], slot_bytes[16..][0..bytes]);
                         st.text_len += bytes;
                         r.stats.pieces += 1;
                     }
@@ -345,9 +366,8 @@ pub const Reader = struct {
                 }
                 continue;
             }
-            const seq = r.tail[ri];
-            const rec = r.committed(region, ri, seq) orelse return .empty;
-            used += 1;
+            const seq = next;
+            const rec = slot_bytes;
             const kind: Kind = @fromBackingInt(@intCast(rd(u16, &rec, 8)));
             const flags = rd(u16, &rec, 10);
             const n_pieces: u64 = flags >> 8;
@@ -366,6 +386,40 @@ pub const Reader = struct {
             }
         }
         return .budget;
+    }
+
+    /// Passes over the reader's next slot, reserved and never committed: a staged record with
+    /// its whole reservation, or the one slot. The host's generation moves on, so that what was
+    /// reserved before is marked stale.
+    fn passOver(r: *Reader, region: Region, ri: usize) void {
+        const slots: u64 = if (r.staged[ri]) |st| 1 + st.pieces else 1;
+        const from: u64 = if (r.staged[ri]) |st| st.seq else r.tail[ri];
+        r.stats.evicted += 1;
+        r.stats.evicted_slots += slots;
+        r.passed_over[ri] += slots;
+        r.tail[ri] = from + slots;
+        r.staged[ri] = null;
+        r.stalls[ri] = 0;
+        _ = r.moveGenerationLive(region);
+    }
+
+    /// Moves the host's generation on in both heads while vCPUs may run: a compare-and-exchange
+    /// of each head word that keeps its sequence number and drops, as a reservation does.
+    fn moveGenerationLive(r: *Reader, region: Region) u8 {
+        r.generation +%= 1;
+        var ri: usize = 0;
+        while (ri < rings) : (ri += 1) {
+            const at = ring_ctl_off + ri * ring_ctl_size + head_off;
+            const word: *u64 = @ptrCast(@alignCast(&region[at..][0..8].*));
+            var old = @atomicLoad(u64, word, .acquire);
+            // Bounded: a guest that rewrites its head without end loses only the move.
+            var tries: usize = 0;
+            while (tries < 64) : (tries += 1) {
+                const new = (old & 0x00ff_ffff_ffff_ffff) | (@as(u64, r.generation) << 56);
+                old = @cmpxchgWeak(u64, word, old, new, .acq_rel, .acquire) orelse break;
+            }
+        }
+        return r.generation;
     }
 
     fn emit(r: *Reader, ring: Ring, st: *const Staged, sink: Sink) void {
@@ -854,7 +908,7 @@ test "fuzz: a forged control block is refused or gives rings inside the region" 
     try testing.expect(accepted > 0);
 }
 
-test "fuzz: no drain ever inspects more slots than its budget" {
+test "fuzz: no drain ever inspects more slots than its budget, stalled reservations among them" {
     var buf: [data_off_min + 48 * 64]u8 align(8) = undefined;
     makeRegion(&buf, 16, 32);
     var prng = std.Random.DefaultPrng.init(0xb0d9);
@@ -866,20 +920,119 @@ test "fuzz: no drain ever inspects more slots than its budget" {
     var seen: Seen = .{};
     var round: usize = 0;
     while (round < 20_000) : (round += 1) {
-        if (rand.boolean()) {
-            if (p.emit(1, .create, text[0..rand.uintAtMost(usize, 300)], 1)) emitted += 1;
+        switch (rand.uintLessThan(u8, 8)) {
+            0...3 => if (p.emit(1, .create, text[0..rand.uintAtMost(usize, 300)], 1)) {
+                emitted += 1;
+            },
+            // A vCPU that commits a header and is paused for good, when the ring has room.
+            4 => if ((p.head(1) & seq_mask) - reader.tail[1] + 4 <= 32) {
+                _ = reserveHeaderOnly(&p, 1, 3, 2);
+            },
+            else => {},
         }
         const budget = rand.uintAtMost(usize, 5) + 1;
-        const before = reader.tail[1];
-        const staged_before: u64 = if (reader.staged[1]) |st| st.have + 1 else 0;
+        const probes = reader.stats.probes;
         _ = reader.drain(&buf, .file, budget, seen.sink());
-        const staged_after: u64 = if (reader.staged[1]) |st| st.have + 1 else 0;
-        // Slots inspected: what the tail moved, less what was inspected before, plus what is
-        // inspected and kept.
-        try testing.expect(reader.tail[1] - before + staged_after <= budget + staged_before);
+        try testing.expect(reader.stats.probes - probes <= budget);
         if (seen.len == seen.records.len) seen.len = 0;
     }
     try testing.expect(emitted > 0);
+    try testing.expect(reader.stats.evicted > 0);
     try testing.expectEqual(@as(u64, 0), reader.stats.malformed);
-    try testing.expectEqual(@as(u64, 0), reader.stats.evicted);
+    // Every stalled reservation was passed over whole: four slots each.
+    try testing.expectEqual(4 * reader.stats.evicted, reader.stats.evicted_slots);
+}
+
+/// Reserves a record with `pieces` pieces as vCPU 0 does on SMP, and commits only its header:
+/// the vCPU is paused before it writes its pieces. Returns the record's sequence number.
+fn reserveHeaderOnly(p: *Producer, ring: usize, pieces: u32, pid: u32) u32 {
+    const old = p.head(ring);
+    const seq: u32 = @intCast(old & seq_mask);
+    p.setHead(ring, (old & (@as(u64, 0xff) << 56)) | @as(u64, seq +% pieces +% 1));
+    var rec: [rec_size]u8 = @splat(0);
+    wr(u16, &rec, 8, @backingInt(Kind.create));
+    wr(u16, &rec, 10, @intCast(pieces << 8));
+    wr(u32, &rec, 12, @as(u32, @intCast(old >> 56)) << 24);
+    wr(u32, &rec, 24, pid);
+    p.put(ring, seq, &rec);
+    return seq;
+}
+
+/// The paused vCPU resumes and writes piece `index` of its record at `seq`, wherever the ring
+/// has gone since.
+fn latePiece(p: *Producer, ring: usize, seq: u32, index: u32) void {
+    var piece: [rec_size]u8 = @splat(0);
+    wr(u16, &piece, 8, @backingInt(Kind.piece));
+    wr(u16, &piece, 10, @as(u16, @intCast(index)) | (@as(u16, 10) << 8));
+    p.put(ring, seq +% 1 +% index, &piece);
+}
+
+test "a vCPU that resumes after its record was passed over and writes over a newer slot never wedges the ring" {
+    var buf: [data_off_min + 48 * 64]u8 align(8) = undefined;
+    makeRegion(&buf, 16, 32);
+    var p: Producer = .{ .region = &buf, .layout = try Layout.parse(&buf) };
+    var reader = try Reader.init(&buf);
+    // vCPU 0 commits a header of two pieces, then is paused.
+    const stalled = reserveHeaderOnly(&p, 1, 2, 1);
+    // vCPU 1 goes on writing.
+    try testing.expect(p.emit(1, .unlink, "", 2));
+    var seen: Seen = .{};
+    var drains: usize = 0;
+    while (drains < 2 * stall_drains_max) : (drains += 1) _ = reader.drain(&buf, .file, 4, seen.sink());
+    // The stalled record was passed over, and vCPU 1's record read.
+    try testing.expectEqual(@as(usize, 1), seen.len);
+    try testing.expectEqual(@as(u32, 2), seen.records[0].pid);
+    // vCPU 1 fills the ring until a newer record sits in the slot of the stalled record's first
+    // piece, the reader reading everything before that record and not it.
+    const target: u64 = @as(u64, stalled) + 1 + 32;
+    var pid: u32 = 3;
+    while ((p.head(1) & seq_mask) <= target) : (pid += 1) {
+        while (reader.tail[1] < target and (p.head(1) & seq_mask) - reader.tail[1] > 0) {
+            const t = reader.tail[1];
+            _ = reader.drain(&buf, .file, 1, seen.sink());
+            if (reader.tail[1] == t) break;
+        }
+        try testing.expect(p.emit(1, .unlink, "", pid));
+    }
+    try testing.expectEqual(target, reader.tail[1]);
+    // vCPU 0 resumes, and writes its old first piece over the slot a newer record holds now.
+    latePiece(&p, 1, stalled, 0);
+    // vCPU 1 goes on; the reader must read its records again, the overwritten one a gap.
+    const before = seen.len;
+    var more: u32 = 0;
+    while (more < 5) : (more += 1) {
+        try testing.expect(p.emit(1, .unlink, "", 1000 + more));
+        drains = 0;
+        while (drains < 2 * stall_drains_max) : (drains += 1) _ = reader.drain(&buf, .file, 4, seen.sink());
+    }
+    var got_last = false;
+    var gap: u64 = 0;
+    for (seen.records[before..seen.len]) |rec| {
+        gap += rec.passed_over_before;
+        if (rec.pid == 1004) got_last = true;
+    }
+    try testing.expect(got_last);
+    // The one record vCPU 0 wrote over, and nothing else, is counted as passed over.
+    try testing.expectEqual(@as(u64, 1), gap);
+}
+
+test "a drain of budget one that passes a stalled record over inspects no other slot" {
+    var buf: [data_off_min + 48 * 64]u8 align(8) = undefined;
+    makeRegion(&buf, 16, 32);
+    var p: Producer = .{ .region = &buf, .layout = try Layout.parse(&buf) };
+    var reader = try Reader.init(&buf);
+    _ = reserveHeaderOnly(&p, 1, 2, 1);
+    try testing.expect(p.emit(1, .unlink, "", 2));
+    var seen: Seen = .{};
+    var drains: usize = 0;
+    while (drains < 4 * stall_drains_max) : (drains += 1) {
+        const evicted = reader.stats.evicted;
+        const records = seen.len;
+        _ = reader.drain(&buf, .file, 1, seen.sink());
+        // One slot inspected: a drain passes the record over, or reads the next, not both.
+        try testing.expect(reader.stats.evicted - evicted + (seen.len - records) <= 1);
+    }
+    try testing.expectEqual(@as(usize, 1), seen.len);
+    // The whole reservation, the header and its two pieces, is the gap.
+    try testing.expectEqual(@as(u64, 3), seen.records[0].passed_over_before);
 }
