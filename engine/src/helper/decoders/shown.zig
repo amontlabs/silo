@@ -9,10 +9,11 @@
 //! `\uXXXX` (`\u{X}` past U+FFFF), a byte that is not UTF-8 is `\xNN`, and the backslash is
 //! `\\`, so that an escape in the output is always the writer's.
 //!
-//! An escaped byte takes up to four bytes of the line (`\xNN`), so the buffer a caller of
-//! `facts.asText` or `facts.accountText` gives must hold the longest line with each of its
-//! texts four times as long: about 1.6 KB for a tool call with its kind, id and name. A line
-//! that does not fit is written as a notice, never cut.
+//! An escaped control byte takes six bytes of the line (`\uXXXX`; a byte that is not UTF-8 takes
+//! four, `\xNN`), so the buffer a caller of `facts.asText` or `facts.accountText` gives must hold
+//! the longest line with each of its texts six times as long: about 1.9 KB for a tool call with
+//! its kind, id and name, which fits the 2048 bytes `trace.zig` gives. A line that does not fit
+//! is written as a notice, never cut.
 
 const std = @import("std");
 

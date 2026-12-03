@@ -247,6 +247,7 @@ const Parser = struct {
         if (!p.takeIf('}')) {
             while (true) {
                 var kb: [key_max]u8 = undefined;
+                defer std.crypto.secureZero(u8, &kb);
                 const k = try p.key(&kb);
                 var known = false;
                 inline for (names, info.field_types, 0..) |name, FT, idx| {
@@ -274,6 +275,7 @@ const Parser = struct {
         const info = @typeInfo(T).@"union";
         try p.take('{');
         var kb: [key_max]u8 = undefined;
+        defer std.crypto.secureZero(u8, &kb);
         const k = try p.key(&kb);
         var r: ?T = null;
         inline for (info.field_names, info.field_types) |name, FT| {
@@ -327,11 +329,17 @@ const Writer = struct {
             },
             .@"struct" => |info| {
                 try w.byte('{');
-                inline for (info.field_names, info.field_types, 0..) |name, FT, i| {
-                    if (i > 0) try w.byte(',');
-                    try w.string(name);
-                    try w.byte(':');
-                    try w.value(FT, @field(v, name));
+                var first = true;
+                inline for (info.field_names, info.field_types, info.field_attrs) |name, FT, attrs| {
+                    // A field that holds its default is left out, so a frame that uses none of
+                    // the optional fields is the one an older reader takes.
+                    if (!isDefault(FT, @field(v, name), attrs.defaultValue(FT))) {
+                        if (!first) try w.byte(',');
+                        first = false;
+                        try w.string(name);
+                        try w.byte(':');
+                        try w.value(FT, @field(v, name));
+                    }
                 }
                 try w.byte('}');
             },
@@ -349,6 +357,17 @@ const Writer = struct {
             },
             else => @compileError("no JSON form for " ++ @typeName(T)),
         }
+    }
+
+    /// Whether `v` is the field's default: an integer equal to it, or a text or list that is
+    /// empty as it is.
+    fn isDefault(comptime FT: type, v: FT, default: ?FT) bool {
+        const d = default orelse return false;
+        return switch (@typeInfo(FT)) {
+            .int => v == d,
+            .pointer => |ptr| if (ptr.child == u8) std.mem.eql(u8, v, d) else v.len == 0 and d.len == 0,
+            else => false,
+        };
     }
 
     fn int(w: *Writer, v: anytype) WriteError!void {
@@ -447,4 +466,66 @@ test "a value that spells another field's or tag's name is that value, nothing e
     try testing.expectEqualStrings("x", r.a.t);
     // A payload whose first string spells the next tag.
     try testing.expectEqualStrings("b", (try parse(Two, "{\"a\":{\"s\":\"b\"}}", &scratch)).a.s);
+}
+
+test "a field with a default is written whole and read back, and may be left out" {
+    const Attach = union(enum) {
+        attach: struct { id: u64, value: []const u8, epoch: u64 = 0, name: []const u8 = "", placeholder: []const u8 = "" },
+        detach: struct { id: u64, epoch: u64 = 0 },
+    };
+    var scratch: [128]u8 align(scratch_align) = undefined;
+    defer std.crypto.secureZero(u8, &scratch);
+    var out: [192]u8 = undefined;
+    defer std.crypto.secureZero(u8, &out);
+    const v: Attach = .{ .attach = .{ .id = 3, .value = "s\"k", .epoch = std.math.maxInt(u64), .name = "N\n", .placeholder = "\xc3\xa9" } };
+    const line = try writeLine(&out, v);
+    try testing.expectEqualStrings("{\"attach\":{\"id\":3,\"value\":\"s\\\"k\",\"epoch\":18446744073709551615,\"name\":\"N\\n\",\"placeholder\":\"\xc3\xa9\"}}\n", line);
+    const r = try parse(Attach, line[0 .. line.len - 1], &scratch);
+    try testing.expectEqual(std.math.maxInt(u64), r.attach.epoch);
+    try testing.expectEqualStrings("N\n", r.attach.name);
+    try testing.expectEqualStrings("\xc3\xa9", r.attach.placeholder);
+    // Fields at their defaults are not written: a frame without optional fields is the old shape.
+    try testing.expectEqualStrings("{\"attach\":{\"id\":3,\"value\":\"v\"}}\n", try writeLine(&out, Attach{ .attach = .{ .id = 3, .value = "v" } }));
+    try testing.expectEqualStrings("{\"attach\":{\"id\":3,\"value\":\"v\",\"name\":\"n\"}}\n", try writeLine(&out, Attach{ .attach = .{ .id = 3, .value = "v", .name = "n" } }));
+    try testing.expectEqualStrings("{\"attach\":{\"id\":3,\"value\":\"v\",\"epoch\":1,\"placeholder\":\"p\"}}\n", try writeLine(&out, Attach{ .attach = .{ .id = 3, .value = "v", .epoch = 1, .placeholder = "p" } }));
+    try testing.expectEqualStrings("{\"detach\":{\"id\":3}}\n", try writeLine(&out, Attach{ .detach = .{ .id = 3 } }));
+    try testing.expectEqualStrings("{\"detach\":{\"id\":3,\"epoch\":5}}\n", try writeLine(&out, Attach{ .detach = .{ .id = 3, .epoch = 5 } }));
+    // Each of them reads back as it was written.
+    for ([_]Attach{
+        .{ .attach = .{ .id = 3, .value = "v" } },
+        .{ .attach = .{ .id = 3, .value = "v", .name = "n" } },
+        .{ .attach = .{ .id = 3, .value = "v", .epoch = 1, .placeholder = "p" } },
+        .{ .detach = .{ .id = 3, .epoch = 5 } },
+        .{ .detach = .{ .id = 3 } },
+    }) |want| {
+        const l = try writeLine(&out, want);
+        const got = try parse(Attach, l[0 .. l.len - 1], &scratch);
+        try testing.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got));
+        switch (want) {
+            .attach => |a| {
+                try testing.expectEqual(a.epoch, got.attach.epoch);
+                try testing.expectEqualStrings(a.name, got.attach.name);
+                try testing.expectEqualStrings(a.placeholder, got.attach.placeholder);
+                try testing.expectEqualStrings(a.value, got.attach.value);
+            },
+            .detach => |d| try testing.expectEqual(d.epoch, got.detach.epoch),
+        }
+    }
+    const old = try parse(Attach, "{\"attach\":{\"id\":3,\"value\":\"v\"}}", &scratch);
+    try testing.expectEqual(@as(u64, 0), old.attach.epoch);
+    try testing.expectEqualStrings("", old.attach.name);
+    try testing.expectEqualStrings("", old.attach.placeholder);
+    try testing.expectEqual(@as(u64, 0), (try parse(Attach, "{\"detach\":{\"id\":3}}", &scratch)).detach.epoch);
+    try testing.expectEqual(@as(u64, 8), (try parse(Attach, "{\"detach\":{\"epoch\":8,\"id\":3}}", &scratch)).detach.epoch);
+    // A default does not excuse a field that is wrong, or twice, or too big.
+    const bad = [_][]const u8{
+        "{\"detach\":{\"id\":3,\"epoch\":\"8\"}}",
+        "{\"detach\":{\"id\":3,\"epoch\":1,\"epoch\":2}}",
+        "{\"detach\":{\"id\":3,\"epoch\":18446744073709551616}}",
+        "{\"attach\":{\"id\":3,\"value\":\"v\",\"name\":7}}",
+        "{\"attach\":{\"id\":3,\"value\":\"v\",\"placeholder\":\"\\ud800\"}}",
+        "{\"attach\":{\"id\":3,\"epoch\":1}}",
+    };
+    for (bad) |b| try testing.expectError(error.Invalid, parse(Attach, b, &scratch));
+    try testing.expect(std.mem.indexOf(u8, &scratch, "\xff") == null);
 }

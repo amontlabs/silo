@@ -427,8 +427,13 @@ pub fn Counts(comptime Log: type) type {
             const slot = &self.slots[origin.index()];
             const o = self.current(slot, count) orelse return;
             // As a line: while lines are refused, no number is accounted for by a gap, so a line
-            // refused is taken when it is sent again.
-            if (comptime @hasDecl(Log, "shut")) if (self.log.shut()) return error.VaultIncomplete;
+            // refused is taken when it is sent again. The source is alive and the gate is what
+            // refuses: it is not silent for it.
+            if (comptime @hasDecl(Log, "shut")) if (self.log.shut()) {
+                o.quiet_since_ns = now_ns;
+                o.silent = false;
+                return error.VaultIncomplete;
+            };
             if (last < o.held) return self.violate(origin, .bad_frame);
             try self.fillTo(o, last);
             o.quiet_since_ns = now_ns;
@@ -2015,4 +2020,39 @@ test "counts on a scope: a heartbeat or an end while the vault gate is shut writ
         _ = try recorder.queryWithSys(testing.allocator, &b.ops, "/rec/c1", 1, .{}, &out);
         try testing.expect(std.mem.indexOf(u8, out.items, "\"kind\":\"gap\"") == null);
     }
+}
+
+test "counts on a scope: a heartbeat the vault gate refuses is still a sign of life, so no silence follows while it is shut" {
+    const b = try testing.allocator.create(Bench);
+    defer testing.allocator.destroy(b);
+    b.* = .{ .sim = .init(testing.allocator, .{}) };
+    defer b.sim.deinit();
+    b.sim.mkdirDurable("/rec");
+    try b.open(null);
+    defer b.close();
+    var shut = false;
+    b.log.gate = &shut;
+    const origin: Origin = .{ .outside_fact = .boundary };
+    try b.c.hello(origin, 1, 1, null, 0);
+    _ = try b.flush();
+    // The source heartbeats every 400 ns while the gate is shut; the interval is 1000.
+    shut = true;
+    for ([_]u64{ 400, 800, 1200, 1600 }) |now| {
+        try testing.expectError(error.VaultIncomplete, b.c.heartbeat(origin, 1, 0, now));
+        try b.c.tick(now);
+    }
+    shut = false;
+    try b.c.tick(1700);
+    try testing.expect(!b.c.openOf(origin).?.silent);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    _ = try recorder.queryWithSys(testing.allocator, &b.ops, "/rec/c1", 1, .{}, &out);
+    try testing.expect(std.mem.indexOf(u8, out.items, "\"kind\":\"silence\"") == null);
+    // A source that really goes quiet still gets its silence.
+    try b.c.tick(2700);
+    try testing.expect(b.c.openOf(origin).?.silent);
+    // A silence already written is over once the source heartbeats, even through the gate.
+    shut = true;
+    try testing.expectError(error.VaultIncomplete, b.c.heartbeat(origin, 1, 0, 2800));
+    try testing.expect(!b.c.openOf(origin).?.silent);
 }

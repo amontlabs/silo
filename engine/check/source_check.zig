@@ -2314,8 +2314,7 @@ fn findingsOf(path: []const u8, source: [:0]const u8) !std.ArrayList(Finding) {
 test "the tree passes, every planted file is refused for its rule in every zone, and every test runs" {
     const report = try run(testing.allocator, testing.io, paths.src_dir, paths.engine_dir, paths.planted_dir);
     try testing.expect(report.src_files > 0);
-    // The helper has no file in the tree yet: its list is proved by the planted files alone.
-    for (std.enums.values(Zone)) |zone| if (zone != .helper) try testing.expect(report.zone_files.get(zone) > 0);
+    for (std.enums.values(Zone)) |zone| try testing.expect(report.zone_files.get(zone) > 0);
     try testing.expectEqual(@as(usize, 0), report.src_findings);
     try testing.expectEqual(@as(usize, 0), report.planted_missed);
     try testing.expectEqual(@as(usize, 0), rulesWithoutPlant(&report));
