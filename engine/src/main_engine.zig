@@ -44,7 +44,7 @@ const Args = union(enum) {
     /// Run, on the data directory given with `--data`, or on the default one when null; with
     /// the values of secrets in memory alone when `--keychain-in-memory` is given.
     run: struct { data: ?[]const u8 = null, keychain_in_memory: bool = false },
-    /// `--data` with nothing after it.
+    /// `--data` with nothing after it, or a flag in its directory's place.
     data_without_dir,
     /// An argument the program does not take.
     unknown: []const u8,
@@ -56,7 +56,11 @@ fn parseArgs(it: anytype) Args {
     var in_memory = false;
     while (it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--data")) {
-            data = it.next() orelse return .data_without_dir;
+            const dir = it.next() orelse return .data_without_dir;
+            // A flag in the directory's place is a directory missing: taken as one, it would
+            // drop the flag, as `--data --keychain-in-memory` would the Keychain in memory.
+            if (std.mem.startsWith(u8, dir, "--")) return .data_without_dir;
+            data = dir;
         } else if (std.mem.eql(u8, arg, "--keychain-in-memory")) {
             in_memory = true;
         } else {
@@ -211,6 +215,11 @@ test "the arguments: --data and its directory, nothing, a missing directory, an 
     try testing.expectEqualDeep(Args{ .run = .{ .data = "/e" } }, parsed(&.{ "--data", "/d", "--data", "/e" }));
     try testing.expectEqualDeep(Args{ .run = .{ .data = "/d", .keychain_in_memory = true } }, parsed(&.{ "--keychain-in-memory", "--data", "/d" }));
     try testing.expectEqualDeep(Args{ .run = .{ .keychain_in_memory = true } }, parsed(&.{"--keychain-in-memory"}));
+    // A flag where the directory should be is no directory: refused, never taken as one, so
+    // `--data --keychain-in-memory` cannot run on the Keychain of the Mac.
+    try testing.expectEqualDeep(Args.data_without_dir, parsed(&.{ "--data", "--keychain-in-memory" }));
+    try testing.expectEqualDeep(Args.data_without_dir, parsed(&.{ "--data", "--data", "/d" }));
+    try testing.expectEqualDeep(Args.data_without_dir, parsed(&.{ "--keychain-in-memory", "--data", "--verbose" }));
     try testing.expectEqualDeep(Args.data_without_dir, parsed(&.{"--data"}));
     try testing.expectEqualDeep(Args.data_without_dir, parsed(&.{ "--data", "/d", "--data" }));
     try testing.expectEqualDeep(Args{ .unknown = "--verbose" }, parsed(&.{"--verbose"}));
