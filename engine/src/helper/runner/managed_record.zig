@@ -221,9 +221,19 @@ pub const Numbered = struct {
         }
         const pos = self.byte_hi % cap;
         const pad: u64 = if (pos + len > cap) cap - pos else 0;
-        if (self.byte_hi + pad + len - self.byte_lo > cap) {
+        const used = self.byte_hi + pad + len - self.byte_lo;
+        if (used > cap) {
             self.dropped += 1;
             return;
+        }
+        // The bytes a wrap leaves unused count as taken: an ordinary line leaves the kept quarter
+        // free whatever padding it costs.
+        switch (class) {
+            .ordinary => if (cap - used < cap / 4) {
+                self.dropped += 1;
+                return;
+            },
+            .kept => {},
         }
         const off = self.byte_hi + pad;
         const dst = self.bytes[@intCast(off % cap)..][0..len];
@@ -1452,4 +1462,25 @@ test "kept lines never waste room an ordinary line could take, and ordinary line
     n.putAs("process", "{}", .kept);
     n.putAs("process", "{}", .kept);
     try testing.expectEqual(@as(usize, 8), n.len);
+}
+
+test "an ordinary line whose wrap would leave less than the kept quarter is dropped" {
+    var n = try Numbered.init(testing.allocator, 100, 16);
+    defer n.deinit(testing.allocator);
+    const a41: [41]u8 = @splat('a');
+    const b26: [26]u8 = @splat('b');
+    const c36: [36]u8 = @splat('c');
+    // Lines of 45 and 30 bytes: a kind of one byte, its length, and the fields.
+    n.put("k", "{" ++ a41 ++ "}");
+    n.put("k", "{" ++ b26 ++ "}");
+    try testing.expectEqual(@as(usize, 2), n.len);
+    try testing.expectEqual(@as(u64, 75), n.byte_hi);
+    n.forget(1);
+    // 40 bytes from 75 wrap: the 25 bytes at the end are skipped, and 5 would be left.
+    n.put("k", "{" ++ c36 ++ "}");
+    try testing.expectEqual(@as(usize, 1), n.len);
+    try testing.expectEqual(@as(u64, 1), n.dropped);
+    // The same line, kept, is taken.
+    n.putAs("k", "{" ++ c36 ++ "}", .kept);
+    try testing.expectEqual(@as(usize, 2), n.len);
 }

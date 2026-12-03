@@ -402,6 +402,10 @@ pub const CaServer = struct {
     /// `ca_send_timeout_ms` in all is dropped, and a stop ends the send: no reader holds the next
     /// one, nor the stop, longer.
     fn sendOne(s: *CaServer, fd: Fd) bool {
+        // macOS gives an accepted socket the listener's O_NONBLOCK and Linux does not.
+        io.socket.setNonBlocking(fd) catch |err| switch (err) {
+            error.NonBlockingFailed => return false,
+        };
         const began = sys.tryAwakeNs() catch |err| switch (err) {
             error.ClockFailed => return false,
         };
@@ -435,7 +439,8 @@ pub const CaServer = struct {
             };
             if (fds[1].revents != 0) s.wake.drain();
             if (ready == 0 or fds[0].revents == 0) continue;
-            while (true) {
+            // A stop is heard between two connections: no flood of them holds it up.
+            while (!s.stopping.load(.acquire)) {
                 const next = s.listener.accept() catch |err| switch (err) {
                     error.TooManyOpen, error.AcceptFailed => break,
                 };

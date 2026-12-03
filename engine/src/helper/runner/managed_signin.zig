@@ -84,7 +84,8 @@ pub const Links = struct {
             };
             if (fds[1].revents != 0) l.wake.drain();
             if (ready == 0 or fds[0].revents == 0) continue;
-            while (true) {
+            // A stop is heard between two connections: no flood of them holds it up.
+            while (!l.stopping.load(.acquire)) {
                 const next = l.listener.accept() catch |err| switch (err) {
                     error.TooManyOpen, error.AcceptFailed => break,
                 };
@@ -99,6 +100,14 @@ pub const Links = struct {
     /// `frame_timeout_ms` in all, however its bytes are spread, and a stop ends the wait for it:
     /// a sender that writes a byte at a time never holds the links, nor their stop.
     fn readOne(l: *Links, fd: Fd) void {
+        // macOS gives an accepted socket the listener's O_NONBLOCK and Linux does not: it is
+        // set, so a read takes what is there and the waits are `waitReady`'s.
+        io.socket.setNonBlocking(fd) catch |err| switch (err) {
+            error.NonBlockingFailed => {
+                l.refused += 1;
+                return;
+            },
+        };
         var buf: [signin.browser.frame_max]u8 = undefined;
         defer std.crypto.secureZero(u8, &buf);
         const began = sys.tryAwakeNs() catch |err| switch (err) {
@@ -160,8 +169,10 @@ pub fn waitReady(fd: Fd, events: i16, wake: *sys.Wake, stopping: *const std.atom
         _ = io.socket.pollMany(&fds, ms) catch |err| switch (err) {
             error.PollFailed => return .timed_out,
         };
-        // The wake is drained here; `stopping`, set before it was signalled, says why.
+        // A stop comes first, even when the socket is ready too. The wake is drained here;
+        // `stopping`, set before it was signalled, says why.
         if (fds[1].revents != 0) wake.drain();
+        if (stopping.load(.acquire)) return .stopping;
         if (fds[0].revents != 0) return .ready;
     }
 }
