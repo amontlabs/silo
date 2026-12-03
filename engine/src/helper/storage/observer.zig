@@ -412,6 +412,8 @@ const super_runtime = [_][2]usize{
     .{ 0x178, 0x180 },
     // s_error_count, s_first_error_*, s_last_error_*
     .{ 0x194, 0x200 },
+    // s_overhead_clusters, which `ext4_update_overhead()` writes at mount
+    .{ 0x248, 0x24C },
     // s_wtime_hi, s_mtime_hi
     .{ 0x274, 0x276 },
     // s_first_error_time_hi, s_last_error_time_hi, s_first_error_errcode, s_last_error_errcode
@@ -429,6 +431,8 @@ pub const Observer = struct {
     boot: [1024]u8,
     /// The superblock as it was at the start: what the kernel's own writes of it are held to.
     super_base: [1024]u8,
+    /// The rest of block 0 past the superblock, as it was at the start.
+    tail_base: [block_size - 2048]u8,
     reader: ext4.Reader,
     sup: ?jbd2.Super,
     /// The filesystem block of each journal position, `sup.maxlen` of them.
@@ -491,6 +495,7 @@ pub const Observer = struct {
             .geo = geo,
             .boot = b0[0..1024].*,
             .super_base = b0[1024..2048].*,
+            .tail_base = b0[2048..block_size].*,
             .reader = reader,
             .sup = null,
             .jmap = &.{},
@@ -977,13 +982,14 @@ pub const Observer = struct {
 
     /// Whether `data`, written in place at `b`, is the kernel's own write of the primary
     /// superblock: `ext4_commit_super()` writes it outside the journal at mount, at unmount and on
-    /// errors. It is taken when block 0 holds the superblock, the boot sector before it is as it
-    /// was, its checksum holds when the filesystem keeps checksums, and every byte that differs
+    /// errors. It is taken when block 0 holds the superblock, the boot sector before it and the
+    /// rest of the block after it are as they were, its checksum holds when the filesystem keeps checksums, and every byte that differs
     /// from the superblock at the start is one of `super_runtime`, or the recovery or orphan
     /// file's bit of the features. Anything else is a gap.
     fn superWrite(self: *const Observer, b: u64, data: *const Block) bool {
         if (b != 0 or self.geo.first_data != 0) return false;
         if (!std.mem.eql(u8, data[0..1024], &self.boot)) return false;
+        if (!std.mem.eql(u8, data[2048..block_size], &self.tail_base)) return false;
         const sb = data[1024..2048];
         const base = &self.super_base;
         if (meta_csum.metadataCsum(base) and !meta_csum.superOk(sb)) return false;
@@ -2034,6 +2040,9 @@ test "the kernel's write of the superblock at mount is no gap, and one that chan
         compat,
         incompat_other,
         mkfs_time_hi,
+        overhead,
+        tail_first,
+        tail_last,
     };
     for (std.enums.values(Change)) |change| {
         const r = try ubuntuRig();
@@ -2077,11 +2086,16 @@ test "the kernel's write of the superblock at mount is no gap, and one that chan
             .compat => std.mem.writeInt(u32, sb[0x5C..0x60], ext4.le32(sb, 0x5C) | 0x8, .little),
             .incompat_other => std.mem.writeInt(u32, sb[0x60..0x64], ext4.le32(sb, 0x60) | ext4.incompat_csum_seed, .little),
             .mkfs_time_hi => sb[0x276] = 1,
+            // `ext4_update_overhead()` at mount.
+            .overhead => std.mem.writeInt(u32, sb[0x248..0x24C], 77, .little),
+            // The rest of block 0, past the superblock.
+            .tail_first => b0[2048] ^= 1,
+            .tail_last => b0[4095] ^= 1,
         }
         if (change != .bad_checksum) meta_csum.sealSuper(sb);
         obs.written(0, &b0);
         const want: usize = switch (change) {
-            .none, .runtime => 0,
+            .none, .runtime, .overhead => 0,
             else => 1,
         };
         if (r.gapsOf(.metadata_outside_journal) != want) {

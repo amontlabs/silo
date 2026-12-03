@@ -353,9 +353,9 @@ pub const Fs = struct {
 
     /// Checks the orphan file whole, and when it may hold entries (orphan_present) punches the
     /// blocks of the files they name, as `emptyOrphans` does for the list. The orphan file is a
-    /// regular file in use whose size is a whole number of blocks, at most `orphan_blocks_max`,
-    /// each mapped from its first with no hole, each with the magic and, on a checksummed
-    /// filesystem, its own checksum. Only once all of that holds is it the orphan file that
+    /// regular file in use with a link, as mke2fs makes it, whose size is a whole number of
+    /// blocks, at most `orphan_blocks_max`, each mapped from its first with no hole, each with the
+    /// magic and, on a checksummed filesystem, its own checksum. Only once all of that holds is it the orphan file that
     /// `fileOrderPass` leaves alone. The orphan file is left as it is: the fork's kernel finishes
     /// those deletions at mount. Its entries are written outside the journal, so one can still
     /// name an inode whose deletion the journal replayed: a free inode is passed over.
@@ -363,7 +363,7 @@ pub const Fs = struct {
         const ino = self.geo.orphan_ino;
         var raw: Block = undefined;
         const of = try self.load(ino, &raw);
-        if (!try self.allocated(ino) or of.inode.mode == 0) return error.Orphans;
+        if (!try self.allocated(ino) or of.inode.mode == 0 or of.inode.links == 0) return error.Orphans;
         switch (of.inode.kind()) {
             .file => {},
             .dir, .link, .other => return error.Orphans,

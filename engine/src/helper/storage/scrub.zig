@@ -597,8 +597,8 @@ test "an orphan file with a wrong magic, a wrong checksum or an inode past the f
     }
 }
 
-test "an orphan file that is empty, has a hole, or whose size is not its blocks fails the scrub" {
-    const Shape = enum { empty, part_block, hole, short_map, past_size };
+test "an orphan file that is empty, has a hole, no link, or whose size is not its blocks fails the scrub" {
+    const Shape = enum { empty, part_block, hole, short_map, past_size, no_link };
     for (std.enums.values(Shape)) |shape| {
         var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
         defer sim.deinit();
@@ -615,6 +615,8 @@ test "an orphan file that is empty, has a hole, or whose size is not its blocks 
                 std.mem.writeInt(u32, inodeBytes(d, orphan_ino)[40 + 12 ..][0..4], 1, .little);
             },
             .short_map => image.writeInode(d, orphan_ino, 0x8180, 2 * block_size, 1, orphan_block, 1, orphan_gen),
+            // mke2fs gives the orphan file one link; one with none is a deleted file.
+            .no_link => image.writeInode(d, orphan_ino, 0x8180, block_size, 0, orphan_block, 1, orphan_gen),
             .past_size => {
                 @memcpy(d[(orphan_block + 1) * block_size ..][0..block_size], d[orphan_block * block_size ..][0..block_size]);
                 image.writeInode(d, orphan_ino, 0x8180, block_size, 1, orphan_block, 2, orphan_gen);
