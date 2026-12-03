@@ -72,9 +72,10 @@ Four cases the answer does not settle:
 - **The address Silo finds itself.** The boundary resolves names itself, and that address never
   passes the network stack's rule. Proposed: "Every connection Silo opens on a computer's behalf, by
   address or by name, is held to the same rule."
-- **How long a resolved address stays valid.** The boundary remembers an address it gave for a
-  listed host for `max(TTL, 60 s) + 60 s`, with the upstream TTL capped at 3600 s
-  (`engine/src/helper/boundary/dns.zig`). A program that caches an address longer than that, such as
-  a long-lived worker or a runtime with a fixed cache, has its next connection refused until it
-  looks the name up again. How long Silo keeps a resolved address, and whether to match or extend
-  the DNS TTL, is polarzero's to rule.
+- **How long a resolved address stays valid.** The boundary sets a resolved address's expiry to
+  `max(TTL, 60 s) + 60 s` (`engine/src/helper/boundary/dns.zig`). Upstream TTLs are capped at
+  3,600 s. Another lookup refreshes the expiry. The bounded cache can also evict an address before
+  expiry. A program that holds an address past expiry or eviction, such as a long-lived worker or a
+  runtime with a fixed cache, has its next connection refused until it looks the name up again. How
+  long Silo keeps a resolved address, and whether to match or extend the DNS TTL, is polarzero's to
+  rule.

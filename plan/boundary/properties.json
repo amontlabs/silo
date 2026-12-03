@@ -4,13 +4,7 @@
     "says": "The record shows what was sent to each host for the traffic Silo opens, and the sizes for the rest, not only which hosts were reached.",
     "kind": "safety",
     "check": [
-      "live check",
-      "test"
-    ],
-    "at": [
-      "engine/test/record_stream_test.zig",
-      "engine/src/helper/decoders/decoders_test.zig",
-      "engine/src/helper/boundary/relay.zig"
+      "live check"
     ]
   },
   {
@@ -26,14 +20,7 @@
     "says": "Denied attempts are recorded: the host and the time as facts, the process as a report.",
     "kind": "safety",
     "check": [
-      "simulator",
-      "test"
-    ],
-    "at": [
-      "engine/test/record_stream_test.zig",
-      "engine/src/helper/boundary/relay.zig",
-      "engine/src/helper/boundary/dns.zig",
-      "engine/src/receipts/matcher/scenarios_test.zig"
+      "simulator"
     ]
   },
   {
@@ -71,12 +58,10 @@
     "says": "Swapping a secret into a request leaves every other byte of the request unchanged.",
     "kind": "safety",
     "check": [
-      "live check",
       "test"
     ],
     "at": [
-      "engine/src/helper/boundary/swap.zig",
-      "engine/src/helper/boundary/relay.zig"
+      "engine/src/helper/boundary/swap.zig"
     ]
   }
 ]

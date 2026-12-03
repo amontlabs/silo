@@ -5,8 +5,7 @@
     "kind": "safety",
     "check": [
       "simulator",
-      "test",
-      "live check"
+      "test"
     ],
     "at": [
       "engine/sim/matcher_sim.zig",

@@ -50,11 +50,6 @@
     "kind": "safety",
     "check": [
       "hostile test"
-    ],
-    "at": [
-      "engine/src/helper/daemon/gvproxy.zig",
-      "engine/src/helper/boundary/egress.zig",
-      "engine/src/helper/boundary/dns.zig"
     ]
   }
 ]
