@@ -14,6 +14,9 @@ const Mod = struct {
     libc: bool = true,
     /// Whether `zig build test` runs its tests. A module that is not is listed with its reason.
     tested: bool = true,
+    /// Whether `zig build test -Dlimits_profile=tiny` runs this module's tests. Modules that never
+    /// touch `core/limits.zig` compile and run the same code under both profiles.
+    tiny: bool = true,
     /// Whether it imports the C header as C reads it, as `silo_client_h`.
     header: bool = false,
     /// Whether it imports the path of the `silo` program this build makes, as `silo_bin`.
@@ -28,21 +31,21 @@ const Mod = struct {
 const modules = [_]Mod{
     // The core and the protocol: no libc, no system.
     .{ .name = "engine", .root = "src/engine.zig", .imports = &.{}, .libc = false },
-    .{ .name = "io", .root = "src/io/io.zig", .imports = &.{"engine"} },
+    .{ .name = "io", .root = "src/io/io.zig", .imports = &.{"engine"}, .tiny = false },
     // How a Mac reaches a computer over SSH: the managed entries, the include line, and the check `silo proxy` makes.
-    .{ .name = "ssh", .root = "src/ssh/ssh.zig", .imports = &.{"io"}, .step = "test-ssh", .about = "SSH access: the entries file, the include line, the proxy's check of ssh -G, descriptor passing and the relay" },
+    .{ .name = "ssh", .root = "src/ssh/ssh.zig", .imports = &.{"io"}, .tiny = false, .step = "test-ssh", .about = "SSH access: the entries file, the include line, the proxy's check of ssh -G, descriptor passing and the relay" },
     // The sign-in's helper side (`sign-in-from-a-computer`): link reading, the one-shot callback port on the Mac, the opener and the guest's `BROWSER` command. It reaches the system and imports no other module.
-    .{ .name = "signin", .root = "src/helper/signin/signin.zig", .imports = &.{}, .step = "test-signin", .about = "The sign-in's strict link reading, its one-shot loopback callback port, its opener and the guest's BROWSER command, live on loopback" },
+    .{ .name = "signin", .root = "src/helper/signin/signin.zig", .imports = &.{}, .tiny = false, .step = "test-signin", .about = "The sign-in's strict link reading, its one-shot loopback callback port, its opener and the guest's BROWSER command, live on loopback" },
     // The helper of a computer on a Mac: its lease and lock, its launchd job, gvproxy, and its
     // readers of the computer's report rings and console.
-    .{ .name = "helper_daemon", .root = "src/helper/daemon/daemon.zig", .imports = &.{"io"}, .step = "test-helper-daemon", .about = "The helper: lease, lock, launchd job, gvproxy, report rings, console, sign-in ports and secrets" },
-    .{ .name = "matcher", .root = "src/receipts/matcher/matcher.zig", .imports = &.{}, .libc = false, .step = "test-matcher", .about = "The report-to-fact matcher: the audit's synthetic runs and the trial MatcherRing's cases" },
-    .{ .name = "storage", .root = "src/helper/storage/storage.zig", .imports = &.{"matcher"}, .step = "test-storage", .about = "The helper's storage: deltas, restores, forks, thinning, the journal's observer and their fuzz targets" },
+    .{ .name = "helper_daemon", .root = "src/helper/daemon/daemon.zig", .imports = &.{"io"}, .tiny = false, .step = "test-helper-daemon", .about = "The helper: lease, lock, launchd job, gvproxy, report rings, console, sign-in ports and secrets" },
+    .{ .name = "matcher", .root = "src/receipts/matcher/matcher.zig", .imports = &.{}, .libc = false, .tiny = false, .step = "test-matcher", .about = "The report-to-fact matcher: the audit's synthetic runs and the trial MatcherRing's cases" },
+    .{ .name = "storage", .root = "src/helper/storage/storage.zig", .imports = &.{"matcher"}, .tiny = false, .step = "test-storage", .about = "The helper's storage: deltas, restores, forks, thinning, the journal's observer and their fuzz targets" },
     // The drivers: the local one, the mock of the tests, and the helper driver, which carries
     // effects out with the helpers, their storage, the SSH entries and the sign-in's opener.
     .{ .name = "drivers", .root = "src/drivers/driver.zig", .imports = &.{ "engine", "io", "helper_daemon", "storage", "ssh", "signin" }, .step = "test-drivers", .about = "The drivers: the sink, the local and mock drivers, and the helper driver against fake helpers" },
-    .{ .name = "recorder", .root = "src/recorder/recorder.zig", .imports = &.{ "engine", "io" } },
-    .{ .name = "receipts", .root = "src/receipts/export.zig", .imports = &.{"io"} },
+    .{ .name = "recorder", .root = "src/recorder/recorder.zig", .imports = &.{ "engine", "io" }, .tiny = false },
+    .{ .name = "receipts", .root = "src/receipts/export.zig", .imports = &.{"io"}, .tiny = false },
     .{ .name = "loop", .root = "src/loop/server.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "receipts" }, .step = "test-loop", .about = "The engine's loop: its server, the store, the record and its server, the vault, and its reads" },
     .{ .name = "client", .root = "src/client/client.zig", .imports = &.{ "engine", "io" } },
     .{ .name = "silo_client", .root = "src/client/c.zig", .imports = &.{ "engine", "io", "client" } },
@@ -50,26 +53,26 @@ const modules = [_]Mod{
     // `silo`, the command, on the client.
     .{ .name = "command", .root = "src/command/command.zig", .imports = &.{ "engine", "io", "client", "ssh" } },
     // The helper's decoders of model calls: no libc, no system, no other module.
-    .{ .name = "decoders", .root = "src/helper/decoders/decoders.zig", .imports = &.{}, .libc = false, .step = "test-decoders", .about = "The decoders of model calls: their facts, the program's account, the tools the provider runs, and their fuzz targets" },
+    .{ .name = "decoders", .root = "src/helper/decoders/decoders.zig", .imports = &.{}, .libc = false, .tiny = false, .step = "test-decoders", .about = "The decoders of model calls: their facts, the program's account, the tools the provider runs, and their fuzz targets" },
     // The helper's network boundary: TLS, HTTP/1.1, WebSocket, the secret swap and the search of
     // replies. It links OpenSSL, zstd, brotli and zlib (`linkBoundary`).
-    .{ .name = "boundary", .root = "src/helper/boundary/boundary.zig", .imports = &.{}, .native = true, .step = "test-boundary", .about = "The network boundary: TLS, HTTP/1.1, WebSocket, the secret swap, the search of replies, the policy's epochs, and the audits' exploits" },
+    .{ .name = "boundary", .root = "src/helper/boundary/boundary.zig", .imports = &.{}, .tiny = false, .native = true, .step = "test-boundary", .about = "The network boundary: TLS, HTTP/1.1, WebSocket, the secret swap, the search of replies, the policy's epochs, and the audits' exploits" },
     // The checks.
-    .{ .name = "source_check", .root = "check/source_check.zig", .imports = &.{}, .libc = false },
+    .{ .name = "source_check", .root = "check/source_check.zig", .imports = &.{}, .libc = false, .tiny = false },
     .{ .name = "sim", .root = "sim/sim.zig", .imports = &.{"engine"}, .libc = false },
-    .{ .name = "matcher_sim", .root = "sim/matcher_sim.zig", .imports = &.{"matcher"}, .libc = false, .step = "test-matcher-sim", .about = "The matcher's simulator's fixed seeds, scripted traces and planted faults" },
+    .{ .name = "matcher_sim", .root = "sim/matcher_sim.zig", .imports = &.{"matcher"}, .libc = false, .tiny = false, .step = "test-matcher-sim", .about = "The matcher's simulator's fixed seeds, scripted traces and planted faults" },
     // The helper's adapters: the decoders as the boundary reaches them, the report rings and
     // the journal's observer fed to the matcher, and the write hook over the delta store. It
     // links no C of its own: the boundary's comes with its module.
-    .{ .name = "helper_adapters", .root = "src/helper/adapters/adapters.zig", .imports = &.{ "decoders", "boundary", "helper_daemon", "matcher", "storage", "io" }, .step = "test-helper-adapters", .about = "The helper's adapters: decoders for the boundary, report rings and the observer into the matcher, and the write hook over the delta store" },
+    .{ .name = "helper_adapters", .root = "src/helper/adapters/adapters.zig", .imports = &.{ "decoders", "boundary", "helper_daemon", "matcher", "storage", "io" }, .tiny = false, .step = "test-helper-adapters", .about = "The helper's adapters: decoders for the boundary, report rings and the observer into the matcher, and the write hook over the delta store" },
     // `silo-helper`'s runs: the prep boot, a computer's managed helper, the control socket served
     // to every connection, and the process's own path, libkrun, signals and pty.
-    .{ .name = "helper_runner", .root = "src/helper/runner.zig", .imports = &.{ "io", "helper_daemon", "helper_adapters", "boundary", "decoders", "storage", "matcher", "signin" }, .step = "test-helper-runner", .about = "silo-helper's runs: the prep boot, the managed helper against a stand-in libkrun, its control socket, boundary, storage and gvproxy" },
+    .{ .name = "helper_runner", .root = "src/helper/runner.zig", .imports = &.{ "io", "helper_daemon", "helper_adapters", "boundary", "decoders", "storage", "matcher", "signin" }, .tiny = false, .step = "test-helper-runner", .about = "silo-helper's runs: the prep boot, the managed helper against a stand-in libkrun, its control socket, boundary, storage and gvproxy" },
     // `silo-helper`, the helper's program: its command line and its three ways of running.
-    .{ .name = "main_helper", .root = "src/main_helper.zig", .imports = &.{ "io", "helper_daemon", "helper_runner" }, .step = "test-main-helper", .about = "silo-helper's command line: the guard, the prep boot and run" },
-    .{ .name = "storage_sim", .root = "sim/storage_sim.zig", .imports = &.{"storage"}, .step = "test-storage-sim", .about = "The storage's simulator's fixed seeds and planted faults" },
+    .{ .name = "main_helper", .root = "src/main_helper.zig", .imports = &.{ "io", "helper_daemon", "helper_runner" }, .tiny = false, .step = "test-main-helper", .about = "silo-helper's command line: the guard, the prep boot and run" },
+    .{ .name = "storage_sim", .root = "sim/storage_sim.zig", .imports = &.{"storage"}, .tiny = false, .step = "test-storage-sim", .about = "The storage's simulator's fixed seeds and planted faults" },
     .{ .name = "loop_sim", .root = "sim/loop_sim.zig", .imports = &.{ "engine", "io", "recorder", "receipts", "loop" }, .step = "test-loop-sim", .about = "The loop's simulator's fixed seeds and planted faults" },
-    .{ .name = "helper_sim", .root = "sim/helper_sim.zig", .imports = &.{"helper_daemon"}, .step = "test-helper-sim", .about = "The helper world's simulator: fixed seeds, every action fired, every planted fault caught" },
+    .{ .name = "helper_sim", .root = "sim/helper_sim.zig", .imports = &.{"helper_daemon"}, .tiny = false, .step = "test-helper-sim", .about = "The helper world's simulator: fixed seeds, every action fired, every planted fault caught" },
     // What the suites share; its own code is tested through them, and it holds no test.
     .{ .name = "support", .root = "test/support.zig", .imports = &.{ "engine", "io", "loop", "drivers", "client" }, .tested = false },
     .{ .name = "test_auth", .root = "test/auth_hostile.zig", .imports = &suite_imports, .header = true, .step = "test-auth", .about = "Every call is authenticated: hostile peers, frames and secrets" },
@@ -175,7 +178,9 @@ pub fn build(b: *std.Build) void {
         const t = b.addTest(.{ .root_module = root, .filters = test_filters });
         const run = b.addRunArtifact(t);
         run.has_side_effects = rerun;
-        test_step.dependOn(&run.step);
+        if (limits_profile == .prod or m.tiny) {
+            test_step.dependOn(&run.step);
+        }
         if (m.step) |name| b.step(name, m.about).dependOn(&run.step);
     }
 
@@ -251,6 +256,15 @@ pub fn build(b: *std.Build) void {
     const helper_steps = b.option(u64, "helper_steps", "Steps of each history of the helper world's simulator (default 400)") orelse 400;
     run_helper_sim.addArgs(&.{ b.fmt("{d}", .{seed}), b.fmt("{d}", .{helper_seeds}), b.fmt("{d}", .{helper_steps}) });
     b.step("helper-sim", "Run the helper world's simulator: random histories, settles, probes and planted faults").dependOn(&run_helper_sim.step);
+
+    // Every simulator concurrently in one build graph.
+    const sims_step = b.step("sims", "Run every simulator concurrently: core (prod and tiny), loop, matcher, storage and helper");
+    sims_step.dependOn(&run_sim.step);
+    sims_step.dependOn(&run_sim_tiny.step);
+    sims_step.dependOn(&run_loop_sim.step);
+    sims_step.dependOn(&run_matcher_sim.step);
+    sims_step.dependOn(&run_storage_sim.step);
+    sims_step.dependOn(&run_helper_sim.step);
 
     // `silo-engine`, the engine's program.
     const engine_exe = b.addExecutable(.{ .name = "silo-engine", .root_module = moduleOf(made, "main_engine") });

@@ -103,10 +103,46 @@ pub fn frameVerdict(err: FrameError) FrameVerdict {
     };
 }
 
+/// Slicing-by-8 CRC32C tables (Castagnoli, reflected polynomial `0x82F6_3B78`). Kept local here
+/// because `protocol` has no dependency on `helper/storage`, which keeps its own table for the
+/// same reason.
+const crc32c_tables: [8][256]u32 = blk: {
+    @setEvalBranchQuota(50_000);
+    const poly: u32 = 0x82F6_3B78;
+    var t: [8][256]u32 = undefined;
+    for (&t[0], 0..) |*e, i| {
+        var c: u32 = i;
+        for (0..8) |_| c = (c >> 1) ^ ((c & 1) * poly);
+        e.* = c;
+    }
+    for (1..8) |k| {
+        for (0..256) |i| {
+            const prev = t[k - 1][i];
+            t[k][i] = (prev >> 8) ^ t[0][prev & 0xFF];
+        }
+    }
+    break :blk t;
+};
+
 pub fn crc32c(bytes: []const u8) u32 {
-    var crc = std.hash.crc.@"CRC-32/ISCSI".init();
-    crc.update(bytes);
-    return crc.final();
+    var c: u32 = 0xFFFF_FFFF;
+    var i: usize = 0;
+    while (i + 8 <= bytes.len) : (i += 8) {
+        const lo = std.mem.readInt(u32, bytes[i..][0..4], .little) ^ c;
+        const hi = std.mem.readInt(u32, bytes[i + 4 ..][0..4], .little);
+        c = crc32c_tables[7][lo & 0xFF] ^
+            crc32c_tables[6][(lo >> 8) & 0xFF] ^
+            crc32c_tables[5][(lo >> 16) & 0xFF] ^
+            crc32c_tables[4][lo >> 24] ^
+            crc32c_tables[3][hi & 0xFF] ^
+            crc32c_tables[2][(hi >> 8) & 0xFF] ^
+            crc32c_tables[1][(hi >> 16) & 0xFF] ^
+            crc32c_tables[0][hi >> 24];
+    }
+    while (i < bytes.len) : (i += 1) {
+        c = crc32c_tables[0][(c ^ bytes[i]) & 0xFF] ^ (c >> 8);
+    }
+    return ~c;
 }
 
 pub fn encodeHeader(header: Header, out: *[header_size]u8) void {
@@ -1408,4 +1444,15 @@ test "an accepted reply holds what its call names and nothing else" {
     var back: Reply = undefined;
     try decodeAll(Reply, bytes, &back);
     try testing.expectEqual(ids.make(OperationId, 7), back.accepted.op);
+}
+
+test "crc32c matches CRC-32/ISCSI across all lengths and alignments" {
+    try testing.expectEqual(@as(u32, 0xE306_9283), crc32c("123456789"));
+    var buf: [64]u8 = undefined;
+    for (&buf, 0..) |*b, i| b.* = @truncate(i *% 37 +% 11);
+    for (0..buf.len + 1) |len| {
+        var ref = std.hash.crc.@"CRC-32/ISCSI".init();
+        ref.update(buf[0..len]);
+        try testing.expectEqual(ref.final(), crc32c(buf[0..len]));
+    }
 }

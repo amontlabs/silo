@@ -29,7 +29,7 @@ const keychain = io.keychain;
 
 pub const Kind = enum { live, tombstone, orphan };
 
-const Entry = struct {
+pub const Entry = struct {
     used: bool,
     kind: Kind,
     /// The secret whose value it is; for an orphan, no secret of the state (`orphan_id`).
@@ -47,16 +47,48 @@ const orphan_id: api.SecretId = @fromBackingInt(0);
 
 pub const Vault = struct {
     gpa: std.mem.Allocator,
+    /// Fixed backing slab for the vault's first `limits.secrets` entries, allocated once so
+    /// `value` slices into them never move.
+    base: []Entry,
+    /// True when the vault allocated `base` itself and frees it on `deinit`.
+    owns_base: bool = true,
     /// Every entry, each allocated once and never moved: `value` hands out slices into them.
+    /// `entries.items[0..base.len]` point into `base`; any beyond were added by `reserve`.
     entries: std.ArrayList(*Entry),
+
+    /// Allocates and zeroes a reusable base slab of `limits.secrets` entries.
+    pub fn allocBase(gpa: std.mem.Allocator) error{OutOfMemory}![]Entry {
+        const base = try gpa.alloc(Entry, limits.secrets);
+        @memset(std.mem.sliceAsBytes(base), 0xAA);
+        for (base) |*e| {
+            e.used = false;
+            e.len = 0;
+            std.crypto.secureZero(u8, &e.bytes);
+        }
+        return base;
+    }
 
     /// A vault with room for a value of each secret the state can hold.
     pub fn init(gpa: std.mem.Allocator) error{OutOfMemory}!Vault {
-        var v: Vault = .{ .gpa = gpa, .entries = .empty };
-        errdefer v.deinit();
-        try v.entries.ensureTotalCapacity(gpa, limits.secrets);
-        for (0..limits.secrets) |_| try v.addEntry();
-        return v;
+        return initWithBase(gpa, null);
+    }
+
+    /// Like `init`, optionally reusing a caller-owned `base` slab of length `limits.secrets`.
+    /// `allocBase` and `wipe` poison `kind`, `id`, and `forms` with `0xAA` and zero `bytes`, so
+    /// reused entries start with the same uninitialized metadata pattern as fresh safe-mode memory.
+    pub fn initWithBase(gpa: std.mem.Allocator, base_opt: ?[]Entry) error{OutOfMemory}!Vault {
+        const owns_base = base_opt == null;
+        const base = if (base_opt) |b| b else try allocBase(gpa);
+        errdefer if (owns_base) gpa.free(base);
+        std.debug.assert(base.len == limits.secrets);
+        var entries: std.ArrayList(*Entry) = .empty;
+        errdefer entries.deinit(gpa);
+        try entries.ensureTotalCapacity(gpa, base.len);
+        for (base) |*e| {
+            std.debug.assert(!e.used);
+            entries.appendAssumeCapacity(e);
+        }
+        return .{ .gpa = gpa, .base = base, .owns_base = owns_base, .entries = entries };
     }
 
     fn addEntry(self: *Vault) error{OutOfMemory}!void {
@@ -69,16 +101,20 @@ pub const Vault = struct {
     }
 
     pub fn deinit(self: *Vault) void {
-        for (self.entries.items) |e| {
-            wipe(e);
-            self.gpa.destroy(e);
+        for (self.entries.items, 0..) |e, i| {
+            if (e.used) wipe(e);
+            if (i >= self.base.len) self.gpa.destroy(e);
         }
         self.entries.deinit(self.gpa);
+        if (self.owns_base) self.gpa.free(self.base);
     }
 
     fn wipe(e: *Entry) void {
         if (e.used) e.forms.wipe();
         std.crypto.secureZero(u8, &e.bytes);
+        @memset(std.mem.asBytes(&e.kind), 0xAA);
+        @memset(std.mem.asBytes(&e.id), 0xAA);
+        @memset(std.mem.asBytes(&e.forms), 0xAA);
         e.len = 0;
         e.used = false;
     }
@@ -94,7 +130,7 @@ pub const Vault = struct {
     /// `reserve` made for an add that did not happen. It allocates nothing.
     pub fn trim(self: *Vault) void {
         var i = self.entries.items.len;
-        while (i > limits.secrets) {
+        while (i > self.base.len) {
             i -= 1;
             const e = self.entries.items[i];
             if (e.used) continue;

@@ -266,91 +266,133 @@ test "fuzz the observer" {
 
 // --- The hook, against a model.
 
-test "every change lands only after its copies, across batches, discards and moments" {
+fn runDeltaModelSeed(alloc: std.mem.Allocator, seed: usize) !void {
     const blocks = 40;
-    for (1..120) |seed| {
-        var prng = std.Random.DefaultPrng.init(seed);
-        const r = prng.random();
-        var sim = io_mod.SimStorageIo.init(gpa, seed);
-        defer sim.deinit();
-        try delta.testDisk(&sim, blocks);
-        var store = try delta.Store.init(gpa, sim.storage(), .{}, .{});
-        defer store.deinit();
-        // The model: the disk the guest sees, and each taken checkpoint's image.
-        var model: [blocks * bs]u8 = undefined;
-        @memcpy(&model, sim.contents(chain.disk_name).?);
-        var taken: std.ArrayList(struct { id: u64, img: []u8 }) = .empty;
-        defer {
-            for (taken.items) |t| gpa.free(t.img);
-            taken.deinit(gpa);
-        }
-        var pending: ?struct { id: u64, img: []u8 } = null;
-        defer if (pending) |p| gpa.free(p.img);
-        const Req = struct { id: u64, off: u64, len: u64, bytes: []u8 };
-        var inflight: std.ArrayList(Req) = .empty;
-        defer {
-            for (inflight.items) |q| gpa.free(q.bytes);
-            inflight.deinit(gpa);
-        }
-        var next_req: u64 = 1;
-        var next_id: u64 = 1;
-        for (0..200) |_| {
-            switch (r.uintLessThan(u8, 6)) {
-                0, 1 => if (inflight.items.len < 2) {
-                    // A change of 1 to 16 blocks, often over blocks changed just before.
-                    const len_blocks = 1 + r.uintLessThan(u64, 16);
-                    const first = if (r.boolean()) r.uintLessThan(u64, 4) else r.uintLessThan(u64, blocks - len_blocks);
-                    const kind = r.enumValue(delta.Kind);
-                    const bytes = try gpa.alloc(u8, len_blocks * bs);
-                    switch (kind) {
-                        .write => r.bytes(bytes),
-                        .write_zeroes, .discard => @memset(bytes, 0),
-                    }
-                    _ = try store.submit(next_req, kind, first * bs, len_blocks * bs);
-                    try inflight.append(gpa, .{ .id = next_req, .off = first * bs, .len = len_blocks * bs, .bytes = bytes });
-                    next_req += 1;
-                },
-                2 => try store.flushBatch(),
-                3 => {
-                    var i: usize = 0;
-                    while (i < inflight.items.len) {
-                        const q = inflight.items[i];
-                        switch (try store.state(q.id)) {
-                            .waiting, .failed => i += 1,
-                            .released => {
-                                // Released: every block it changes has its copy on the drive.
-                                if (store.open) |o| {
-                                    for (q.off / bs..(q.off + q.len) / bs) |b| {
-                                        try testing.expect(o.copied.isSet(b) and !o.unflushed.isSet(b));
-                                    }
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    var sim = io_mod.SimStorageIo.init(alloc, seed);
+    defer sim.deinit();
+    try delta.testDisk(&sim, blocks);
+    var store = try delta.Store.init(alloc, sim.storage(), .{}, .{});
+    defer store.deinit();
+    // The model: the disk the guest sees, and each taken checkpoint's image.
+    var model: [blocks * bs]u8 = undefined;
+    @memcpy(&model, sim.contents(chain.disk_name) orelse return error.TestUnexpectedResult);
+    var got: [blocks * bs]u8 = undefined;
+    var done = try std.DynamicBitSetUnmanaged.initEmpty(alloc, blocks);
+    defer done.deinit(alloc);
+    var taken: std.ArrayList(struct { id: u64, img: []u8 }) = .empty;
+    defer {
+        for (taken.items) |t| alloc.free(t.img);
+        taken.deinit(alloc);
+    }
+    var pending: ?struct { id: u64, img: []u8 } = null;
+    defer if (pending) |p| alloc.free(p.img);
+    const Req = struct { id: u64, off: u64, len: u64, bytes: []u8 };
+    var inflight: std.ArrayList(Req) = .empty;
+    defer {
+        for (inflight.items) |q| alloc.free(q.bytes);
+        inflight.deinit(alloc);
+    }
+    var next_req: u64 = 1;
+    var next_id: u64 = 1;
+    for (0..200) |_| {
+        switch (r.uintLessThan(u8, 6)) {
+            0, 1 => if (inflight.items.len < 2) {
+                // A change of 1 to 16 blocks, often over blocks changed just before.
+                const len_blocks = 1 + r.uintLessThan(u64, 16);
+                const first = if (r.boolean()) r.uintLessThan(u64, 4) else r.uintLessThan(u64, blocks - len_blocks);
+                const kind = r.enumValue(delta.Kind);
+                const bytes = try alloc.alloc(u8, len_blocks * bs);
+                switch (kind) {
+                    .write => r.bytes(bytes),
+                    .write_zeroes, .discard => @memset(bytes, 0),
+                }
+                _ = try store.submit(next_req, kind, first * bs, len_blocks * bs);
+                try inflight.append(alloc, .{ .id = next_req, .off = first * bs, .len = len_blocks * bs, .bytes = bytes });
+                next_req += 1;
+            },
+            2 => try store.flushBatch(),
+            3 => {
+                var i: usize = 0;
+                while (i < inflight.items.len) {
+                    const q = inflight.items[i];
+                    switch (try store.state(q.id)) {
+                        .waiting, .failed => i += 1,
+                        .released => {
+                            // Released: every block it changes has its copy on the drive.
+                            if (store.open) |o| {
+                                for (q.off / bs..(q.off + q.len) / bs) |b| {
+                                    try testing.expect(o.copied.isSet(b) and !o.unflushed.isSet(b));
                                 }
-                                try store.land(q.id, q.bytes);
-                                @memcpy(model[q.off..][0..q.len], q.bytes);
-                                gpa.free(q.bytes);
-                                _ = inflight.orderedRemove(i);
-                            },
-                        }
+                            }
+                            try store.land(q.id, q.bytes);
+                            @memcpy(model[q.off..][0..q.len], q.bytes);
+                            alloc.free(q.bytes);
+                            _ = inflight.orderedRemove(i);
+                        },
                     }
-                },
-                4 => if (pending == null) {
-                    try store.moment(next_id);
-                    pending = .{ .id = next_id, .img = try gpa.dupe(u8, &model) };
-                    next_id += 1;
-                },
-                else => {
-                    const ids = try store.flushDisk();
-                    if (pending) |p| {
-                        try testing.expectEqual(@as(usize, 1), ids.len);
-                        try taken.append(gpa, .{ .id = p.id, .img = p.img });
-                        pending = null;
-                    }
-                },
-            }
-            for (taken.items) |t| {
-                const got = try chain.readImage(gpa, sim.storage(), t.id, blocks, false);
-                defer gpa.free(got);
-                try testing.expectEqualSlices(u8, t.img, got);
-            }
+                }
+            },
+            4 => if (pending == null) {
+                try store.moment(next_id);
+                pending = .{ .id = next_id, .img = try alloc.dupe(u8, &model) };
+                next_id += 1;
+            },
+            else => {
+                const ids = try store.flushDisk();
+                if (pending) |p| {
+                    try testing.expectEqual(@as(usize, 1), ids.len);
+                    try taken.append(alloc, .{ .id = p.id, .img = p.img });
+                    pending = null;
+                }
+            },
+        }
+        for (taken.items) |t| {
+            try chain.readImageInto(sim.storage(), t.id, blocks, &got, &done, false);
+            try testing.expectEqualSlices(u8, t.img, &got);
         }
     }
+}
+
+test "every change lands only after its copies, across batches, discards and moments" {
+    const seeds_end: usize = 120;
+    const workers_max: usize = 8;
+    const cpus = std.Thread.getCpuCount() catch 1;
+    const n_workers = @min(workers_max, @max(@as(usize, 1), cpus));
+    var next_seed: std.atomic.Value(usize) = .init(1);
+    var failed: std.atomic.Value(bool) = .init(false);
+    const Worker = struct {
+        dbg: std.heap.DebugAllocator(.{}) = .init,
+        err: ?anyerror = null,
+        fn run(self: *@This(), next: *std.atomic.Value(usize), fail_flag: *std.atomic.Value(bool)) void {
+            const alloc = self.dbg.allocator();
+            while (!fail_flag.load(.acquire)) {
+                const seed = next.fetchAdd(1, .monotonic);
+                if (seed >= seeds_end) return;
+                runDeltaModelSeed(alloc, seed) catch |err| {
+                    self.err = err;
+                    fail_flag.store(true, .release);
+                    return;
+                };
+            }
+        }
+    };
+    var states: [workers_max]Worker = @splat(.{});
+    var threads: [workers_max - 1]?std.Thread = @splat(null);
+    for (1..n_workers) |i| {
+        threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &states[i], &next_seed, &failed }) catch null;
+    }
+    states[0].run(&next_seed, &failed);
+    for (threads) |maybe_t| {
+        if (maybe_t) |t| t.join();
+    }
+    var leaked = false;
+    for (states[0..n_workers]) |*s| {
+        if (s.dbg.deinit() == .leak) leaked = true;
+    }
+    for (states[0..n_workers]) |*s| {
+        if (s.err) |err| return err;
+    }
+    if (leaked) return error.MemoryLeak;
 }

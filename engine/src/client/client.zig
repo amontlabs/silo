@@ -1267,6 +1267,16 @@ test "every failure caught and every case read in this file is named" {
     }
 }
 
+/// Base directory for test sockets: `$ATELIER_TMP` when short enough to keep Unix domain socket
+/// paths well under macOS's 104-byte `sun_path` limit (matching `test/support.zig`), else `/tmp`.
+fn testTmpBase() []const u8 {
+    if (sys.getenv("ATELIER_TMP")) |t| {
+        const trimmed = std.mem.trimEnd(u8, t, "/");
+        if (trimmed.len > 0 and trimmed.len < 40) return trimmed;
+    }
+    return "/tmp";
+}
+
 /// A socket that takes one connection and keeps the role its `hello` gives.
 const HelloListener = struct {
     dir: sys.PathBuf = undefined,
@@ -1277,7 +1287,7 @@ const HelloListener = struct {
     fn start(self: *HelloListener) !std.Thread {
         var rnd: [4]u8 = undefined;
         try sys.randomBytes(&rnd);
-        const dir = try sys.pathZ(&self.dir, "/tmp/silo-client-{x}", .{std.mem.readInt(u32, &rnd, .little)});
+        const dir = try sys.pathZ(&self.dir, "{s}/silo-client-{x}", .{ testTmpBase(), std.mem.readInt(u32, &rnd, .little) });
         self.dir_len = dir.len;
         try sys.mkdirPrivate(dir);
         var buf: sys.PathBuf = undefined;
@@ -1569,7 +1579,7 @@ const RebuiltEngine = struct {
 
         var rnd: [4]u8 = undefined;
         try sys.randomBytes(&rnd);
-        const dir = try sys.pathZ(&self.dir, "/tmp/silo-pin-{x}", .{std.mem.readInt(u32, &rnd, .little)});
+        const dir = try sys.pathZ(&self.dir, "{s}/silo-pin-{x}", .{ testTmpBase(), std.mem.readInt(u32, &rnd, .little) });
         self.dir_len = dir.len;
         try sys.mkdirPrivate(dir);
         var buf: sys.PathBuf = undefined;

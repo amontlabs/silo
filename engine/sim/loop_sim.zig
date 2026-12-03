@@ -204,6 +204,12 @@ pub const Stats = struct {
     /// Times `engine/` was lost, and put back.
     engines_lost: u64 = 0,
     engines_put_back: u64 = 0,
+
+    fn add(dst: *Stats, src: *const Stats) void {
+        inline for (@typeInfo(Stats).@"struct".field_names) |name| {
+            @field(dst, name) += @field(src, name);
+        }
+    }
 };
 
 const data_path = "/data";
@@ -241,6 +247,8 @@ pub const Options = struct {
     /// A fault planted in the check of receipts, to show it catches a receipt that leaves out
     /// the line saying the computer went back to a checkpoint. Never set but by its test.
     drop_restore_notice: bool = false,
+    /// Optional caller-owned runtime buffers (`runtime.Buffers`) reused across simulated restarts.
+    buffers: ?loop.runtime.Buffers = null,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -488,7 +496,7 @@ pub const World = struct {
             .values_swapped => true,
             .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .descriptor_leaked, .vault_not_told, .label_from_value, .unlabelled_catch_up, .memory_only_vault, .ack_before_flush, .parent_rewritten => false,
         };
-        try p.open(w.gpa, &w.ops, .{ .data = data_path, .save_every = w.opts.save_every, .segment_size_max = w.opts.segment_size_max, .unlabelled_catch_up = unlabelled, .item_digest_only = item_digest_only, .keychain = kc });
+        try p.open(w.gpa, &w.ops, .{ .data = data_path, .save_every = w.opts.save_every, .segment_size_max = w.opts.segment_size_max, .unlabelled_catch_up = unlabelled, .item_digest_only = item_digest_only, .keychain = kc, .buffers = w.opts.buffers });
         return p;
     }
 
@@ -1777,28 +1785,128 @@ pub fn cleanCalls(gpa: Allocator, opts: Options) !u64 {
 
 /// Runs the scripted history once for every `stride`-th call the process makes and every effect,
 /// the fault on that call; after the history, the machine stops again as each kind of crash, or
+const workers_max: usize = 16;
+
+fn workerCount(tasks: usize) usize {
+    const cpus = std.Thread.getCpuCount() catch 1;
+    return @min(workers_max, @min(@max(tasks, 1), @max(cpus, 1)));
+}
+
 /// cleanly. Every fault must strike its call.
 pub fn sweep(gpa: Allocator, opts: Options, stride: u64, stats: *Stats) !?Violation {
     const total = try cleanCalls(gpa, opts);
+    if (total == 0) return null;
     const ends = [_]?sim_sys.Crash{ null, .lose_all, .keep_first, .zero_fill, .out_of_order };
-    var k: u64 = 1;
-    var turn: usize = 0;
-    while (k <= total) : (k += stride) {
-        for (std.enums.values(sim_sys.Effect)) |effect| {
-            var o = opts;
-            o.seed = opts.seed *% 7919 +% k;
-            const end = ends[turn % ends.len];
-            turn += 1;
-            const found = runScenario(gpa, o, .{ .at = k, .effect = effect }, end, stats) catch |err| {
-                std.debug.print("call {d} of {d}, {t}: {t}\n", .{ k, total, effect, err });
-                return err;
+    const effects = std.enums.values(sim_sys.Effect);
+    const call_slots: usize = @intCast((total - 1) / stride + 1);
+    const total_tasks = call_slots * effects.len;
+    const n_workers = workerCount(total_tasks);
+    var next_task: std.atomic.Value(usize) = .init(0);
+    var stop_at: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
+
+    const Ctx = struct {
+        opts: Options,
+        stride: u64,
+        total: u64,
+        total_tasks: usize,
+        next_task: *std.atomic.Value(usize),
+        stop_at: *std.atomic.Value(usize),
+    };
+    const Worker = struct {
+        dbg: std.heap.DebugAllocator(.{}) = .init,
+        local: Stats = .{},
+        fail_idx: usize = std.math.maxInt(usize),
+        fail_k: u64 = 0,
+        fail_effect: sim_sys.Effect = .crash,
+        fail_end: ?sim_sys.Crash = null,
+        v: ?Violation = null,
+        err: ?anyerror = null,
+
+        fn run(self: *@This(), ctx: *const Ctx) void {
+            const alloc = self.dbg.allocator();
+            const buffers = loop.runtime.Buffers.init(alloc) catch |err| {
+                self.err = err;
+                self.fail_idx = 0;
+                _ = ctx.stop_at.fetchMin(0, .acq_rel);
+                return;
             };
-            if (found) |v| {
-                std.debug.print("call {d} of {d}, {t}, then {?t}: {t} at step {d}: {s}\n", .{ k, total, effect, end, v.property, v.step, v.text() });
-                return v;
+            defer buffers.deinit(alloc);
+            while (true) {
+                const idx = ctx.next_task.fetchAdd(1, .monotonic);
+                if (idx >= ctx.total_tasks or idx >= ctx.stop_at.load(.acquire)) return;
+                const k: u64 = 1 + @as(u64, @intCast(idx / effects.len)) * ctx.stride;
+                const effect = effects[idx % effects.len];
+                var o = ctx.opts;
+                o.seed = ctx.opts.seed *% 7919 +% k;
+                o.buffers = buffers;
+                const end = ends[idx % ends.len];
+                const found = runScenario(alloc, o, .{ .at = k, .effect = effect }, end, &self.local) catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    self.fail_k = k;
+                    self.fail_effect = effect;
+                    _ = ctx.stop_at.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                if (found) |v| {
+                    self.v = v;
+                    self.fail_idx = idx;
+                    self.fail_k = k;
+                    self.fail_effect = effect;
+                    self.fail_end = end;
+                    _ = ctx.stop_at.fetchMin(idx, .acq_rel);
+                    return;
+                }
             }
         }
+    };
+    const ctx: Ctx = .{
+        .opts = opts,
+        .stride = stride,
+        .total = total,
+        .total_tasks = total_tasks,
+        .next_task = &next_task,
+        .stop_at = &stop_at,
+    };
+    var states: [workers_max]Worker = @splat(.{});
+    var threads: [workers_max - 1]?std.Thread = @splat(null);
+    for (1..n_workers) |i| {
+        threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &states[i], &ctx }) catch null;
     }
+    states[0].run(&ctx);
+    for (threads) |maybe_t| {
+        if (maybe_t) |t| t.join();
+    }
+    // Deinit each worker's DebugAllocator serially after join so leak logging never races on the
+    // test runner's error counter.
+    var leaked = false;
+    for (states[0..n_workers]) |*s| {
+        if (s.dbg.deinit() == .leak) leaked = true;
+    }
+    var best_idx: usize = std.math.maxInt(usize);
+    var best_worker: ?usize = null;
+    for (states[0..n_workers], 0..) |*s, i| {
+        stats.add(&s.local);
+        if ((s.err != null or s.v != null) and s.fail_idx < best_idx) {
+            best_idx = s.fail_idx;
+            best_worker = i;
+        }
+    }
+    if (best_worker) |bi| {
+        const s = &states[bi];
+        if (s.err) |err| {
+            if (s.fail_k != 0) std.debug.print("call {d} of {d}, {t}: {t}\n", .{ s.fail_k, total, s.fail_effect, err });
+            return err;
+        }
+        if (s.v) |v| {
+            std.debug.print("call {d} of {d}, {t}, then {?t}: {t} at step {d}: {s}\n", .{ s.fail_k, total, s.fail_effect, s.fail_end, v.property, v.step, v.text() });
+            return v;
+        }
+    }
+    for (states[0..n_workers]) |*s| {
+        if (s.err) |err| return err;
+    }
+    if (leaked) return error.MemoryLeak;
     return null;
 }
 
@@ -2069,11 +2177,15 @@ fn checkNoSecret(gpa: Allocator, machine: *const SimSys, values: []const Values,
 /// where no secret is deleted before its value is seen. A random history may delete a secret
 /// and then see its value, which is no secret then.
 pub fn differential(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, stats: *Stats) !?Violation {
+    return differentialWithBuffers(gpa, seed, steps, planted, null, stats);
+}
+
+fn differentialWithBuffers(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, buffers: ?loop.runtime.Buffers, stats: *Stats) !?Violation {
     var machines: [2]SimSys = .{ .init(gpa, .{ .seed = seed }), .init(gpa, .{ .seed = seed }) };
     defer for (&machines) |*m| m.deinit();
     const runs = [2]Values{ values_a, values_b };
     for (&machines, runs) |*machine, values| {
-        var w: World = try .init(gpa, machine, .{ .seed = seed, .values = values, .planted = planted });
+        var w: World = try .init(gpa, machine, .{ .seed = seed, .values = values, .planted = planted, .buffers = buffers });
         defer w.deinit();
         w.watch();
         if (steps) |n| {
@@ -2147,10 +2259,14 @@ pub fn differential(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, st
 /// limits the ring turns over in either, so some operations end after the events that started
 /// them left it; with the default ones it does not, and `runtime.zig` tests that case alone.
 pub fn stopsDifferential(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, stats: *Stats) !?Violation {
+    return stopsDifferentialWithBuffers(gpa, seed, steps, planted, null, stats);
+}
+
+fn stopsDifferentialWithBuffers(gpa: Allocator, seed: u64, steps: ?u64, planted: Planted, buffers: ?loop.runtime.Buffers, stats: *Stats) !?Violation {
     var machines: [2]SimSys = .{ .init(gpa, .{ .seed = seed }), .init(gpa, .{ .seed = seed }) };
     defer for (&machines) |*m| m.deinit();
     for (&machines, [2]bool{ false, true }) |*machine, stops| {
-        var w: World = try .init(gpa, machine, .{ .seed = seed, .planted = planted, .stop_before_lines = stops, .keyed_answers = true });
+        var w: World = try .init(gpa, machine, .{ .seed = seed, .planted = planted, .stop_before_lines = stops, .keyed_answers = true, .buffers = buffers });
         defer w.deinit();
         w.watch();
         if (steps) |n| {
@@ -2290,15 +2406,19 @@ fn add(total: *Stats, more: *const Stats) void {
 
 /// Runs the history that shows the fault planted for `property` caught.
 pub fn runPlanted(gpa: Allocator, property: Property, stats: *Stats) !?Violation {
+    return runPlantedWithBuffers(gpa, property, null, stats);
+}
+
+fn runPlantedWithBuffers(gpa: Allocator, property: Property, buffers: ?loop.runtime.Buffers, stats: *Stats) !?Violation {
     const planted = plants.get(property);
     return switch (planted) {
-        .label_from_value => differential(gpa, 1, null, planted, stats),
-        .unlabelled_catch_up => stopsDifferential(gpa, 1, null, planted, stats),
+        .label_from_value => differentialWithBuffers(gpa, 1, null, planted, buffers, stats),
+        .unlabelled_catch_up => stopsDifferentialWithBuffers(gpa, 1, null, planted, buffers, stats),
         // A descriptor left open shows when the process stops without a crash.
-        .descriptor_leaked => runScenario(gpa, .{ .seed = 1, .planted = planted }, null, null, stats),
+        .descriptor_leaked => runScenario(gpa, .{ .seed = 1, .planted = planted, .buffers = buffers }, null, null, stats),
         // The machine stops right after the source's lines, before any input flushes them.
-        .ack_before_flush => runActions(gpa, .{ .seed = 1, .planted = planted }, &source_scenario, null, .lose_all, stats),
-        .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .vault_not_told, .memory_only_vault, .values_swapped, .parent_rewritten => runScenario(gpa, .{ .seed = 1, .planted = planted }, null, .lose_all, stats),
+        .ack_before_flush => runActions(gpa, .{ .seed = 1, .planted = planted, .buffers = buffers }, &source_scenario, null, .lose_all, stats),
+        .none, .layout_damaged, .write_refused, .state_broken, .nothing_flushed, .input_not_recorded, .record_damaged, .vault_not_told, .memory_only_vault, .values_swapped, .parent_rewritten => runScenario(gpa, .{ .seed = 1, .planted = planted, .buffers = buffers }, null, .lose_all, stats),
     };
 }
 
@@ -2323,35 +2443,129 @@ pub fn main(init: std.process.Init) !void {
     var stats: Stats = .{};
     var failed = false;
     if (try sweep(gpa, .{ .seed = first }, stride, &stats)) |_| failed = true;
-    var seed = first;
-    while (seed < first + seeds and !failed) : (seed += 1) {
-        if (try runRandom(gpa, .{ .seed = seed }, steps, &stats)) |v| {
-            std.debug.print("seed {d}: {t} at step {d}: {s}\n", .{ seed, v.property, v.step, v.text() });
-            failed = true;
-        }
-        if (try differential(gpa, seed, steps / 4, .none, &stats)) |v| {
-            std.debug.print("seed {d}, the secret's value changed: {t}: {s}\n", .{ seed, v.property, v.text() });
-            failed = true;
-        }
-        if (try stopsDifferential(gpa, seed, steps / 4, .none, &stats)) |v| {
-            std.debug.print("seed {d}, stops before the record's lines: {t}: {s}\n", .{ seed, v.property, v.text() });
-            failed = true;
-        }
-    }
     if (!failed) {
-        if (try differential(gpa, first, null, .none, &stats)) |v| {
-            std.debug.print("the scripted history, the secret's value changed: {t}: {s}\n", .{ v.property, v.text() });
-            failed = true;
+        const TaskKind = enum { random, diff_random, stops_random, diff_script, stops_script, rebuild };
+        const Task = struct { kind: TaskKind, seed: u64 };
+        const tasks_len: usize = @intCast(seeds * 3 + 3);
+        const tasks = try init.arena.allocator().alloc(Task, tasks_len);
+        var ti: usize = 0;
+        var seed = first;
+        while (seed < first + seeds) : (seed += 1) {
+            tasks[ti] = .{ .kind = .random, .seed = seed };
+            ti += 1;
+            tasks[ti] = .{ .kind = .diff_random, .seed = seed };
+            ti += 1;
+            tasks[ti] = .{ .kind = .stops_random, .seed = seed };
+            ti += 1;
         }
-        if (try stopsDifferential(gpa, first, null, .none, &stats)) |v| {
-            std.debug.print("the scripted history of stops: {t}: {s}\n", .{ v.property, v.text() });
-            failed = true;
+        tasks[ti] = .{ .kind = .diff_script, .seed = first };
+        ti += 1;
+        tasks[ti] = .{ .kind = .stops_script, .seed = first };
+        ti += 1;
+        tasks[ti] = .{ .kind = .rebuild, .seed = first };
+
+        const n_workers = workerCount(tasks.len);
+        var next_task: std.atomic.Value(usize) = .init(0);
+        var stop_at: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
+        const TCtx = struct {
+            steps: u64,
+            tasks: []const Task,
+            next_task: *std.atomic.Value(usize),
+            stop_at: *std.atomic.Value(usize),
+        };
+        const TWorker = struct {
+            dbg: std.heap.DebugAllocator(.{}) = .init,
+            local: Stats = .{},
+            fail_idx: usize = std.math.maxInt(usize),
+            v: ?Violation = null,
+            err: ?anyerror = null,
+
+            fn run(self: *@This(), ctx: *const TCtx) void {
+                const alloc = self.dbg.allocator();
+                const buffers = loop.runtime.Buffers.init(alloc) catch |err| {
+                    self.err = err;
+                    self.fail_idx = 0;
+                    _ = ctx.stop_at.fetchMin(0, .acq_rel);
+                    return;
+                };
+                defer buffers.deinit(alloc);
+                while (true) {
+                    const idx = ctx.next_task.fetchAdd(1, .monotonic);
+                    if (idx >= ctx.tasks.len or idx >= ctx.stop_at.load(.acquire)) return;
+                    const t = ctx.tasks[idx];
+                    const res: anyerror!?Violation = switch (t.kind) {
+                        .random => runRandom(alloc, .{ .seed = t.seed, .buffers = buffers }, ctx.steps, &self.local),
+                        .diff_random => differentialWithBuffers(alloc, t.seed, ctx.steps / 4, .none, buffers, &self.local),
+                        .stops_random => stopsDifferentialWithBuffers(alloc, t.seed, ctx.steps / 4, .none, buffers, &self.local),
+                        .diff_script => differentialWithBuffers(alloc, t.seed, null, .none, buffers, &self.local),
+                        .stops_script => stopsDifferentialWithBuffers(alloc, t.seed, null, .none, buffers, &self.local),
+                        .rebuild => runActions(alloc, .{ .seed = t.seed, .buffers = buffers }, &rebuild_scenario, null, .lose_all, &self.local),
+                    };
+                    const maybe_v = res catch |err| {
+                        self.err = err;
+                        self.fail_idx = idx;
+                        _ = ctx.stop_at.fetchMin(idx, .acq_rel);
+                        return;
+                    };
+                    if (maybe_v) |v| {
+                        self.v = v;
+                        self.fail_idx = idx;
+                        _ = ctx.stop_at.fetchMin(idx, .acq_rel);
+                        return;
+                    }
+                }
+            }
+        };
+        const tctx: TCtx = .{
+            .steps = steps,
+            .tasks = tasks,
+            .next_task = &next_task,
+            .stop_at = &stop_at,
+        };
+        var tstates: [workers_max]TWorker = @splat(.{});
+        var tthreads: [workers_max - 1]?std.Thread = @splat(null);
+        for (1..n_workers) |i| {
+            tthreads[i - 1] = std.Thread.spawn(.{}, TWorker.run, .{ &tstates[i], &tctx }) catch null;
         }
+        tstates[0].run(&tctx);
+        for (tthreads) |maybe_t| {
+            if (maybe_t) |t| t.join();
+        }
+        var leaked = false;
+        for (tstates[0..n_workers]) |*s| {
+            if (s.dbg.deinit() == .leak) leaked = true;
+        }
+        var best_idx: usize = std.math.maxInt(usize);
+        var best_worker: ?usize = null;
+        for (tstates[0..n_workers], 0..) |*s, i| {
+            stats.add(&s.local);
+            if ((s.err != null or s.v != null) and s.fail_idx < best_idx) {
+                best_idx = s.fail_idx;
+                best_worker = i;
+            }
+        }
+        if (best_worker) |bi| {
+            const s = &tstates[bi];
+            if (s.err) |err| return err;
+            if (s.v) |v| {
+                const t = tasks[s.fail_idx];
+                switch (t.kind) {
+                    .random => std.debug.print("seed {d}: {t} at step {d}: {s}\n", .{ t.seed, v.property, v.step, v.text() }),
+                    .diff_random => std.debug.print("seed {d}, the secret's value changed: {t}: {s}\n", .{ t.seed, v.property, v.text() }),
+                    .stops_random => std.debug.print("seed {d}, stops before the record's lines: {t}: {s}\n", .{ t.seed, v.property, v.text() }),
+                    .diff_script => std.debug.print("the scripted history, the secret's value changed: {t}: {s}\n", .{ v.property, v.text() }),
+                    .stops_script => std.debug.print("the scripted history of stops: {t}: {s}\n", .{ v.property, v.text() }),
+                    .rebuild => std.debug.print("the history whose engine/ is lost and put back: {t}: {s}\n", .{ v.property, v.text() }),
+                }
+                failed = true;
+            }
+        } else {
+            for (tstates[0..n_workers]) |*s| {
+                if (s.err) |err| return err;
+            }
+        }
+        if (leaked) return error.MemoryLeak;
     }
-    if (!failed) if (try runActions(gpa, .{ .seed = first }, &rebuild_scenario, null, .lose_all, &stats)) |v| {
-        std.debug.print("the history whose engine/ is lost and put back: {t}: {s}\n", .{ v.property, v.text() });
-        failed = true;
-    };
     std.debug.print("loop-sim: {d} values refilled, {d} acknowledged lines checked, {d} receipts compared, {d} engine/ lost and {d} put back\n", .{ stats.values_refilled, stats.acked_lines_checked, stats.receipts_compared, stats.engines_lost, stats.engines_put_back });
     std.debug.print("loop-sim: {d} runs, {d} faults struck, {d} actions, {d} inputs acknowledged, {d} starts, {d} stops by a fault, {d} crashes, {d} warm restarts, {d} saves, {d} segments rotated, {d} scopes verified, {d} calls refused, {d} values redacted, {d} wall jumps, {d} record files compared, {d} bytes scanned for secrets, {d} stops before lines ({d} of registers, {d} of programs' words, {d} of ticks that expired a link), {d} lines compared after them\n", .{
         stats.runs,            stats.faults_struck,      stats.actions,               stats.inputs_acked,             stats.starts,
@@ -2415,30 +2629,38 @@ test "a failure or a crash at every seventh call loses no acknowledged input, an
 }
 
 test "random histories with crashes, faults and clock jumps hold" {
+    const buffers = try loop.runtime.Buffers.init(testing.allocator);
+    defer buffers.deinit(testing.allocator);
     var stats: Stats = .{};
-    for ([_]u64{ 1, 2 }) |seed| try expectNone(try runRandom(testing.allocator, .{ .seed = seed }, 400, &stats));
+    for ([_]u64{ 1, 2 }) |seed| try expectNone(try runRandom(testing.allocator, .{ .seed = seed, .buffers = buffers }, 400, &stats));
     try testing.expect(stats.crashes > 0);
 }
 
 test "no secret's value is ever written, and the record is the same whatever it is" {
+    const buffers = try loop.runtime.Buffers.init(testing.allocator);
+    defer buffers.deinit(testing.allocator);
     var stats: Stats = .{};
-    try expectNone(try differential(testing.allocator, 1, null, .none, &stats));
-    try expectNone(try differential(testing.allocator, 5, 150, .none, &stats));
+    try expectNone(try differentialWithBuffers(testing.allocator, 1, null, .none, buffers, &stats));
+    try expectNone(try differentialWithBuffers(testing.allocator, 5, 150, .none, buffers, &stats));
     try testing.expect(stats.files_compared > 0 and stats.bytes_scanned > 0);
 }
 
 test "a stop between an input's slot and its lines changes no line of the record but its time" {
+    const buffers = try loop.runtime.Buffers.init(testing.allocator);
+    defer buffers.deinit(testing.allocator);
     var stats: Stats = .{};
-    try expectNone(try stopsDifferential(testing.allocator, 1, null, .none, &stats));
+    try expectNone(try stopsDifferentialWithBuffers(testing.allocator, 1, null, .none, buffers, &stats));
     const scripted = stats.stops_before_lines;
     try testing.expect(scripted >= 10);
-    for ([_]u64{ 1, 2, 3 }) |seed| try expectNone(try stopsDifferential(testing.allocator, seed, 400, .none, &stats));
+    for ([_]u64{ 1, 2, 3 }) |seed| try expectNone(try stopsDifferentialWithBuffers(testing.allocator, seed, 400, .none, buffers, &stats));
     try testing.expect(stats.stops_before_lines > scripted and stats.lines_compared > 200);
 }
 
 test "the run with stops stops before the lines of every kind of input, a tick that expires a link among them" {
+    const buffers = try loop.runtime.Buffers.init(testing.allocator);
+    defer buffers.deinit(testing.allocator);
     var stats: Stats = .{};
-    try expectNone(try stopsDifferential(testing.allocator, 1, null, .none, &stats));
+    try expectNone(try stopsDifferentialWithBuffers(testing.allocator, 1, null, .none, buffers, &stats));
     if (stats.stops_before_register == 0 or stats.stops_before_observation < 2 or stats.stops_before_expiry == 0) {
         std.debug.print("stops before the lines of {d} registers, {d} programs' words and {d} ticks that expired a link\n", .{ stats.stops_before_register, stats.stops_before_observation, stats.stops_before_expiry });
         return error.TestUnexpectedResult;
@@ -2446,9 +2668,11 @@ test "the run with stops stops before the lines of every kind of input, a tick t
 }
 
 test "every check catches the fault planted for it, and no other check does first" {
+    const buffers = try loop.runtime.Buffers.init(testing.allocator);
+    defer buffers.deinit(testing.allocator);
     for (std.enums.values(Property)) |property| {
         var stats: Stats = .{};
-        const v = (try runPlanted(testing.allocator, property, &stats)) orelse {
+        const v = (try runPlantedWithBuffers(testing.allocator, property, buffers, &stats)) orelse {
             std.debug.print("{t}: the fault planted for it was not caught\n", .{property});
             return error.TestUnexpectedResult;
         };

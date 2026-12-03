@@ -16,9 +16,8 @@
 //! little-endian. A reader states the versions it reads and refuses any other.
 
 const std = @import("std");
-const engine = @import("engine");
 
-const api = engine.api;
+const api = @import("engine").api;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const magic = "SILOREC\x00".*;

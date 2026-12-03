@@ -129,6 +129,7 @@ const ForkRec = struct {
     job: ?fork.Job,
     made: bool = false,
     source: []u8,
+    expected: ?[]u8 = null,
 };
 
 const Crashed = error{Crashed};
@@ -144,6 +145,8 @@ const World = struct {
     // The guest.
     logical: []u8,
     want: []u8,
+    check_buf: []u8,
+    check_done: std.DynamicBitSetUnmanaged,
     journal: image.Journal = .{},
     dirty: std.ArrayList(u64) = .empty,
     committed: std.ArrayList(u64) = .empty,
@@ -171,6 +174,8 @@ const World = struct {
             .prng = .init(seed),
             .logical = try a.alloc(u8, disk_blocks * bs),
             .want = try a.alloc(u8, disk_blocks * bs),
+            .check_buf = try a.alloc(u8, disk_blocks * bs),
+            .check_done = try std.DynamicBitSetUnmanaged.initEmpty(a, disk_blocks),
         };
         try image.format(w.logical, true);
         // The login file and the transcript, made at the start.
@@ -517,7 +522,8 @@ const World = struct {
         const id = w.next_fork;
         w.next_fork += 1;
         var job = fork.Job.start(w.st(), .{ .fork = parent.id }, id, &tokens) catch |err| return w.opFailed("a grandchild's start", err);
-        const src = if (parent.made) try w.a.dupe(u8, w.sim.contents(forkName(parent.id)) orelse "") else parent.source;
+        var nb: [io.name_max]u8 = undefined;
+        const src = if (parent.made) try w.a.dupe(u8, w.sim.contents(chain.fork_raw(&nb, parent.id)) orelse "") else parent.source;
         // A grandchild runs to its end at once, while its parent may still be half made.
         for (0..8) |_| {
             if (job.isMade()) break;
@@ -552,35 +558,29 @@ const World = struct {
         }
     }
 
-    fn forkName(id: u64) []const u8 {
-        const S = struct {
-            var buf: [io.name_max]u8 = undefined;
-        };
-        return chain.fork_raw(&S.buf, id);
-    }
-
     // --- The laws.
 
     fn check(w: *World) void {
         w.sim.quiet = true;
         defer w.sim.quiet = false;
         for (w.kept.items) |c| {
-            const got = chain.readImage(w.a, w.sim.storage(), c.id, disk_blocks, plantedOf(w.fault).skip_crc) catch |err| {
+            chain.readImageInto(w.sim.storage(), c.id, disk_blocks, w.check_buf, &w.check_done, plantedOf(w.fault).skip_crc) catch |err| {
                 w.fail(.checkpoints_read_back_as_taken, "checkpoint {d} does not read: {s}", .{ c.id, @errorName(err) });
                 return;
             };
-            if (!std.mem.eql(u8, got, c.image)) {
-                const at = std.mem.indexOfDiff(u8, got, c.image) orelse 0;
+            if (!std.mem.eql(u8, w.check_buf, c.image)) {
+                const at = std.mem.indexOfDiff(u8, w.check_buf, c.image) orelse 0;
                 w.fail(.checkpoints_read_back_as_taken, "checkpoint {d} reads other bytes at block {d}", .{ c.id, at / bs });
                 return;
             }
         }
-        for (w.forks.items) |f| {
+        var nb: [io.name_max]u8 = undefined;
+        for (w.forks.items) |*f| {
             if (!f.made) continue;
             const grand = f.parent != null;
             const isolation: Law = if (grand) .grandchild_holds_its_source else .fork_holds_its_source;
             const clean: Law = if (grand) .grandchild_holds_no_login_of_main else .fork_holds_no_login_of_main;
-            const disk = w.sim.contents(forkName(f.id)) orelse {
+            const disk = w.sim.contents(chain.fork_raw(&nb, f.id)) orelse {
                 w.fail(isolation, "fork {d} recorded made has no disk", .{f.id});
                 return;
             };
@@ -593,9 +593,13 @@ const World = struct {
                 return;
             }
             // The whole disk is its source's, as the scrub's rules make it.
-            const want = expectedFork(w.a, f.source) catch |err| {
-                w.fail(isolation, "fork {d}'s source does not read: {s}", .{ f.id, @errorName(err) });
-                return;
+            const want = f.expected orelse blk: {
+                const made_want = expectedFork(w.a, f.source) catch |err| {
+                    w.fail(isolation, "fork {d}'s source does not read: {s}", .{ f.id, @errorName(err) });
+                    return;
+                };
+                f.expected = made_want;
+                break :blk made_want;
             };
             if (std.mem.indexOfDiff(u8, disk, want)) |at| {
                 w.fail(isolation, "fork {d}'s block {d} is not its source's", .{ f.id, at / bs });
@@ -938,6 +942,33 @@ fn runRandom(a: std.mem.Allocator, planted: Fault, seed: u64, steps: u64) !?Viol
 
 const Sweep = struct { runs: u64 = 0, crashes: u64 = 0, full: u64 = 0, twice: u64 = 0, v: ?Violation = null, strike: [2]?io.Fault = .{ null, null } };
 
+const workers_max: usize = 16;
+
+fn workerCount(tasks: usize) usize {
+    const cpus = std.Thread.getCpuCount() catch 1;
+    return @min(workers_max, @min(@max(tasks, 1), @max(cpus, 1)));
+}
+
+fn strikeOf(at: u64, k: usize) [2]?io.Fault {
+    const crash_kinds = std.enums.values(io.Crash);
+    const second: io.Fault = .{ .at = at + 1 + at % 8, .effect = .crash, .crash = crash_kinds[at % crash_kinds.len] };
+    const strikes = [_][2]?io.Fault{
+        .{ .{ .at = at, .effect = .crash, .crash = .lose_all }, null },
+        .{ .{ .at = at, .effect = .crash, .crash = .keep_first }, null },
+        .{ .{ .at = at, .effect = .crash, .crash = .zero_fill }, null },
+        .{ .{ .at = at, .effect = .crash, .crash = .out_of_order }, null },
+        .{ .{ .at = at, .effect = .no_space }, null },
+        .{ .{ .at = at, .effect = .short_write }, null },
+        .{ .{ .at = at, .effect = .fail_dropping }, null },
+        // Struck twice: a full volume, then a power cut a few calls later.
+        .{ .{ .at = at, .effect = .no_space }, second },
+        .{ .{ .at = at, .effect = .fail_dropping }, second },
+    };
+    return strikes[k];
+}
+
+const strikes_per_call: usize = 9;
+
 /// The script struck at every `stride`-th call by each crash and by a full volume.
 fn sweep(gpa: std.mem.Allocator, planted: Fault, seed: u64, stride: u64) !Sweep {
     var out: Sweep = .{};
@@ -951,40 +982,103 @@ fn sweep(gpa: std.mem.Allocator, planted: Fault, seed: u64, stride: u64) !Sweep 
         }
         break :blk o.calls;
     };
-    var at: u64 = 1;
-    while (at <= calls) : (at += stride) {
-        const crash_kinds = std.enums.values(io.Crash);
-        const second: io.Fault = .{ .at = at + 1 + at % 8, .effect = .crash, .crash = crash_kinds[at % crash_kinds.len] };
-        const strikes = [_][2]?io.Fault{
-            .{ .{ .at = at, .effect = .crash, .crash = .lose_all }, null },
-            .{ .{ .at = at, .effect = .crash, .crash = .keep_first }, null },
-            .{ .{ .at = at, .effect = .crash, .crash = .zero_fill }, null },
-            .{ .{ .at = at, .effect = .crash, .crash = .out_of_order }, null },
-            .{ .{ .at = at, .effect = .no_space }, null },
-            .{ .{ .at = at, .effect = .short_write }, null },
-            .{ .{ .at = at, .effect = .fail_dropping }, null },
-            // Struck twice: a full volume, then a power cut a few calls later.
-            .{ .{ .at = at, .effect = .no_space }, second },
-            .{ .{ .at = at, .effect = .fail_dropping }, second },
-        };
-        for (strikes) |f| {
-            var arena = std.heap.ArenaAllocator.init(gpa);
+    if (calls == 0) return out;
+    const call_slots: usize = @intCast((calls - 1) / stride + 1);
+    const total_tasks = call_slots * strikes_per_call;
+    const n_workers = workerCount(total_tasks);
+    var next_task: std.atomic.Value(usize) = .init(0);
+    var stop_at: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
+    const Ctx = struct {
+        planted: Fault,
+        seed: u64,
+        stride: u64,
+        total_tasks: usize,
+        next_task: *std.atomic.Value(usize),
+        stop_at: *std.atomic.Value(usize),
+    };
+    const Worker = struct {
+        dbg: std.heap.DebugAllocator(.{}) = .init,
+        local: Sweep = .{},
+        fail_idx: usize = std.math.maxInt(usize),
+        err: ?anyerror = null,
+
+        fn run(self: *@This(), ctx: *const Ctx) void {
+            var arena = std.heap.ArenaAllocator.init(self.dbg.allocator());
             defer arena.deinit();
-            const o = try runScript(arena.allocator(), planted, seed, f);
-            out.runs += 1;
-            if (f[1] != null) {
-                out.twice += 1;
-            } else switch (f[0].?.effect) {
-                .crash => out.crashes += 1,
-                .no_space, .short_write, .fail_dropping => out.full += 1,
-            }
-            if (o.v) |v| {
-                out.v = v;
-                out.strike = f;
-                return out;
+            while (true) {
+                const idx = ctx.next_task.fetchAdd(1, .monotonic);
+                if (idx >= ctx.total_tasks or idx >= ctx.stop_at.load(.acquire)) return;
+                const at: u64 = 1 + @as(u64, @intCast(idx / strikes_per_call)) * ctx.stride;
+                const f = strikeOf(at, idx % strikes_per_call);
+                _ = arena.reset(.retain_capacity);
+                const o = runScript(arena.allocator(), ctx.planted, ctx.seed, f) catch |err| {
+                    self.err = err;
+                    self.fail_idx = idx;
+                    _ = ctx.stop_at.fetchMin(idx, .acq_rel);
+                    return;
+                };
+                self.local.runs += 1;
+                if (f[1] != null) {
+                    self.local.twice += 1;
+                } else switch (f[0].?.effect) {
+                    .crash => self.local.crashes += 1,
+                    .no_space, .short_write, .fail_dropping => self.local.full += 1,
+                }
+                if (o.v) |v| {
+                    self.local.v = v;
+                    self.local.strike = f;
+                    self.fail_idx = idx;
+                    _ = ctx.stop_at.fetchMin(idx, .acq_rel);
+                    return;
+                }
             }
         }
+    };
+    const ctx: Ctx = .{
+        .planted = planted,
+        .seed = seed,
+        .stride = stride,
+        .total_tasks = total_tasks,
+        .next_task = &next_task,
+        .stop_at = &stop_at,
+    };
+    var states: [workers_max]Worker = @splat(.{});
+    var threads: [workers_max - 1]?std.Thread = @splat(null);
+    for (1..n_workers) |i| {
+        threads[i - 1] = std.Thread.spawn(.{}, Worker.run, .{ &states[i], &ctx }) catch null;
     }
+    states[0].run(&ctx);
+    for (threads) |maybe_t| {
+        if (maybe_t) |t| t.join();
+    }
+    var leaked = false;
+    for (states[0..n_workers]) |*s| {
+        if (s.dbg.deinit() == .leak) leaked = true;
+    }
+    var best_idx: usize = std.math.maxInt(usize);
+    var best_worker: ?usize = null;
+    for (states[0..n_workers], 0..) |*s, i| {
+        out.runs += s.local.runs;
+        out.crashes += s.local.crashes;
+        out.full += s.local.full;
+        out.twice += s.local.twice;
+        if ((s.err != null or s.local.v != null) and s.fail_idx < best_idx) {
+            best_idx = s.fail_idx;
+            best_worker = i;
+        }
+    }
+    if (best_worker) |bi| {
+        const s = &states[bi];
+        if (s.err) |err| return err;
+        out.v = s.local.v;
+        out.strike = s.local.strike;
+        if (leaked) return error.MemoryLeak;
+        return out;
+    }
+    for (states[0..n_workers]) |*s| {
+        if (s.err) |err| return err;
+    }
+    if (leaked) return error.MemoryLeak;
     return out;
 }
 
@@ -1015,12 +1109,79 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     }
     std.debug.print("storage-sim: the script struck at every call: {d} runs, {d} crashes of each of 4 kinds, {d} full volumes, short writes and dropped flushes, {d} struck twice: every law held\n", .{ swept.runs, swept.crashes / 4, swept.full, swept.twice });
-    var seed = first;
-    while (seed < first + seeds) : (seed += 1) {
-        var arena = std.heap.ArenaAllocator.init(gpa);
-        defer arena.deinit();
-        if (try runRandom(arena.allocator(), .none, seed, steps)) |v| {
-            std.debug.print("storage-sim: seed {d}: {t} broken at step {d}: {s}\n", .{ seed, v.law, v.step, v.text() });
+
+    // Random histories, parallel across seeds, reporting the earliest failing seed.
+    {
+        const n_workers = workerCount(@intCast(@min(seeds, workers_max)));
+        var next_seed: std.atomic.Value(u64) = .init(0);
+        var stop_at: std.atomic.Value(u64) = .init(std.math.maxInt(u64));
+        const RCtx = struct {
+            first: u64,
+            seeds: u64,
+            steps: u64,
+            next_seed: *std.atomic.Value(u64),
+            stop_at: *std.atomic.Value(u64),
+        };
+        const RWorker = struct {
+            dbg: std.heap.DebugAllocator(.{}) = .init,
+            fail_seed: u64 = std.math.maxInt(u64),
+            v: ?Violation = null,
+            err: ?anyerror = null,
+
+            fn run(self: *@This(), ctx: *const RCtx) void {
+                var arena = std.heap.ArenaAllocator.init(self.dbg.allocator());
+                defer arena.deinit();
+                while (true) {
+                    const offset = ctx.next_seed.fetchAdd(1, .monotonic);
+                    if (offset >= ctx.seeds or offset >= ctx.stop_at.load(.acquire)) return;
+                    _ = arena.reset(.retain_capacity);
+                    const s = ctx.first + offset;
+                    const maybe_v = runRandom(arena.allocator(), .none, s, ctx.steps) catch |err| {
+                        self.err = err;
+                        _ = ctx.stop_at.fetchMin(offset, .acq_rel);
+                        return;
+                    };
+                    if (maybe_v) |v| {
+                        self.v = v;
+                        self.fail_seed = s;
+                        _ = ctx.stop_at.fetchMin(offset, .acq_rel);
+                        return;
+                    }
+                }
+            }
+        };
+        const rctx: RCtx = .{
+            .first = first,
+            .seeds = seeds,
+            .steps = steps,
+            .next_seed = &next_seed,
+            .stop_at = &stop_at,
+        };
+        var rstates: [workers_max]RWorker = @splat(.{});
+        var rthreads: [workers_max - 1]?std.Thread = @splat(null);
+        for (1..n_workers) |i| {
+            rthreads[i - 1] = std.Thread.spawn(.{}, RWorker.run, .{ &rstates[i], &rctx }) catch null;
+        }
+        rstates[0].run(&rctx);
+        for (rthreads) |maybe_t| {
+            if (maybe_t) |t| t.join();
+        }
+        var leaked = false;
+        for (rstates[0..n_workers]) |*s| {
+            if (s.dbg.deinit() == .leak) leaked = true;
+        }
+        var best_seed: u64 = std.math.maxInt(u64);
+        var best_v: ?Violation = null;
+        for (rstates[0..n_workers]) |*s| {
+            if (s.err) |err| return err;
+            if (s.v != null and s.fail_seed < best_seed) {
+                best_seed = s.fail_seed;
+                best_v = s.v;
+            }
+        }
+        if (leaked) return error.MemoryLeak;
+        if (best_v) |v| {
+            std.debug.print("storage-sim: seed {d}: {t} broken at step {d}: {s}\n", .{ best_seed, v.law, v.step, v.text() });
             std.process.exit(1);
         }
     }
