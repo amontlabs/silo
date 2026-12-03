@@ -1969,6 +1969,7 @@ struct WorkspaceCheckpointLine: View {
     let row: CheckpointRow
     var selected: Bool = false
     var mark: String?
+    var markTone: StatusBadge.Tone = .attention
 
     @Environment(\.palette) private var palette
     @Environment(\.workspaceOnGlass) private var onGlass
@@ -1993,7 +1994,7 @@ struct WorkspaceCheckpointLine: View {
                 .foregroundStyle(palette.ink2)
             Spacer(minLength: 8)
             if let mark {
-                StatusBadge(text: mark, tone: .attention, mono: false)
+                StatusBadge(text: mark, tone: markTone, mono: false)
             }
             Text(WorkspaceFormat.day(ns: row.createdAtNs))
                 .font(.silo(.small))

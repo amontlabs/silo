@@ -15,6 +15,8 @@ import SwiftUI
 ///   Escape or by the checkpoints changing under it.
 /// - The mark below the line at the left of a fork is the checkpoint it was made from, on its
 ///   base computer.
+/// - After a restore, checkpoints off the active lineage rise above the track, the current
+///   checkpoint is ringed, and the dashed live tail runs from it.
 /// - `+` saves a checkpoint; `Live` goes back to the computer live.
 struct CheckpointSpineView: View {
     let store: SiloStore
@@ -40,17 +42,22 @@ struct CheckpointSpineView: View {
     @Environment(\.palette) private var palette
     @Environment(\.displayScale) private var displayScale
 
+    static func liveSince(computer: ComputerRow, checkpoints: [CheckpointRow]) -> UInt64? {
+        SpineAncestry(checkpoints: checkpoints, head: computer.lastCheckpoint, base: computer.parentCheckpoint).activeHead
+    }
+
     var body: some View {
         let checkpoints = WorkspaceScoping.sortedCheckpoints(store: store, computer: computer.id)
+        let ancestry = SpineAncestry(checkpoints: checkpoints, head: computer.lastCheckpoint, base: computer.parentCheckpoint)
         // The widest arrangement that fits: the readout goes first when room is short, then the
         // picker; whatever is left is clipped to the spine's own frame, never drawn over the bar.
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 4) {
-                track(checkpoints, minWidth: 96)
+                track(checkpoints, ancestry: ancestry, minWidth: 96)
                 pickerButton(checkpoints)
                 SpineReadout(
-                    hovered: hovered, preview: drag.flatMap { $0.isHeld ? $0.preview : nil }, scope: scope, liveSince: checkpoints.last?.id,
-                    computer: computer, store: store)
+                    hovered: hovered, preview: drag.flatMap { $0.isHeld ? $0.preview : nil }, scope: scope,
+                    ancestry: ancestry, computer: computer, store: store)
                     // Its ideal width is fixed, so what it says on hover never changes which
                     // arrangement fits.
                     .frame(minWidth: 140, idealWidth: 140, maxWidth: 220, alignment: .leading)
@@ -59,14 +66,14 @@ struct CheckpointSpineView: View {
                 liveButton
             }
             HStack(spacing: 4) {
-                track(checkpoints, minWidth: 72)
+                track(checkpoints, ancestry: ancestry, minWidth: 72)
                 pickerButton(checkpoints)
                 Spacer(minLength: 0)
                 createButton
                 liveButton
             }
             HStack(spacing: 4) {
-                track(checkpoints, minWidth: 40)
+                track(checkpoints, ancestry: ancestry, minWidth: 40)
                 createButton
                 liveButton
             }
@@ -74,7 +81,7 @@ struct CheckpointSpineView: View {
         .clipped()
         // On the container, so `+N` opens the picker in every arrangement.
         .popover(isPresented: $showsPicker, arrowEdge: .bottom) {
-            SpinePicker(store: store, computer: computer, checkpoints: checkpoints) { showsPicker = false }
+            SpinePicker(store: store, computer: computer, checkpoints: checkpoints, ancestry: ancestry) { showsPicker = false }
         }
         .onChange(of: scope) {
             if anchor?.scope != scope { anchor = nil }
@@ -87,11 +94,11 @@ struct CheckpointSpineView: View {
         }
     }
 
-    private func track(_ checkpoints: [CheckpointRow], minWidth: CGFloat) -> some View {
+    private func track(_ checkpoints: [CheckpointRow], ancestry: SpineAncestry, minWidth: CGFloat) -> some View {
         GeometryReader { geometry in
             let layout = SpineLayout(width: geometry.size.width, count: checkpoints.count, origin: computer.parentCheckpoint)
             ZStack(alignment: .leading) {
-                canvas(checkpoints: checkpoints, layout: layout)
+                canvas(checkpoints: checkpoints, ancestry: ancestry, layout: layout)
                 if layout.hiddenCount > 0 {
                     // Its own slot at the left of the line, which no node uses.
                     let label = layout.hiddenCount == 1 ? "1 earlier checkpoint" : "\(layout.hiddenCount) earlier checkpoints"
@@ -123,8 +130,8 @@ struct CheckpointSpineView: View {
 
     // MARK: Drawing and pointing
 
-    private func canvas(checkpoints: [CheckpointRow], layout: SpineLayout) -> some View {
-        let line = SpineLine(layout: layout, checkpoints: checkpoints, base: computer.parentCheckpoint)
+    private func canvas(checkpoints: [CheckpointRow], ancestry: SpineAncestry, layout: SpineLayout) -> some View {
+        let line = SpineLine(layout: layout, checkpoints: checkpoints, base: computer.parentCheckpoint, ancestry: ancestry)
         // The open receipt's region, when its end is on the line: only then can it be grabbed.
         let open = line.region(of: scope).flatMap { line.isShown($0.end) ? $0 : nil }
         let held = drag.flatMap { $0.isHeld ? $0 : nil }
@@ -208,7 +215,7 @@ struct CheckpointSpineView: View {
         }
         .accessibilityElement()
         .accessibilityLabel("Checkpoints")
-        .accessibilityValue(accessibilityValue)
+        .accessibilityValue(accessibilityValue(ancestry: ancestry))
         .accessibilityAdjustableAction { direction in
             switch direction {
             case .increment: step(1, checkpoints: checkpoints)
@@ -341,9 +348,9 @@ struct CheckpointSpineView: View {
         }
     }
 
-    private var accessibilityValue: String {
+    private func accessibilityValue(ancestry: SpineAncestry) -> String {
         switch scope {
-        case .live: "Live"
+        case .live: ancestry.activeHead.map { "Live, since #\($0)" } ?? "Live"
         case .receipt(let span): "Receipt \(span.spanText)"
         }
     }
@@ -644,6 +651,97 @@ struct SpineLayout {
     }
 }
 
+/// Which checkpoints on the spine lead to where the computer is now, and which belong to earlier
+/// branches left behind by a restore.
+struct SpineAncestry: Equatable {
+    /// Where Live is running from: `computer.lastCheckpoint` when known, or the newest checkpoint
+    /// in `checkpoints` when `lastCheckpoint` is nil.
+    let activeHead: UInt64?
+    /// Position of `activeHead` on the spine: `-1` when a fork was restored to its base
+    /// checkpoint, `0..<checkpoints.count` when `activeHead` is in `checkpoints`, or `nil` when
+    /// there is no head or `activeHead` has not arrived in `checkpoints` yet.
+    let headPosition: Int?
+    /// Checkpoints on the active lineage, walked back from the head through `parent` links.
+    let onActiveLine: Set<UInt64>
+    /// True when at least one checkpoint in `checkpoints` sits off the active lineage.
+    let hasOffBranch: Bool
+    /// True when `activeHead` is a non-nil checkpoint not yet present in `checkpoints` (and not
+    /// `base`). The track stays on the newest known checkpoint until the list catches up.
+    let headPending: Bool
+
+    init(checkpoints: [CheckpointRow], head: UInt64?, base: UInt64?) {
+        var indexById: [UInt64: Int] = [:]
+        var parents: [UInt64: UInt64] = [:]
+        indexById.reserveCapacity(checkpoints.count)
+        parents.reserveCapacity(checkpoints.count)
+        for (index, row) in checkpoints.enumerated() where indexById[row.id] == nil {
+            indexById[row.id] = index
+            if let parent = row.parent { parents[row.id] = parent }
+        }
+
+        let resolvedHead: UInt64?
+        let position: Int?
+        let walkStart: UInt64?
+        let pending: Bool
+
+        if let head, let index = indexById[head] {
+            resolvedHead = head
+            position = index
+            walkStart = head
+            pending = false
+        } else if let head, let base, head == base {
+            // A fork restored to the base checkpoint it was made from: none of the fork's own
+            // checkpoints are on the active line.
+            resolvedHead = head
+            position = -1
+            walkStart = nil
+            pending = false
+        } else if let head {
+            // `lastCheckpoint` updated before the checkpoint list caught up: keep reporting the
+            // real head in the readout, and walk from the newest known checkpoint so existing
+            // checkpoints do not briefly jump off-branch.
+            resolvedHead = head
+            position = nil
+            walkStart = checkpoints.last?.id
+            pending = true
+        } else if let newest = checkpoints.last {
+            resolvedHead = newest.id
+            position = checkpoints.count - 1
+            walkStart = newest.id
+            pending = false
+        } else {
+            resolvedHead = nil
+            position = nil
+            walkStart = nil
+            pending = false
+        }
+
+        var onLine = Set<UInt64>()
+        var walk = walkStart
+        while let id = walk, indexById[id] != nil, onLine.insert(id).inserted {
+            walk = parents[id]
+        }
+
+        self.activeHead = resolvedHead
+        self.headPosition = position
+        self.onActiveLine = onLine
+        self.hasOffBranch = checkpoints.contains { !onLine.contains($0.id) }
+        self.headPending = pending
+    }
+
+    func isOnActiveLine(_ id: UInt64) -> Bool {
+        onActiveLine.contains(id)
+    }
+
+    func isOffBranch(_ id: UInt64) -> Bool {
+        !onActiveLine.contains(id)
+    }
+
+    func isHead(_ id: UInt64) -> Bool {
+        activeHead == id
+    }
+}
+
 /// The line's nodes in time order, as positions: the base checkpoint of a fork at `-1`, then the
 /// computer's checkpoints at `0, 1, …`. Without a base, `-1` is where the computer began, the
 /// start of the receipt ending at its first checkpoint. A position the line does not show sits at
@@ -652,9 +750,20 @@ struct SpineLine {
     let layout: SpineLayout
     let checkpoints: [CheckpointRow]
     let base: UInt64?
+    let ancestry: SpineAncestry
+
+    init(layout: SpineLayout, checkpoints: [CheckpointRow], base: UInt64?, ancestry: SpineAncestry? = nil) {
+        self.layout = layout
+        self.checkpoints = checkpoints
+        self.base = base
+        self.ancestry = ancestry ?? SpineAncestry(checkpoints: checkpoints, head: nil, base: base)
+    }
 
     /// A receipt's start that is on neither this computer nor its base checkpoint.
     static let elsewhere = -2
+    /// Extra headroom above the standard receipt band when the region includes a shown off-branch
+    /// checkpoint raised above the active track.
+    static let offBranchBandTop: CGFloat = 4
 
     /// What positions on the line stand for: the checkpoints in order, the base, and the nodes
     /// shown. Two lines with the same signature give each position the same checkpoint and
@@ -736,11 +845,26 @@ struct SpineLine {
         return ReceiptSpan(from: from, to: to)
     }
 
+    func regionIncludesOffBranch(_ region: SpineRegion) -> Bool {
+        guard ancestry.hasOffBranch else { return false }
+        let low = max(region.start, layout.firstShown)
+        let high = min(region.end, checkpoints.count - 1)
+        guard low <= high else { return false }
+        for index in low...high where ancestry.isOffBranch(checkpoints[index].id) {
+            return true
+        }
+        return false
+    }
+
     func band(_ region: SpineRegion, centerY: CGFloat) -> CGRect {
         let left = x(region.start) - SpineLayout.bandInset
         let right = x(region.end) + SpineLayout.bandInset
+        let extraTop: CGFloat = regionIncludesOffBranch(region) ? Self.offBranchBandTop : 0
         return CGRect(
-            x: left, y: centerY - SpineLayout.bandHalfHeight, width: max(0, right - left), height: 2 * SpineLayout.bandHalfHeight)
+            x: left,
+            y: centerY - SpineLayout.bandHalfHeight - extraTop,
+            width: max(0, right - left),
+            height: 2 * SpineLayout.bandHalfHeight + extraTop)
     }
 
     /// The part of `region` at `x`: its edges first, so the nodes at its ends trim it, then its
@@ -780,9 +904,10 @@ struct SpineRegionColors {
     }
 }
 
-/// Draws the spine: a calm track, the receipt as an amber region with an edge to hold at each
-/// end, one mark per checkpoint shaped by how it was taken, and for a fork the base computer's line
-/// below with its checkpoint.
+/// Draws the spine: a calm active track up to the computer's current checkpoint with a dashed live
+/// tail beyond it, off-branch checkpoints raised above the track after a restore, the receipt as
+/// an amber region with an edge to hold at each end, one mark per checkpoint shaped by how it was
+/// taken, and for a fork the base computer's line below with its checkpoint.
 private struct SpinePicture {
     let line: SpineLine
     /// The receipt to show: the open one, or what a drag would open.
@@ -796,46 +921,165 @@ private struct SpinePicture {
 
     /// How far below the track the base computer's line runs.
     private static let originDrop: CGFloat = 7
+    /// How far above the track off-branch checkpoints sit after a restore.
+    private static let abandonedRise: CGFloat = 7
 
     private var layout: SpineLayout { line.layout }
+    private var ancestry: SpineAncestry { line.ancestry }
 
     func draw(in context: inout GraphicsContext, size: CGSize) {
         let midY = (size.height / 2).rounded(.down)
         let centerY = midY + pixel / 2
+        let offBranchY = centerY - Self.abandonedRise
         let checkpoints = line.checkpoints
         let firstX = layout.originX.map { $0 + 10 } ?? (checkpoints.isEmpty ? layout.startX : layout.x(layout.firstShown))
         let endX = size.width - SpineLayout.padding
 
-        // The track up to the last checkpoint, then dashed on to the live end.
-        if let lastX = layout.lastX {
-            context.fill(Path(CGRect(x: firstX, y: midY, width: max(0, lastX - firstX), height: pixel)), with: .color(palette.lineStrong))
-            var tail = Path()
-            tail.move(to: CGPoint(x: lastX, y: centerY))
-            tail.addLine(to: CGPoint(x: endX, y: centerY))
-            context.stroke(tail, with: .color(isRunning ? palette.ink3 : palette.line), style: StrokeStyle(lineWidth: 1, dash: [2, 3]))
-        } else {
-            var tail = Path()
-            tail.move(to: CGPoint(x: firstX, y: centerY))
-            tail.addLine(to: CGPoint(x: endX, y: centerY))
-            context.stroke(tail, with: .color(palette.line), style: StrokeStyle(lineWidth: 1, dash: [2, 3]))
+        drawTrack(firstX: firstX, endX: endX, midY: midY, centerY: centerY, in: &context)
+        if ancestry.hasOffBranch {
+            drawOffBranchConnectors(firstX: firstX, centerY: centerY, offBranchY: offBranchY, in: &context)
         }
 
         let region = line.region(of: shown).flatMap { line.isShown($0.end) ? $0 : nil }
-        if let region { drawRegion(region, in: &context, centerY: centerY) }
+        let regionBand = region.map { line.band($0, centerY: centerY) }
+        if let region, let regionBand { drawRegion(region, rect: regionBand, in: &context) }
 
         if let originX = layout.originX {
-            drawOrigin(in: &context, x: originX, centerY: centerY, isStart: region?.start == -1)
+            drawOrigin(
+                in: &context, x: originX, centerY: centerY, isStart: region?.start == -1,
+                isHead: ancestry.hasOffBranch && ancestry.headPosition == -1)
         }
         for index in line.shown where index >= 0 {
-            drawCheckpoint(checkpoints[index], at: index, x: layout.x(index), region: region, centerY: centerY, in: &context)
+            drawCheckpoint(
+                checkpoints[index], at: index, x: layout.x(index), region: region,
+                centerY: centerY, offBranchY: offBranchY, in: &context)
         }
 
-        if let region { drawPlayhead(x: line.x(region.end), centerY: centerY, in: &context) }
+        if let region, let regionBand { drawPlayhead(x: line.x(region.end), band: regionBand, in: &context) }
+    }
+
+    /// The active track up to the computer's current checkpoint, then dashed on to the live end.
+    private func drawTrack(firstX: CGFloat, endX: CGFloat, midY: CGFloat, centerY: CGFloat, in context: inout GraphicsContext) {
+        let tailColor = isRunning ? palette.ink3 : palette.line
+        let solidEndX: CGFloat?
+        let tailStartX: CGFloat
+        let hasActiveHead: Bool
+
+        if ancestry.headPending, let lastX = layout.lastX {
+            solidEndX = lastX
+            tailStartX = lastX
+            hasActiveHead = true
+        } else if let headPosition = ancestry.headPosition {
+            if headPosition == -1 {
+                solidEndX = nil
+                tailStartX = layout.originX != nil ? firstX : line.leftEdgeX
+                hasActiveHead = true
+            } else if line.isShown(headPosition) {
+                let headX = layout.x(headPosition)
+                solidEndX = headX
+                tailStartX = headX
+                hasActiveHead = true
+            } else {
+                // Restored head is earlier than the first shown checkpoint (hidden behind `+N`).
+                solidEndX = nil
+                tailStartX = line.leftEdgeX
+                hasActiveHead = true
+            }
+        } else {
+            solidEndX = nil
+            tailStartX = firstX
+            hasActiveHead = false
+        }
+
+        if let solidEndX, solidEndX > firstX {
+            context.fill(
+                Path(CGRect(x: firstX, y: midY, width: solidEndX - firstX, height: pixel)),
+                with: .color(palette.lineStrong))
+        }
+        var tail = Path()
+        tail.move(to: CGPoint(x: tailStartX, y: centerY))
+        tail.addLine(to: CGPoint(x: endX, y: centerY))
+        context.stroke(
+            tail,
+            with: .color(hasActiveHead ? tailColor : palette.line),
+            style: StrokeStyle(lineWidth: 1, dash: [2, 3]))
+    }
+
+    /// Quiet branch lines linking off-branch checkpoints back to their parent.
+    private func drawOffBranchConnectors(firstX: CGFloat, centerY: CGFloat, offBranchY: CGFloat, in context: inout GraphicsContext) {
+        let checkpoints = line.checkpoints
+        var paths = Path()
+        for index in line.shown where index >= 0 {
+            let row = checkpoints[index]
+            guard ancestry.isOffBranch(row.id) else { continue }
+            let to = CGPoint(x: layout.x(index), y: offBranchY)
+
+            if let parent = row.parent, let parentPos = line.position(of: parent), parentPos >= 0, parentPos < index {
+                if line.isShown(parentPos) {
+                    let fromX = layout.x(parentPos)
+                    if ancestry.isOffBranch(checkpoints[parentPos].id) {
+                        paths.move(to: CGPoint(x: fromX, y: offBranchY))
+                        paths.addLine(to: to)
+                    } else {
+                        let blocked = ((parentPos + 1)..<index).contains { ancestry.isOffBranch(checkpoints[$0].id) }
+                        if blocked {
+                            // Another off-branch node sits between parent and this node: rise just
+                            // before `to` so this branch does not appear to continue out of it.
+                            let run = min(to.x - fromX, min(layout.spacing, 14))
+                            addRise(from: CGPoint(x: to.x - run, y: centerY), to: to, run: run, into: &paths)
+                        } else {
+                            let run = min(to.x - fromX, min(layout.spacing, 18))
+                            addRise(from: CGPoint(x: fromX, y: centerY), to: to, run: run, into: &paths)
+                        }
+                    }
+                } else {
+                    let blocked = (layout.firstShown..<index).contains { ancestry.isOffBranch(checkpoints[$0].id) }
+                    if blocked {
+                        let run = min(to.x - line.leftEdgeX, min(layout.spacing, 14))
+                        addRise(from: CGPoint(x: to.x - run, y: centerY), to: to, run: run, into: &paths)
+                    } else {
+                        paths.move(to: CGPoint(x: line.leftEdgeX, y: offBranchY))
+                        paths.addLine(to: to)
+                    }
+                }
+            } else if let parent = row.parent, parent == line.base {
+                let blocked = (layout.firstShown..<index).contains { ancestry.isOffBranch(checkpoints[$0].id) }
+                if layout.originX != nil, !blocked {
+                    let startX = min(firstX, to.x)
+                    let run = min(to.x - startX, min(layout.spacing, 18))
+                    addRise(from: CGPoint(x: startX, y: centerY), to: to, run: run, into: &paths)
+                } else if blocked {
+                    let run = min(to.x - line.leftEdgeX, min(layout.spacing, 14))
+                    addRise(from: CGPoint(x: to.x - run, y: centerY), to: to, run: run, into: &paths)
+                } else {
+                    paths.move(to: CGPoint(x: line.leftEdgeX, y: offBranchY))
+                    paths.addLine(to: to)
+                }
+            }
+        }
+        context.stroke(
+            paths,
+            with: .color(palette.lineStrong),
+            style: StrokeStyle(lineWidth: 1, lineCap: .round, lineJoin: .round))
+    }
+
+    private func addRise(from: CGPoint, to: CGPoint, run: CGFloat, into path: inout Path) {
+        path.move(to: from)
+        guard run > 0 else {
+            path.addLine(to: to)
+            return
+        }
+        path.addCurve(
+            to: CGPoint(x: from.x + run, y: to.y),
+            control1: CGPoint(x: from.x + run / 2, y: from.y),
+            control2: CGPoint(x: from.x + run / 2, y: to.y))
+        if from.x + run < to.x {
+            path.addLine(to: to)
+        }
     }
 
     /// The region: a wash with a hairline edge, brighter while held, and a grip bar on each side.
-    private func drawRegion(_ region: SpineRegion, in context: inout GraphicsContext, centerY: CGFloat) {
-        let rect = line.band(region, centerY: centerY)
+    private func drawRegion(_ region: SpineRegion, rect: CGRect, in context: inout GraphicsContext) {
         let shape = Path(roundedRect: rect, cornerRadius: Metrics.Radius.badge, style: .continuous)
         let colors = SpineRegionColors(palette: palette, body: grip == .body, isHeld: isHeld)
         for fill in colors.fills {
@@ -843,9 +1087,9 @@ private struct SpinePicture {
         }
         context.stroke(shape, with: .color(colors.edge.color), lineWidth: colors.edgeWidth)
         if region.start != SpineLine.elsewhere {
-            drawHandle(x: rect.minX, centerY: centerY, isActive: grip == .start, in: &context)
+            drawHandle(x: rect.minX, centerY: rect.midY, isActive: grip == .start, in: &context)
         }
-        drawHandle(x: rect.maxX, centerY: centerY, isActive: grip == .end, in: &context)
+        drawHandle(x: rect.maxX, centerY: rect.midY, isActive: grip == .end, in: &context)
     }
 
     /// A rounded bar standing on an edge of the region, taller and with a halo when it is the one
@@ -862,8 +1106,8 @@ private struct SpinePicture {
     }
 
     /// A small amber cap above the region's last checkpoint: the receipt ends there.
-    private func drawPlayhead(x: CGFloat, centerY: CGFloat, in context: inout GraphicsContext) {
-        let tipY = centerY - SpineLayout.bandHalfHeight - 1
+    private func drawPlayhead(x: CGFloat, band: CGRect, in context: inout GraphicsContext) {
+        let tipY = max(4, band.minY - 1)
         var cap = Path()
         cap.move(to: CGPoint(x: x - 3.5, y: tipY - 4))
         cap.addLine(to: CGPoint(x: x + 3.5, y: tipY - 4))
@@ -874,7 +1118,7 @@ private struct SpinePicture {
 
     /// The base computer's line, passing under the track, its checkpoint as a dot on it, and the
     /// tick that climbs from that dot into the fork's own track.
-    private func drawOrigin(in context: inout GraphicsContext, x: CGFloat, centerY: CGFloat, isStart: Bool) {
+    private func drawOrigin(in context: inout GraphicsContext, x: CGFloat, centerY: CGFloat, isStart: Bool, isHead: Bool) {
         let y = centerY + Self.originDrop
         var base = Path()
         base.move(to: CGPoint(x: max(0, x - 8), y: y))
@@ -889,20 +1133,31 @@ private struct SpinePicture {
             context.fill(Path(ellipseIn: CGRect(x: x - 7, y: y - 7, width: 14, height: 14)), with: .color(palette.hover))
         }
         let r: CGFloat = isStart ? 3.25 : 2.75
+        if isHead {
+            let ringRadius = r + 2.5
+            let ring = Path(ellipseIn: CGRect(x: x - ringRadius, y: y - ringRadius, width: 2 * ringRadius, height: 2 * ringRadius))
+            context.stroke(ring, with: .color(isRunning ? palette.emerald : palette.ink2), lineWidth: 1.25)
+        }
         let dot = Path(ellipseIn: CGRect(x: x - r, y: y - r, width: 2 * r, height: 2 * r))
         context.fill(dot, with: .color(isStart ? palette.ink : palette.ink2))
     }
 
     private func drawCheckpoint(
-        _ row: CheckpointRow, at position: Int, x: CGFloat, region: SpineRegion?, centerY: CGFloat, in context: inout GraphicsContext
+        _ row: CheckpointRow, at position: Int, x: CGFloat, region: SpineRegion?,
+        centerY: CGFloat, offBranchY: CGFloat, in context: inout GraphicsContext
     ) {
+        let isOffBranch = ancestry.isOffBranch(row.id)
+        let isHead = ancestry.hasOffBranch && ancestry.isHead(row.id)
+        let y = isOffBranch ? offBranchY : centerY
         let isEnd = region?.end == position
         let isInside = region.map { $0.start <= position && position <= $0.end } ?? false
         let isHovered = hovered == .checkpoint(row.id)
         if isHovered {
-            context.fill(Path(ellipseIn: CGRect(x: x - 9, y: centerY - 9, width: 18, height: 18)), with: .color(palette.hover))
+            let halo: CGFloat = isOffBranch ? 7 : 9
+            context.fill(Path(ellipseIn: CGRect(x: x - halo, y: y - halo, width: 2 * halo, height: 2 * halo)), with: .color(palette.hover))
         }
-        let stroke = isInside || isHovered ? palette.ink : palette.ink2
+        let baseStroke = isOffBranch ? palette.ink3 : palette.ink2
+        let stroke = isInside || isHovered ? palette.ink : baseStroke
         // The mark keeps its shape and fill wherever it is: an asked checkpoint is a hollow dot, a
         // scheduled one a small solid dot, one saved before a restore or a drop a hollow square.
         // Inside the region its hollow stays opaque, so the wash never shows through it, and the
@@ -913,14 +1168,19 @@ private struct SpinePicture {
         switch row.trigger {
         case .asked:
             radius = 4
-            shape = Path(ellipseIn: CGRect(x: x - radius, y: centerY - radius, width: 2 * radius, height: 2 * radius))
+            shape = Path(ellipseIn: CGRect(x: x - radius, y: y - radius, width: 2 * radius, height: 2 * radius))
         case .scheduled:
             radius = 3
-            shape = Path(ellipseIn: CGRect(x: x - radius, y: centerY - radius, width: 2 * radius, height: 2 * radius))
+            shape = Path(ellipseIn: CGRect(x: x - radius, y: y - radius, width: 2 * radius, height: 2 * radius))
             solid = true
         case .beforeRestore, .beforeDrop:
             radius = 3.5
-            shape = Path(CGRect(x: x - radius, y: centerY - radius, width: 2 * radius, height: 2 * radius))
+            shape = Path(CGRect(x: x - radius, y: y - radius, width: 2 * radius, height: 2 * radius))
+        }
+        if isHead {
+            let ringRadius = radius + 2.5
+            let ring = Path(ellipseIn: CGRect(x: x - ringRadius, y: y - ringRadius, width: 2 * ringRadius, height: 2 * ringRadius))
+            context.stroke(ring, with: .color(isRunning ? palette.emerald : palette.ink2), lineWidth: 1.25)
         }
         context.fill(shape, with: .color(solid ? stroke : palette.plane))
         context.stroke(shape, with: .color(stroke), lineWidth: isEnd ? 1.75 : 1.25)
@@ -936,8 +1196,7 @@ private struct SpineReadout: View {
     let hovered: SpineTarget?
     let preview: ReceiptSpan?
     let scope: ComputerScope
-    /// The last checkpoint: live is the work since it.
-    let liveSince: UInt64?
+    let ancestry: SpineAncestry
     let computer: ComputerRow
     let store: SiloStore
 
@@ -983,6 +1242,11 @@ private struct SpineReadout: View {
                 .font(.siloMono(.small, weight: .medium))
                 .foregroundStyle(palette.ink)
                 .fixedSize()
+            if detail, ancestry.hasOffBranch, ancestry.headPosition == -1 {
+                Text("Current")
+                    .foregroundStyle(computer.state == .running ? palette.emeraldText : palette.ink2)
+                    .fixedSize()
+            }
             if detail, let row = WorkspaceScoping.checkpoint(id, store: store) {
                 Text(WorkspaceFormat.day(ns: row.createdAtNs))
                     .monospacedDigit()
@@ -998,6 +1262,13 @@ private struct SpineReadout: View {
                     Text(name).foregroundStyle(palette.ink).truncationMode(.tail)
                 }
                 if detail {
+                    if ancestry.hasOffBranch, ancestry.isHead(id) {
+                        Text("Current")
+                            .foregroundStyle(computer.state == .running ? palette.emeraldText : palette.ink2)
+                            .fixedSize()
+                    } else if ancestry.isOffBranch(id), row.trigger != .beforeRestore {
+                        Text("Earlier branch").foregroundStyle(palette.ink2).fixedSize()
+                    }
                     Text(row.trigger.workspaceTitle).foregroundStyle(palette.ink2)
                     Text(WorkspaceFormat.day(ns: row.createdAtNs))
                         .monospacedDigit()
@@ -1005,9 +1276,9 @@ private struct SpineReadout: View {
                 }
             }
         case nil:
-            if scope.isLive, let liveSince {
+            if scope.isLive, let activeHead = ancestry.activeHead {
                 Text("Since").foregroundStyle(palette.ink2)
-                Text(verbatim: "#\(liveSince)")
+                Text(verbatim: "#\(activeHead)")
                     .font(.siloMono(.small, weight: .medium))
                     .foregroundStyle(palette.ink2)
             }
@@ -1026,6 +1297,7 @@ private struct SpinePicker: View {
     let store: SiloStore
     let computer: ComputerRow
     let checkpoints: [CheckpointRow]
+    let ancestry: SpineAncestry
     let dismiss: () -> Void
 
     private enum Mode: String, Hashable, Identifiable, CaseIterable {
@@ -1037,6 +1309,10 @@ private struct SpinePicker: View {
     @State private var mode: Mode = .ending
     @State private var from: UInt64?
     @Environment(\.palette) private var palette
+
+    private var currentTone: StatusBadge.Tone {
+        computer.state == .running ? .positive : .neutral
+    }
 
     var body: some View {
         let state = store.checkpointsByComputer[computer.id]
@@ -1060,10 +1336,15 @@ private struct SpinePicker: View {
                 ScrollView {
                     VStack(spacing: 0) {
                         ForEach(checkpoints.reversed(), id: \.id) { row in
+                            let isFrom = from == row.id
+                            let isHead = ancestry.isHead(row.id)
                             Button {
                                 pick(row.id)
                             } label: {
-                                WorkspaceCheckpointLine(row: row, selected: from == row.id, mark: from == row.id ? "From" : nil)
+                                WorkspaceCheckpointLine(
+                                    row: row, selected: isFrom,
+                                    mark: isFrom ? "From" : (isHead ? "Current" : nil),
+                                    markTone: isFrom ? .attention : currentTone)
                             }
                             .workspaceMenuRow()
                         }
@@ -1083,6 +1364,8 @@ private struct SpinePicker: View {
                                     Spacer(minLength: 8)
                                     if from == base {
                                         StatusBadge(text: "From", tone: .attention, mono: false)
+                                    } else if ancestry.headPosition == -1 {
+                                        StatusBadge(text: "Current", tone: currentTone, mono: false)
                                     }
                                 }
                             }
