@@ -572,7 +572,7 @@ test "a restart of gvproxy brings the helper's policy and connections up to the 
 const sleep_argv = [_:null]?[*:0]const u8{ "sleep", "30" };
 
 fn processGone(pid: c.pid_t) bool {
-    return c.kill(pid, @enumFromInt(0)) != 0;
+    return c.kill(pid, @fromBackingInt(@intCast(0))) != 0;
 }
 
 test "the supervisor kills and reaps its own child in one step, and forgets its belief and connections" {

@@ -99,6 +99,8 @@ pub const Planted = enum {
     drop_without_bootout,
     /// launchd is asked to start a generation before its lease is written.
     launch_before_lease,
+    /// The helper boots without claiming its generation (`daemon.claimBoot`).
+    no_boot_claim,
 };
 
 pub const Law = enum {
@@ -141,14 +143,15 @@ pub fn caughtBy(p: Planted) []const Law {
         .boundary_refuses_all => &.{.an_allowed_request_is_forwarded},
         .helper_never_locks => &.{.a_start_with_no_fault_runs},
         .signin_never_binds => &.{.a_fault_free_sign_in_completes},
-        .skip_second_lease_read => &.{ .recorded_stopped_is_dead, .only_the_leased_helper_runs, .applied_mode_never_goes_back },
+        .skip_second_lease_read => &.{ .recorded_stopped_is_dead, .only_the_leased_helper_runs, .applied_mode_never_goes_back, .a_deleted_secret_is_wiped },
         .stop_checks_lock_first => &.{ .recorded_stopped_is_dead, .only_the_leased_helper_runs },
         .gv_start_skips_adopt => &.{ .no_request_after_a_narrowing_is_told, .no_connection_outlives_its_policy, .applied_mode_never_goes_back },
         .links_written_only_after_fault => &.{.a_link_is_written},
         .confirm_ignores_socket => &.{.one_network_stack_per_computer},
         .misrouted_status_applied => &.{.status_is_of_this_computer},
         .drop_without_bootout => &.{.dropped_computer_leaves_nothing},
-        .launch_before_lease => &.{.a_generation_boots_once},
+        .launch_before_lease => &.{ .a_start_with_no_fault_runs, .only_the_leased_helper_runs, .wanted_and_seen_agree },
+        .no_boot_claim => &.{.a_generation_boots_once},
     };
 }
 
@@ -208,6 +211,8 @@ const Queue = struct {
 const Gv = struct {
     socket: u64,
     policy: Policy,
+    /// The mode gvproxy's arguments were given for: `-closed` or `-sealed` cannot change after.
+    started_mode: Mode,
     /// The newest epoch this gvproxy itself confirmed.
     confirmed: ?u64 = null,
 };
@@ -289,18 +294,20 @@ const Comp = struct {
     start_effect: u64 = 0,
     stop_effect: u64 = 0,
     gen_next: u64 = 1,
-    leased_gens: [gens_max + 1]bool = @splat(false),
     boots: [gens_max + 1]u8 = @splat(0),
     op_deadline: Deadline = .{},
     /// launchd's job, as it is.
     job: ?Job = null,
-    /// What `launchctl print` said last: whether the job is loaded. It may be stale.
+    /// What `launchctl print` said last: whether the job is loaded. It may be stale, and after
+    /// a restart of the engine it is unknown until the engine asks again.
     view_loaded: bool = false,
+    view_known: bool = true,
     view_prev: bool = false,
     /// A bootstrap that returned an error: the job may be loaded or not.
     bootstrap_failed: bool = false,
-    /// With `launch_before_lease`: the lease of the generation bootstrapped, not written yet.
-    lease_late: ?Lease = null,
+    /// With `launch_before_lease`: the generation bootstrapped and the effect of its start, its
+    /// lease not written yet.
+    lease_late: ?struct { gen: u64, effect: u64 } = null,
     /// A stop that read the lock free before its fence (`stop_checks_lock_first`).
     stop_saw_free: bool = false,
     lock_holder: ?usize = null,
@@ -472,8 +479,12 @@ fn classOf(a: Action) Class {
 /// so that none weighs more for a parameter it ignores.
 fn spanOf(a: Action) u64 {
     return switch (a) {
-        .h_read_before, .h_take_lock, .h_read_under, .h_decide, .h_boot, .h_status, .h_recv, .h_link, .h_gv_restart, .gv_apply, .gv_confirm, .h_gv_confirm, .b_fwd, .h_load, .f_h_crash, .f_guest_exit, .f_hang, .f_gv_crash, .f_reorder, .g_link, .f_pid_reuse => procs_max,
+        .h_read_before, .h_take_lock, .h_read_under, .h_decide, .h_boot, .h_status, .h_recv, .h_link, .h_gv_restart, .gv_apply, .gv_confirm, .h_gv_confirm, .b_fwd, .h_load, .f_h_crash, .f_hang, .f_gv_crash, .f_reorder, .g_link, .f_pid_reuse => procs_max,
         .u_attach, .u_detach, .g_open, .g_send, .f_lose, .f_dup, .e_recv => 2,
+        // Weighed more: a second start of a job is what BootOnce is for.
+        .f_launch_again => 16,
+        // Weighed as much: a machine that ends by itself is what a second start finds.
+        .f_guest_exit => 16,
         else => 1,
     };
 }
@@ -611,27 +622,28 @@ pub const World = struct {
         const c = &w.comps[ci];
         // The last generation is kept for the probes of a calm world.
         const last: u64 = if (w.calm) gens_max else gens_max - 1;
-        if (c.gen_next > last or c.view_loaded) return false;
+        if (c.gen_next > last or !c.view_known or c.view_loaded) return false;
         const g = c.gen_next;
         c.gen_next += 1;
         c.start_effect = newEffect(c);
-        var next = c.lease;
-        next.generation = g;
-        next.run = true;
-        next.fence_effect = 0;
-        next.effect = c.start_effect;
         switch (w.opts.planted) {
-            .launch_before_lease => c.lease_late = next,
-            else => {
-                c.lease = next;
-                w.writeLease(ci);
-                c.leased_gens[g] = true;
-            },
+            .launch_before_lease => c.lease_late = .{ .gen = g, .effect = c.start_effect },
+            else => w.leaseGeneration(ci, g, c.start_effect),
         }
         w.bootstrap(ci, g);
         c.op_deadline.clear();
         c.op_deadline.set(w.now, deadline_span);
         return true;
+    }
+
+    /// Names generation `g` in the lease, to run, with its start's effect; flushed.
+    fn leaseGeneration(w: *World, ci: usize, g: u64, effect: u64) void {
+        const c = &w.comps[ci];
+        c.lease.generation = g;
+        c.lease.run = true;
+        c.lease.fence_effect = 0;
+        c.lease.effect = effect;
+        w.writeLease(ci);
     }
 
     /// `launchctl bootstrap`: it may fail with the job loaded (ELaunchB) or not (ELaunchA).
@@ -735,7 +747,7 @@ pub const World = struct {
         };
         const socket = w.next_socket;
         w.next_socket += 1;
-        p.gv = .{ .socket = socket, .policy = pol };
+        p.gv = .{ .socket = socket, .policy = pol, .started_mode = pol.mode };
         p.belief.started(socket);
     }
 
@@ -761,6 +773,16 @@ pub const World = struct {
                 const n = p.conns.apply(&p.h.applied, &cut);
                 for (cut[0..@min(n, cut.len)]) |id| removeRequest(p, id);
             },
+        }
+        // `Supervisor.applyPolicy`: a policy across closed and sealed starts gvproxy again.
+        if (p.gv) |gv| {
+            if (hd.gvproxy.restartsGvproxy(gv.started_mode, p.h.applied.mode)) {
+                p.gv = null;
+                p.belief.ended(p.belief.socket);
+                p.conns.clear();
+                p.requests_len = 0;
+                w.startGv(ci, i);
+            }
         }
     }
 
@@ -987,7 +1009,7 @@ pub const World = struct {
                 // launchd starts the job's program once more, the lease unchanged.
                 if (!w.mayFault()) break :blk false;
                 const j = &(c.job orelse break :blk false);
-                if (j.unloading or j.launches == 0 or j.launches >= 2) break :blk false;
+                if (j.unloading or j.launches == 0 or j.launches >= 3) break :blk false;
                 w.faults += 1;
                 w.launch(ci, j);
                 break :blk true;
@@ -1059,7 +1081,11 @@ pub const World = struct {
                 switch (p.h.underLock(&l)) {
                     .boot => {
                         // BootOnce: the generation is claimed durably, under the lock.
-                        if (p.gen <= c.boot_mark) {
+                        const claims = switch (w.opts.planted) {
+                            .no_boot_claim => false,
+                            else => true,
+                        };
+                        if (claims and p.gen <= c.boot_mark) {
                             w.die(ci, pi);
                             break :blk true;
                         }
@@ -1168,14 +1194,15 @@ pub const World = struct {
             .e_print => blk: {
                 // `launchctl print`: whether launchd still has the job.
                 const loaded = c.job != null;
-                if (loaded == c.view_loaded and !c.bootstrap_failed) break :blk false;
+                if (c.view_known and loaded == c.view_loaded and !c.bootstrap_failed) break :blk false;
                 c.view_prev = c.view_loaded;
                 c.view_loaded = loaded;
+                c.view_known = true;
                 break :blk true;
             },
             .f_stale_print => blk: {
                 // A print that answers what was true before.
-                if (!w.mayFault() or c.view_prev == c.view_loaded or w.r().uintLessThan(u8, 3) != 0) break :blk false;
+                if (!w.mayFault() or !c.view_known or c.view_prev == c.view_loaded or w.r().uintLessThan(u8, 3) != 0) break :blk false;
                 w.faults += 1;
                 c.view_loaded = c.view_prev;
                 break :blk true;
@@ -1186,17 +1213,16 @@ pub const World = struct {
                     .starting, .restoring_start => {},
                     else => break :blk false,
                 }
-                if (!c.bootstrap_failed or c.view_loaded or c.fencing()) break :blk false;
+                if (!c.bootstrap_failed or !c.view_known or c.view_loaded or c.fencing()) break :blk false;
                 c.bootstrap_failed = false;
                 w.bootstrap(ci, c.lease.generation);
                 break :blk true;
             },
             .e_late_lease => blk: {
                 // With `launch_before_lease`: the lease written after launchd was asked.
+                // Only the generation: the policy and secrets written since stay.
                 const l = c.lease_late orelse break :blk false;
-                c.lease = l;
-                w.writeLease(ci);
-                c.leased_gens[l.generation] = true;
+                w.leaseGeneration(ci, l.gen, l.effect);
                 c.lease_late = null;
                 break :blk true;
             },
@@ -1281,6 +1307,7 @@ pub const World = struct {
                 if (c.phase != .restoring_stop or !c.fencing()) break :blk false;
                 if (!hd.lease.isDead(c.lockFree(), c.lease.run, c.fencing())) break :blk false;
                 // A7: the old job is booted out and seen gone before the new one is bootstrapped.
+                if (!c.view_known) break :blk false;
                 if (c.view_loaded) {
                     const j = &(c.job orelse {
                         c.view_loaded = false;
@@ -1306,7 +1333,7 @@ pub const World = struct {
                 // A5: the lock free, and print finds no job: no helper runs or waits.
                 switch (w.opts.planted) {
                     .drop_without_bootout => if (!c.lockFree()) break :blk false,
-                    else => if (!c.lockFree() or c.view_loaded) break :blk false,
+                    else => if (!c.lockFree() or !c.view_known or c.view_loaded) break :blk false,
                 }
                 c.phase = .dropped;
                 c.op_deadline.clear();
@@ -1315,7 +1342,7 @@ pub const World = struct {
             .e_bootout => blk: {
                 // The engine boots the job out once its helper is proved gone, or for a drop;
                 // launchd ends what is left of it later.
-                if (!c.view_loaded) break :blk false;
+                if (!c.view_known or !c.view_loaded) break :blk false;
                 switch (c.phase) {
                     .dropping => switch (w.opts.planted) {
                         .drop_without_bootout => break :blk false,
@@ -1340,7 +1367,7 @@ pub const World = struct {
                     .giving_up, .stopping, .restoring_stop, .dropping => {},
                     .stopped, .starting, .running, .restoring_start, .dropped => break :blk false,
                 }
-                if (!c.op_deadline.passed(w.now) or c.lockFree() or !c.view_loaded) break :blk false;
+                if (!c.op_deadline.passed(w.now) or c.lockFree() or !c.view_known or !c.view_loaded) break :blk false;
                 w.killJob(ci);
                 // A kill is sent once a deadline: the next waits for the deadline again.
                 c.op_deadline.clear();
@@ -1409,9 +1436,10 @@ pub const World = struct {
                 break :blk true;
             },
             .e_gone => blk: {
-                // A computer that stopped by itself: its helper is proved gone, the lock free,
-                // while the engine shows it running.
+                // A computer that stopped by itself: its helper went silent past its heartbeat,
+                // and the lock the engine then reads is free.
                 if (c.phase != .running or !c.lockFree()) break :blk false;
+                if (c.heartbeat.at_ns != null and !c.heartbeat.passed(w.now)) break :blk false;
                 w.recordStopped(ci);
                 break :blk true;
             },
@@ -1426,6 +1454,8 @@ pub const World = struct {
                 if (!p.booted()) break :blk false;
                 const gv = &(p.gv orelse break :blk false);
                 if (gv.policy.epoch >= p.h.applied.epoch) break :blk false;
+                // Across closed and sealed, gvproxy starts again (`Supervisor.applyPolicy`).
+                if (hd.gvproxy.restartsGvproxy(gv.started_mode, p.h.applied.mode)) break :blk false;
                 gv.policy = p.h.applied;
                 p.gv = gv.*;
                 break :blk true;
@@ -1521,10 +1551,14 @@ pub const World = struct {
                 break :blk true;
             },
             .f_guest_exit => blk: {
-                if (!w.mayFault() or !c.procs[pi].booted()) break :blk false;
-                w.faults += 1;
-                w.die(ci, pi);
-                break :blk true;
+                if (!w.mayFault()) break :blk false;
+                for (&c.procs, 0..) |*p, k| {
+                    if (!p.booted()) continue;
+                    w.faults += 1;
+                    w.die(ci, k);
+                    break :blk true;
+                }
+                break :blk false;
             },
             .f_hang => blk: {
                 const p = &c.procs[pi];
@@ -1598,6 +1632,25 @@ pub const World = struct {
                         }
                     }
                     x.stop_saw_free = false;
+                    // What the engine held in memory alone is gone: what launchd holds, a
+                    // bootstrap's failure, what the helper said it applies, a control under way.
+                    // What is under way is rebuilt from the record and the lease.
+                    x.view_known = false;
+                    x.bootstrap_failed = false;
+                    x.acked_epoch = x.told_epoch;
+                    x.control = null;
+                    x.control_deadline.clear();
+                    x.narrowing = false;
+                    x.pending_epoch = null;
+                    x.policy_deadline.clear();
+                    if (x.lease.policy.epoch > x.told_epoch) {
+                        x.pending_epoch = x.lease.policy.epoch;
+                        var e = x.acked_epoch;
+                        while (e < x.lease.policy.epoch) : (e += 1) {
+                            if (x.policies[e].widerThan(&x.lease.policy)) x.narrowing = true;
+                        }
+                        x.policy_deadline.set(w.now, deadline_span);
+                    }
                 }
                 break :blk true;
             },
@@ -1613,8 +1666,6 @@ pub const World = struct {
     /// launchd starts the job's program: a new helper of the job's generation.
     fn launch(w: *World, ci: usize, j: *Job) void {
         const c = &w.comps[ci];
-        // launchd starts only a generation whose lease was flushed before it was asked.
-        if (!c.leased_gens[j.gen]) w.fail(.a_generation_boots_once, ci, "launchd started a generation never leased");
         j.launches += 1;
         for (&c.procs) |*p| {
             if (p.used) continue;
@@ -1894,6 +1945,9 @@ pub const World = struct {
                 if (p.gv) |gv| {
                     gvs += 1;
                     if (!p.booted()) w.fail(.one_network_stack_per_computer, ci, "gvproxy runs without its helper");
+                    // gvproxy's arguments tell `-closed` from `-sealed`: the mode it runs never
+                    // crosses the two without a start.
+                    if (hd.gvproxy.restartsGvproxy(gv.started_mode, gv.policy.mode)) w.fail(.one_network_stack_per_computer, ci, "gvproxy crossed closed and sealed without starting again");
                     // KillHolds: once a deadline killed gvproxy for epoch k, it never runs older.
                     if (gv.policy.epoch < c.kill_floor) w.fail(.gvproxy_restarts_no_wider_than_the_lease, ci, "gvproxy runs a policy older than the one its kill was for");
                     // GvBeliefSound: the helper believes only what the gvproxy running now
@@ -2024,7 +2078,7 @@ pub const World = struct {
         if (g >= spanOf(a)) return false;
         switch (classOf(a)) {
             // Inputs are paced, so that computers run between them.
-            .input => if (!inputs or w.r().uintLessThan(u8, 3) != 0) return false,
+            .input => if (!inputs or w.r().uintLessThan(u8, 6) != 0) return false,
             .fault => if (!faults) return false,
             .protocol => {},
         }
@@ -2072,7 +2126,7 @@ pub const World = struct {
             const Gone = struct {
                 var ci_: usize = 0;
                 fn done(x: *World) bool {
-                    return !x.comps[ci_].view_loaded;
+                    return x.comps[ci_].view_known and !x.comps[ci_].view_loaded;
                 }
             };
             Gone.ci_ = ci;
@@ -2080,7 +2134,7 @@ pub const World = struct {
                 _ = w.run(.e_bootout, ci, 0);
                 _ = w.settleUntil(probe_bound, Gone.done);
             }
-            if (c.phase == .stopped and c.gen_next <= gens_max and !c.view_loaded) {
+            if (c.phase == .stopped and c.gen_next <= gens_max and c.view_known and !c.view_loaded) {
                 _ = w.run(.u_start, ci, 0);
                 const ok = w.settleUntil(probe_bound, allAgree);
                 if (w.violation != null) return;
