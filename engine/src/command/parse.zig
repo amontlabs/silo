@@ -14,6 +14,7 @@ const std = @import("std");
 const engine = @import("engine");
 const table = @import("table.zig");
 const time = @import("time.zig");
+const ssh = @import("ssh");
 
 const api = engine.api;
 const Action = table.Action;
@@ -254,6 +255,8 @@ pub const Problem = union(enum) {
     no_such_dir: []const u8,
     /// A `--dest-path`, made absolute, is longer than a path the engine takes.
     path_too_long,
+    /// `silo proxy` is given anything but one computer id, with or without `--data`.
+    proxy_usage,
 };
 
 pub const Usage = struct {
@@ -268,7 +271,7 @@ pub const Usage = struct {
             .refused_value => |r| r.code,
             .no_group, .unknown_group, .no_action, .unknown_action, .unknown_flag, .secret_value_flag, .global_value => null,
             .missing, .extra_argument, .no_value, .takes_no_value, .bad_value, .too_many, .exclusive, .form => null,
-            .needs, .closed_fd, .closed_stdin, .no_such_dir, .path_too_long => null,
+            .needs, .closed_fd, .closed_stdin, .no_such_dir, .path_too_long, .proxy_usage => null,
         };
     }
 };
@@ -280,6 +283,23 @@ pub const What = union(enum) {
     llms,
     schema: Scope,
     usage: Usage,
+    /// `silo proxy <computer>`, the `ProxyCommand` of the SSH entries: not an action of the API.
+    proxy: ProxyArgs,
+};
+
+/// The most `--allow-env` patterns `silo proxy` takes.
+pub const allow_env_max = 8;
+
+/// What `silo proxy` is given.
+pub const ProxyArgs = struct {
+    computer: u64,
+    allow_env: [allow_env_max][]const u8 = undefined,
+    allow_env_len: u8 = 0,
+
+    /// The variables the user allowed, beyond the locale and git's protocol.
+    pub fn allowed(self: *const ProxyArgs) []const []const u8 {
+        return self.allow_env[0..self.allow_env_len];
+    }
 };
 
 pub const Request = struct {
@@ -412,8 +432,55 @@ pub fn convert(p: *const Param, raw: []const u8) ?Given {
     }
 }
 
+/// `silo proxy <computer> [--data <dir>] [--allow-env <pattern>]...`, the arguments after
+/// `proxy`. `--help` is the help of the command as a whole.
+fn parseProxy(args: []const []const u8) Request {
+    var req: Request = .{ .json = false, .data = null, .what = .version };
+    var computer: ?u64 = null;
+    var given: ProxyArgs = .{ .computer = 0 };
+    var bad = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--help")) return withWhat(req, .{ .help = .{} });
+        if (std.mem.eql(u8, a, "--allow-env") or std.mem.startsWith(u8, a, "--allow-env=")) {
+            const value = if (std.mem.startsWith(u8, a, "--allow-env=")) a["--allow-env=".len..] else blk: {
+                if (i + 1 == args.len) break :blk "";
+                i += 1;
+                break :blk args[i];
+            };
+            if (!ssh.guard.validEnvPattern(value) or given.allow_env_len == allow_env_max) {
+                bad = true;
+            } else {
+                given.allow_env[given.allow_env_len] = value;
+                given.allow_env_len += 1;
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--data") or std.mem.startsWith(u8, a, "--data=")) {
+            const value = if (std.mem.startsWith(u8, a, "--data=")) a["--data=".len..] else blk: {
+                if (i + 1 == args.len) break :blk "";
+                i += 1;
+                break :blk args[i];
+            };
+            if (value.len == 0 or req.data != null) bad = true else req.data = value;
+            continue;
+        }
+        const n = wholeNumber(a) orelse {
+            bad = true;
+            continue;
+        };
+        if (n < 1 or computer != null) bad = true else computer = n;
+    }
+    const id = computer orelse return withWhat(req, .{ .usage = .{ .scope = .{}, .problem = .proxy_usage } });
+    if (bad) return withWhat(req, .{ .usage = .{ .scope = .{}, .problem = .proxy_usage } });
+    given.computer = id;
+    return withWhat(req, .{ .proxy = given });
+}
+
 /// Reads the command line, without the program's name.
 pub fn parse(args: []const []const u8) Request {
+    if (args.len > 0 and std.mem.eql(u8, args[0], "proxy")) return parseProxy(args[1..]);
     var req: Request = .{ .json = false, .data = null, .what = .version };
     var help = false;
     var llms = false;
@@ -659,14 +726,14 @@ fn run(args: []const []const u8) !Parsed {
     const req = parse(args);
     return switch (req.what) {
         .run => |p| p,
-        .help, .version, .llms, .schema, .usage => error.TestUnexpectedResult,
+        .help, .version, .llms, .schema, .usage, .proxy => error.TestUnexpectedResult,
     };
 }
 
 fn problemOf(args: []const []const u8) !Problem {
     return switch (parse(args).what) {
         .usage => |u| u.problem,
-        .run, .help, .version, .llms, .schema => error.TestUnexpectedResult,
+        .run, .help, .version, .llms, .schema, .proxy => error.TestUnexpectedResult,
     };
 }
 
@@ -816,7 +883,7 @@ test "a secret's value is never taken from the command line, and the word after 
     }) |args| {
         const u = switch (parse(args).what) {
             .usage => |u| u,
-            .run, .help, .version, .llms, .schema => return error.TestUnexpectedResult,
+            .run, .help, .version, .llms, .schema, .proxy => return error.TestUnexpectedResult,
         };
         try testing.expect(std.meta.activeTag(u.problem) == .secret_value_flag);
     }
@@ -842,4 +909,85 @@ test "a flag's value is never read as a flag of every command" {
     try testing.expectEqualStrings("--json", data.data.?);
     // A word given in place of an id is said as it was written.
     try testing.expectEqualStrings("-1", parse(&.{ "computers", "get", "-1" }).what.usage.problem.unknown_flag);
+}
+
+test "silo proxy takes one computer id and the data directory, and nothing else" {
+    switch (parse(&.{ "proxy", "12" }).what) {
+        .proxy => |p| try testing.expectEqual(@as(u64, 12), p.computer),
+        else => return error.TestUnexpectedResult,
+    }
+    const with_data = parse(&.{ "proxy", "3", "--data", "/d" });
+    try testing.expectEqualStrings("/d", with_data.data.?);
+    try testing.expectEqualStrings("/d", parse(&.{ "proxy", "--data=/d", "3" }).data.?);
+    switch (parse(&.{ "proxy", "--help" }).what) {
+        .help => |scope| try testing.expectEqual(@as(?api.Group, null), scope.group),
+        else => return error.TestUnexpectedResult,
+    }
+    const wrong = [_][]const []const u8{
+        &.{"proxy"},
+        &.{ "proxy", "0" },
+        &.{ "proxy", "main" },
+        &.{ "proxy", "-1" },
+        &.{ "proxy", "1", "2" },
+        &.{ "proxy", "1", "--json" },
+        &.{ "proxy", "1", "--data" },
+        &.{ "proxy", "1", "--data=" },
+        &.{ "proxy", "1", "--data", "/a", "--data", "/b" },
+        &.{ "proxy", "1", "-L", "1:2:3" },
+        &.{ "proxy", "99999999999999999999999" },
+    };
+    for (wrong) |args| {
+        switch (parse(args).what) {
+            .usage => |u| {
+                try testing.expectEqual(Problem.proxy_usage, u.problem);
+                try testing.expectEqual(@as(?api.ErrorCode, null), u.refusal());
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    // Only the first word is `proxy`: elsewhere it is no group.
+    try testing.expectEqualStrings("proxy", (try problemOf(&.{ "--json", "proxy", "1" })).unknown_group);
+}
+
+test "silo proxy takes the variables the user allows, each a pattern, a few at most" {
+    switch (parse(&.{ "proxy", "4", "--allow-env", "AWS_REGION", "--allow-env=GH_*" }).what) {
+        .proxy => |p| {
+            try testing.expectEqual(@as(u64, 4), p.computer);
+            try testing.expectEqual(@as(usize, 2), p.allowed().len);
+            try testing.expectEqualStrings("AWS_REGION", p.allowed()[0]);
+            try testing.expectEqualStrings("GH_*", p.allowed()[1]);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    switch (parse(&.{ "proxy", "--allow-env", "X_Y9", "4", "--data", "/d" }).what) {
+        .proxy => |p| try testing.expectEqual(@as(usize, 1), p.allowed().len),
+        else => return error.TestUnexpectedResult,
+    }
+    var many: [allow_env_max + 1][]const u8 = undefined;
+    var args: [3 + 2 * (allow_env_max + 1)][]const u8 = undefined;
+    args[0] = "proxy";
+    args[1] = "4";
+    for (&many, 0..) |*m, i| {
+        m.* = "A";
+        args[2 + 2 * i] = "--allow-env";
+        args[3 + 2 * i] = m.*;
+    }
+    const wrong = [_][]const []const u8{
+        &.{ "proxy", "4", "--allow-env" },
+        &.{ "proxy", "4", "--allow-env=" },
+        &.{ "proxy", "4", "--allow-env", "*" },
+        &.{ "proxy", "4", "--allow-env", "**" },
+        &.{ "proxy", "4", "--allow-env", "?*" },
+        &.{ "proxy", "4", "--allow-env", "A B" },
+        &.{ "proxy", "4", "--allow-env", "-A" },
+        &.{ "proxy", "4", "--allow-env", "A\nB" },
+        &.{ "proxy", "4", "--allow-env", "a'b" },
+        args[0 .. 2 + 2 * (allow_env_max + 1)],
+    };
+    for (wrong) |w| {
+        switch (parse(w).what) {
+            .usage => |u| try testing.expectEqual(Problem.proxy_usage, u.problem),
+            else => return error.TestUnexpectedResult,
+        }
+    }
 }

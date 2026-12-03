@@ -27,6 +27,7 @@ pub const help = @import("help.zig");
 pub const manifest = @import("manifest.zig");
 pub const secret_input = @import("secret_input.zig");
 pub const calls = @import("calls.zig");
+pub const proxy = @import("proxy.zig");
 
 const sys = io.sys;
 const default_data = io.default_data;
@@ -40,6 +41,12 @@ pub const World = calls.World;
 /// `--json`.
 pub fn run(world: *const World, args: []const []const u8) u8 {
     const req = parse.parse(args);
+    // `silo proxy` is ssh's ProxyCommand: it speaks to ssh on standard output, and says its
+    // failures as plain text for the terminal ssh was run in.
+    switch (req.what) {
+        .proxy => |given| return proxy.run(world, req.data, given),
+        .run, .help, .version, .llms, .schema, .usage => {},
+    }
     var failed = executeRaw(world, &req) catch |err| switch (err) {
         error.OutOfMemory => @as(?Failure, .out_of_memory),
         error.Interrupted => return 128 + @as(u8, @intCast(@backingInt(std.posix.SIG.INT))),
@@ -79,6 +86,8 @@ fn executeRaw(world: *const World, req: *const parse.Request) error{ OutOfMemory
             error.WriteFailed => return .output_failed,
         },
         .usage => |u| return .{ .usage = u },
+        // `run` carries it out before this is reached; a call of `execute` gets the usage.
+        .proxy => return .{ .usage = .{ .scope = .{}, .problem = .proxy_usage } },
         .run => |*parsed| {
             var buf: sys.PathBuf = undefined;
             const found = req.data orelse default_data.defaultData(&buf, world.env, world.darwin) catch |err| switch (err) {
@@ -400,4 +409,5 @@ test {
     _ = manifest;
     _ = secret_input;
     _ = calls;
+    _ = proxy;
 }
