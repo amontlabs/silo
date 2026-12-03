@@ -357,6 +357,13 @@ fn linkBoundary(b: *std.Build, mod: *std.Build.Module, target: std.Build.Resolve
         for (brotli) |lib| {
             mod.addObjectFile(.{ .cwd_relative = b.fmt("{s}/lib/lib{s}.a", .{ native.homebrew, lib }) });
         }
+        // zlib is the SDK's. Zig searches the SDK on its own only for this Mac's own version: a
+        // build for another, as the app's for its oldest macOS, is pointed at it here.
+        if (!target.query.isNativeOs() and b.graph.host.result.os.tag == .macos) {
+            if (std.zig.system.darwin.getSdk(b.allocator, b.graph.io, &target.result)) |sdk| {
+                mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "lib" }) });
+            }
+        }
         mod.linkSystemLibrary("z", .{});
     } else {
         for (glue) |file| mod.addCSourceFile(.{ .file = b.path(file), .flags = flags });
