@@ -472,7 +472,10 @@ fn wipePem(window: []u8, from: usize, final: bool, dirty: []bool, carry: *Carry)
     var search = from;
     // Each turn looks at one "-----END " past the last: at most one per byte of the window.
     while (search < limit) {
-        const e = std.mem.indexOfPos(u8, window[0..limit], search, end_marker) orelse break;
+        // Searched in the whole window: an end line that starts before the cut and runs across it
+        // is read whole here. One that starts after the cut is left, unwiped, to the next window.
+        const e = std.mem.indexOfPos(u8, window, search, end_marker) orelse break;
+        if (e >= limit) break;
         const line = window[e..@min(window.len, e + pem_line)];
         const line_end = std.mem.indexOfScalar(u8, line, '\n') orelse line.len;
         if (std.mem.indexOf(u8, line[0..line_end], tail)) |t| {

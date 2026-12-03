@@ -752,3 +752,33 @@ test "a private key with punctuation in its body goes whole, in one block or acr
         try testing.expect(std.mem.indexOf(u8, out, "KEEP THIS TEXT") != null);
     }
 }
+
+test "a key's end line across the edge of a window is read whole, and the text after it stays" {
+    // The file-order pass reads 64 blocks at a time, and wipes up to 80 bytes short of their end.
+    const cutoff = 64 * block_size - 80;
+    for ([_]usize{ 1, 3, 8, 9 }) |k| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testing.allocator.alloc(u8, 112 * block_size);
+        defer testing.allocator.free(d);
+        try image.format(d, true);
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(testing.allocator);
+        try text.appendNTimes(testing.allocator, 'n', 200 * 1024);
+        try text.appendSlice(testing.allocator, "\n-----BEGIN OPENSSH PRIVATE KEY-----\n");
+        while (text.items.len < cutoff - k - 1) try text.append(testing.allocator, 'Q');
+        try text.append(testing.allocator, '\n');
+        text.shrinkRetainingCapacity(cutoff - k);
+        try text.appendSlice(testing.allocator, "-----END OPENSSH PRIVATE KEY-----\nKEEP THIS TEXT\n");
+        // More of the file, so a window ends inside the key.
+        try text.appendNTimes(testing.allocator, 't', 2 * block_size);
+        try bigFile(d, text.items);
+        const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+        try testing.expect(std.mem.indexOf(u8, out, "QQQQ") == null);
+        try testing.expect(std.mem.indexOf(u8, out, "PRIVATE KEY") == null);
+        if (std.mem.indexOf(u8, out, "KEEP THIS TEXT\n") == null) {
+            std.debug.print("text after the key lost with its end line {d} bytes before the edge\n", .{k});
+            return error.TestUnexpectedResult;
+        }
+    }
+}

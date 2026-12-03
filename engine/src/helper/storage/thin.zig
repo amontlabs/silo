@@ -40,10 +40,12 @@ pub fn drop(store: *delta.Store, id: u64) Error!void {
     if (!found) {
         var nb: [io_mod.name_max]u8 = undefined;
         try s.unlinkIfThere(chain_mod.data_name(&nb, id));
-        return s.syncDir();
+    } else {
+        try fold(store, &chain, id);
     }
-    try fold(store, &chain, id);
     try s.syncDir();
+    // The drop is done, with or without a merge: a failed merge of it has nothing left to redo.
+    store.removeUnsynced(id);
 }
 
 /// The delta that checkpoint `id`'s older neighbour in its segment reads: the newest delta older
@@ -312,4 +314,29 @@ test "a drop that succeeds between a failed drop and its retry leaves the retry'
     const image = try chain_mod.readImage(testing.allocator, sim.storage(), 1, 4, false);
     defer testing.allocator.free(image);
     try testing.expectEqualSlices(u8, one, image);
+}
+
+test "a drop that ends with no older delta forgets its failed merge" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    try delta.testDisk(&sim, 4);
+    var store = try delta.Store.init(testing.allocator, sim.storage(), .{}, .{});
+    defer store.deinit();
+    try store.moment(1);
+    _ = try store.flushDisk();
+    try writeBlock(&store, 1, 0, 0xA1);
+    try store.moment(2);
+    _ = try store.flushDisk();
+    try writeBlock(&store, 2, 1, 0xA2);
+    try store.moment(3);
+    _ = try store.flushDisk();
+    sim.fault = .{ .at = sim.op_calls[@backingInt(io_mod.Op.fullsync)] + 1, .op = .fullsync, .effect = .fail_dropping };
+    try testing.expectError(error.NoSpace, drop(&store, 2));
+    try drop(&store, 1);
+    try drop(&store, 2);
+    try testing.expectEqual(@as(usize, 0), store.unsynced_count);
+    // And a drop of one already gone.
+    try store.addUnsynced(2);
+    try drop(&store, 2);
+    try testing.expectEqual(@as(usize, 0), store.unsynced_count);
 }
