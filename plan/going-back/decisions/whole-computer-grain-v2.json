@@ -3,5 +3,6 @@
   "answer": "Silo's core guarantees whole-disk consistency at one moment across restores and forks, and will extend that guarantee to memory once `checkpoints-with-memory` is built. That guarantee is strictly agnostic to which agent programs run inside the computer. Local conversation files stored purely on that disk rewind naturally as part of the disk. Remote or synced conversation state and agent-program-specific session-id rewriting or conversation forking belong in optional adapters or extensions, not in Silo's core.",
   "replaces": [
     "whole-computer-grain"
-  ]
+  ],
+  "verdict": "take"
 }
