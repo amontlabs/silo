@@ -39,6 +39,8 @@ pub const Error = io_mod.Error || ext4.Error || error{
     TooMany,
     /// The orphan list loops, names no inode, or is longer than any filesystem's.
     Orphans,
+    /// A private key with no end runs past `pem_cap`.
+    Pem,
     /// On a filesystem that keeps metadata checksums, a block to change has no checksum or a
     /// wrong one: the scrub does not seal what it cannot trust.
     Checksum,
@@ -349,6 +351,7 @@ pub const Fs = struct {
                 }
                 if (!f.inode.inUse()) continue;
                 stream.n = 0;
+                stream.carry = .{};
                 var next: u64 = 0;
                 for (try self.extentsOf(&f.inode)) |e| {
                     for (0..e.len) |k| {
@@ -374,7 +377,14 @@ pub const Fs = struct {
         const keep: usize = if (all) 0 else @min(stream.n, look_blocks);
         const done = stream.n - keep;
         var dirty: [stream_blocks]bool = @splat(false);
-        _ = scrubWindow(stream.bytes[0 .. stream.n * block_size], done * block_size, tokens, dirty[0..stream.n]);
+        _ = try scrubWindow(stream.bytes[0 .. stream.n * block_size], done * block_size, tokens, dirty[0..stream.n], &stream.carry, all);
+        // A key that runs on goes on in the next window, which starts `done` blocks later; a
+        // hole or the file's end ends it.
+        if (all) {
+            stream.carry = .{};
+        } else if (stream.carry.active) {
+            stream.carry.at -= done * block_size;
+        }
         for (0..done) |b| {
             if (dirty[b]) try self.s.pwrite(self.h, stream.block(b), stream.pblk[b] * block_size);
         }
@@ -392,7 +402,7 @@ pub const Fs = struct {
 pub const token_span_max = 512;
 /// The longest prefix of a token.
 pub const prefix_max = 64;
-/// The longest PEM private key overwritten.
+/// How far past a block a key that starts in it is read before the window moves on.
 pub const pem_max = 16384;
 /// The blocks a key that starts in a block can run into.
 const look_blocks = pem_max / block_size + 1;
@@ -403,6 +413,7 @@ const Stream = struct {
     bytes: [stream_blocks * block_size]u8,
     pblk: [stream_blocks]u64,
     n: usize,
+    carry: Carry,
 
     fn block(self: *Stream, i: usize) *Block {
         return self.bytes[i * block_size ..][0..block_size];
@@ -412,7 +423,7 @@ const Stream = struct {
 /// Whether `c` can be part of a PEM block: base64, its padding, line ends and the marker lines.
 fn pemChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or switch (c) {
-        '+', '/', '=', '\n', '\r', ' ', '-', ':', ',' => true,
+        '+', '/', '=', '\n', '\r', '\t', ' ', '-', ':', ',' => true,
         else => false,
     };
 }
@@ -426,52 +437,87 @@ fn wipe(window: []u8, i: usize, end: usize, dirty: []bool) void {
     }
 }
 
-/// Where the private key that begins at `i` ends: past its `-----END ... PRIVATE KEY-----`, or,
-/// with no end within `pem_max`, past the last byte that can be part of one.
-fn pemEnd(window: []const u8, i: usize) usize {
-    const limit = @min(window.len, i + pem_max);
+/// The longest private key wiped with no `-----END` line: past it the scrub fails.
+pub const pem_cap = 256 * 1024;
+/// The bytes a window keeps unwiped at its end while a key runs on, so the next window reads
+/// an end line split across the two whole.
+const pem_line = 80;
+
+/// A private key that runs past the end of a window into the next.
+pub const Carry = struct {
+    active: bool = false,
+    /// Where the wipe stopped, in the window it stopped in; the caller moves it into the next.
+    at: usize = 0,
+    /// The bytes of the key wiped so far.
+    wiped: usize = 0,
+};
+
+/// Wipes the private key from `from` through its `-----END ... PRIVATE KEY-----` line, or to the
+/// first byte that is no part of one. Returns where the wipe ended; when it ran to the window's
+/// usable end, `carry` says where to go on.
+fn wipePem(window: []u8, from: usize, final: bool, dirty: []bool, carry: *Carry) error{Pem}!usize {
     const end_marker = "-----END ";
     const tail = "PRIVATE KEY-----";
-    if (std.mem.indexOfPos(u8, window[0..limit], i, end_marker)) |e| {
-        const line = window[e..@min(limit, e + 80)];
-        if (std.mem.indexOf(u8, line, tail)) |t| return e + t + tail.len;
+    const limit = if (final or window.len < pem_line) window.len else window.len - pem_line;
+    var pos = from;
+    carry.active = false;
+    while (pos < limit) {
+        if (std.mem.startsWith(u8, window[pos..], end_marker)) {
+            const line = window[pos..@min(window.len, pos + pem_line)];
+            if (std.mem.indexOf(u8, line, tail)) |t| {
+                pos += t + tail.len;
+                break;
+            }
+        }
+        if (!pemChar(window[pos])) break;
+        pos += 1;
+    } else if (!final) {
+        carry.active = true;
+        carry.at = pos;
     }
-    var end = i;
-    while (end < limit and pemChar(window[end])) end += 1;
-    return end;
+    if (pos > from) {
+        carry.wiped += pos - from;
+        wipe(window, from, pos, dirty);
+    }
+    if (carry.wiped > pem_cap) return error.Pem;
+    return pos;
 }
 
 /// Overwrites every token and private key that starts in `window[0..starts]`, reading what
-/// follows up to the window's end. Marks the blocks it changed in `dirty`; returns whether any.
-pub fn scrubWindow(window: []u8, starts: usize, tokens: []const []const u8, dirty: []bool) bool {
+/// follows up to the window's end, and first the rest of a key `carry` says runs on into it.
+/// `final` says no window follows. Marks the blocks it changed in `dirty`; returns whether any.
+pub fn scrubWindow(window: []u8, starts: usize, tokens: []const []const u8, dirty: []bool, carry: *Carry, final: bool) error{Pem}!bool {
     var any = false;
+    var from: usize = 0;
+    if (carry.active) {
+        from = try wipePem(window, carry.at, final, dirty, carry);
+        any = true;
+    }
     for (tokens) |t| {
-        var from: usize = 0;
-        while (from < starts) {
-            const i = std.mem.indexOfPos(u8, window, from, t) orelse break;
+        var at: usize = 0;
+        while (at < starts) {
+            const i = std.mem.indexOfPos(u8, window, at, t) orelse break;
             if (i >= starts) break;
             var end = i + t.len;
             while (end < window.len and end - i < t.len + token_span_max and tokenChar(window[end])) end += 1;
             wipe(window, i, end, dirty);
             any = true;
-            from = end;
+            at = end;
         }
     }
     const begin = "-----BEGIN ";
-    var from: usize = 0;
-    while (from < starts) {
+    while (from < starts and !carry.active) {
         const i = std.mem.indexOfPos(u8, window, from, begin) orelse break;
         if (i >= starts) break;
         // A key's first line names it: "-----BEGIN ... PRIVATE KEY-----".
         const line_end = std.mem.indexOfScalarPos(u8, window, i, '\n') orelse window.len;
-        if (std.mem.indexOf(u8, window[i..@min(line_end, i + 80)], "PRIVATE KEY-----") == null) {
+        if (std.mem.indexOf(u8, window[i..@min(line_end, i + pem_line)], "PRIVATE KEY-----") == null) {
             from = i + begin.len;
             continue;
         }
-        const end = pemEnd(window, i);
-        wipe(window, i, end, dirty);
+        carry.wiped = 0;
+        from = try wipePem(window, i, final, dirty, carry);
         any = true;
-        from = end;
     }
     return any;
 }

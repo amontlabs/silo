@@ -299,12 +299,16 @@ fn overwriteTokens(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, size:
     const buf = try gpa.alloc(u8, chunk + pem_max);
     defer gpa.free(buf);
     var dirty: [(chunk + pem_max) / block_size]bool = undefined;
+    var carry: files.Carry = .{};
     var at: u64 = 0;
     while (at < size) : (at += chunk) {
         const got = try s.pread(h, buf, at);
         @memset(&dirty, false);
+        const final = at + got >= size;
         // A token or key is found where it starts: in this chunk, read whole with what follows.
-        if (files.scrubWindow(buf[0..got], @min(got, chunk), tokens, &dirty)) try s.pwrite(h, buf[0..got], at);
+        if (try files.scrubWindow(buf[0..got], @min(got, chunk), tokens, &dirty, &carry, final)) try s.pwrite(h, buf[0..got], at);
+        // A key that runs on goes on in the next window, `chunk` bytes later.
+        if (carry.active) carry.at -= chunk;
     }
 }
 
@@ -669,4 +673,45 @@ test "on a checksummed filesystem, a directory block with no checksum tail or a 
     try checksummedLogin(d, .good);
     const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
     try testing.expect(std.mem.indexOf(u8, out, "claudesecret") == null);
+}
+
+/// A file at blocks 30 and on holding `bytes`.
+fn bigFile(d: []u8, bytes: []const u8) !void {
+    const n = (bytes.len + block_size - 1) / block_size;
+    image.writeInodeExtents(d, 26, 0x8180, bytes.len, 1, &.{.{ 30, n }}, 1);
+    image.setInodeUsed(d, 26, true);
+    for (30..30 + n) |b| image.setBlockUsed(d, b, true);
+    try image.addEntry(d, image.root_block, 26, "keys.txt", 1);
+    @memcpy(d[30 * block_size ..][0..bytes.len], bytes);
+}
+
+test "a private key longer than 16 KiB goes whole, and the text after it stays" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    try text.appendSlice(testing.allocator, "notes\n-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00FF\n\n");
+    while (text.items.len < 24 * 1024) try text.appendSlice(testing.allocator, "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0123456789+/\n");
+    try text.appendSlice(testing.allocator, "-----END RSA PRIVATE KEY-----\nKEEP THIS TEXT\n");
+    try bigFile(d, text.items);
+    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    try testing.expect(std.mem.indexOf(u8, out, "QUJDREVG") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "PRIVATE KEY") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "KEEP THIS TEXT") != null);
+}
+
+test "a private key with no end past 256 KiB fails the scrub" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testing.allocator.alloc(u8, 112 * block_size);
+    defer testing.allocator.free(d);
+    try image.format(d, true);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    try text.appendSlice(testing.allocator, "-----BEGIN RSA PRIVATE KEY-----\n");
+    while (text.items.len < 72 * block_size) try text.appendSlice(testing.allocator, "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo0123456789+/\n");
+    try bigFile(d, text.items[0 .. 72 * block_size]);
+    try testing.expectError(error.Pem, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
 }
