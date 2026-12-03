@@ -219,6 +219,25 @@ pub const Sink = struct {
     }
 };
 
+/// What a driver may read of the engine while it is handed an effect: the core's state and the
+/// value of a secret. Both are valid only on the engine's thread, during `issue`: a driver copies
+/// out what it needs there, and never keeps the state, nor reads it from another thread.
+pub const EngineView = struct {
+    ctx: *anyopaque,
+    state_fn: *const fn (ctx: *anyopaque) *const core.State,
+    /// Copies the value of secret `id` into `out` and returns it, or null when the engine holds
+    /// no value of it or `out` is too short. The driver wipes `out` once it sent the value.
+    secret_value_fn: *const fn (ctx: *anyopaque, id: core.ids.SecretId, out: []u8) ?[]const u8,
+
+    pub fn state(self: EngineView) *const core.State {
+        return self.state_fn(self.ctx);
+    }
+
+    pub fn secretValue(self: EngineView, id: core.ids.SecretId, out: []u8) ?[]const u8 {
+        return self.secret_value_fn(self.ctx, id, out);
+    }
+};
+
 pub const Driver = struct {
     ctx: *anyopaque,
     issue_fn: *const fn (ctx: *anyopaque, row: *const EffectRow, sink: *Sink) void,
@@ -231,6 +250,9 @@ pub const Driver = struct {
     /// call with null returns only once no call of the driver into the sink is under way, for
     /// the engine frees the sink right after it.
     attach_fn: ?*const fn (ctx: *anyopaque, sink: ?*Sink) void = null,
+    /// Gives the driver the engine's view once it is attached, and takes it back, with null,
+    /// before the engine stops. A driver that reads nothing of the engine has none.
+    view_fn: ?*const fn (ctx: *anyopaque, view: ?EngineView) void = null,
 
     pub fn issue(self: Driver, row: *const EffectRow, sink: *Sink) void {
         self.issue_fn(self.ctx, row, sink);
@@ -239,7 +261,19 @@ pub const Driver = struct {
     pub fn attach(self: Driver, sink: ?*Sink) void {
         if (self.attach_fn) |f| f(self.ctx, sink);
     }
+
+    pub fn setView(self: Driver, view: ?EngineView) void {
+        if (self.view_fn) |f| f(self.ctx, view);
+    }
 };
+
+/// The driver that carries effects out with the helpers of the Mac.
+pub const helper = @import("helper.zig");
+pub const HelperDriver = helper.HelperDriver;
+
+test {
+    _ = helper;
+}
 
 /// What a driver can do with an effect today.
 pub const Reach = enum {

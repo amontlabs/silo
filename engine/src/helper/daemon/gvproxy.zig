@@ -580,6 +580,15 @@ pub fn Supervisor(comptime conns_cap: usize) type {
             s.helper_line = hl[1];
         }
 
+        /// Gives the guard of the next gvproxy started the read end of a fresh lifeline, in place
+        /// of one that ended: a line the engine closed (`GvKill`), or one an engine that stopped
+        /// left at its end, would end every gvproxy started on it at once. The caller keeps both
+        /// read ends and closes them; the guard of a gvproxy that runs keeps the one it was given.
+        pub fn setEngineLine(s: *Self, fd: c.fd_t) error{NoGuard}!void {
+            const g = if (s.config.guard) |*g| g else return error.NoGuard;
+            g.engine_line = fd;
+        }
+
         fn ended(s: *Self) void {
             s.pid = null;
             s.gv_pid = null;
@@ -957,6 +966,37 @@ test "closing the engine's lifeline ends gvproxy through its guard, a process of
     try testing.expectEqual(spawn.Exit{ .code = 128 + 9 }, try waitEnd(&s));
     try testing.expect(processGone(gv));
     try testing.expect(s.pid == null and s.helper_line == null);
+}
+
+test "a gvproxy started again after its lifeline ended runs on a fresh line, and ends with that one" {
+    if (!is_darwin) return;
+    var link = try Pipe.make();
+    defer link.close();
+    var first = try Pipe.make();
+    defer first.close();
+    var s: Supervisor(4) = .init(.{ .program = "/bin/sleep", .handoff = "/h.sock", .link = link.fds[0], .guard = .{ .engine_line = first.fds[0], .program = guardProgram() }, .argv = &sleep_argv });
+    var applied = try mkPolicy(1, .open, &.{});
+    const leased = try mkPolicy(1, .open, &.{});
+    _ = try s.start(&applied, &leased);
+    // The engine closes the first line: gvproxy ends.
+    first.closeWrite();
+    try testing.expectEqual(spawn.Exit{ .code = 128 + 9 }, try waitEnd(&s));
+    // Started again on the line that ended, it would end at once: the line is replaced first.
+    var second = try Pipe.make();
+    defer second.close();
+    try s.setEngineLine(second.fds[0]);
+    _ = try s.start(&applied, &leased);
+    const gv = s.gv_pid.?;
+    @import("io").sys.sleepMs(200);
+    try testing.expectEqual(@as(?spawn.Exit, null), try s.poll());
+    try testing.expect(!processGone(gv));
+    // The new line holds it, and ends it once the engine closes it.
+    second.closeWrite();
+    try testing.expectEqual(spawn.Exit{ .code = 128 + 9 }, try waitEnd(&s));
+    try testing.expect(processGone(gv));
+    // A gvproxy with no guard has no line to replace.
+    var plain: Supervisor(4) = .init(.{ .program = "/bin/sleep", .handoff = "/h.sock", .link = link.fds[0], .argv = &sleep_argv });
+    try testing.expectError(error.NoGuard, plain.setEngineLine(second.fds[0]));
 }
 
 test "the helper's own kill of a guarded gvproxy closes its line, and signals no pid" {

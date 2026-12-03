@@ -17,6 +17,10 @@
 //! - **SSH's way in.** `{"connect":{"port":22}}` is answered with one byte and, when the helper
 //!   gives one, the descriptor of its new connection to that port of the computer, passed over the
 //!   socket (`SCM_RIGHTS`); one byte with no descriptor is a refusal. That ends the connection.
+//! - **The engine's lifeline.** `{"lifeline":{}}` is answered the same way, with the write end of
+//!   the pipe whose read end gvproxy's guard watches: the engine holds it, and closing it ends
+//!   gvproxy and never the helper (`GvKill`). The helper keeps no copy of it once sent, so a
+//!   helper the engine did not launch, a launchd job, hands its lifeline over this way.
 //!
 //! - **Its own socket file.** A helper publishes its socket only once it listens, with mode
 //!   0600, never over a helper that still listens there, and removes only the file it made
@@ -105,6 +109,10 @@ pub const Command = union(enum) {
     @"resume": void,
     checkpoint: struct { id: u64 },
     restore: struct { checkpoint_id: u64 },
+    /// A fork of the computer from its checkpoint `target_id`, its disk made in the fork's own
+    /// folder `dest_dir`. The helper clones the checkpoint's disk, lays its deltas over it and
+    /// scrubs it of logins, and only then names it `dest_dir/disk.raw`: a fork stopped part way
+    /// leaves no disk there, and one asked again once made is answered `ok` and made once.
     fork: struct { target_id: u64, dest_dir: []const u8 },
     open_port: struct { port_id: u64, link_url: []const u8 },
     close_port: struct { port_id: u64 },
@@ -113,6 +121,8 @@ pub const Command = union(enum) {
     ping: void,
     /// Answered with a descriptor, not a reply (`connect_fn`).
     connect: struct { port: u16 },
+    /// Answered with the write end of the engine's lifeline, not a reply (`lifeline_fn`).
+    lifeline: void,
 
     /// Whether every field is in its bounds: hosts that are host names and not too many, a
     /// secret id, value, name and placeholder, a path and a link with no control byte.
@@ -128,7 +138,7 @@ pub const Command = union(enum) {
             .restore => |r| r.checkpoint_id != 0,
             .close_port => |k| k.port_id != 0,
             .open_port => |o| o.port_id != 0 and o.link_url.len > 0 and plainText(o.link_url),
-            .pause, .@"resume", .stop, .status, .ping => true,
+            .pause, .@"resume", .stop, .status, .ping, .lifeline => true,
         };
     }
 };
@@ -182,6 +192,9 @@ pub const Handler = struct {
     /// A new connection to `port` of the computer, which the session sends and then closes;
     /// null refuses.
     connect_fn: *const fn (ctx: *anyopaque, port: u16) ?Fd,
+    /// The write end of the engine's lifeline, which the session sends and then closes, so the
+    /// helper holds no copy of it; null refuses, as does a helper with no such function.
+    lifeline_fn: ?*const fn (ctx: *anyopaque) ?Fd = null,
 };
 
 /// How a connection ended.
@@ -190,7 +203,7 @@ pub const End = enum {
     closed,
     /// After `stop` (or `shutdown`) was answered: the helper exits.
     stop,
-    /// After `connect` was answered, with a descriptor or a refusal.
+    /// After `connect` or `lifeline` was answered, with a descriptor or a refusal.
     connected,
     /// Its peer is not the helper's user: nothing was read.
     wrong_peer,
@@ -262,6 +275,16 @@ pub const Session = struct {
                 if (h.connect_fn(h.ctx, k.port)) |conn| {
                     defer sys.close(conn);
                     sendFd(fd, conn) catch return .failed;
+                } else {
+                    socket.sendAll(fd, "x") catch return .failed;
+                }
+                return .connected;
+            },
+            .lifeline => {
+                const given = if (h.lifeline_fn) |f| f(h.ctx) else null;
+                if (given) |write_end| {
+                    defer sys.close(write_end);
+                    sendFd(fd, write_end) catch return .failed;
                 } else {
                     socket.sendAll(fd, "x") catch return .failed;
                 }
@@ -541,6 +564,20 @@ pub fn recvFd(sock: Fd) error{ RecvFailed, Refused }!Fd {
     };
 }
 
+/// The request the engine sends for a helper's lifeline.
+pub const take_lifeline = "{\"lifeline\":{}}\n";
+
+/// Takes the write end of the engine's lifeline from the helper at `path`: the caller's to hold,
+/// and to close to end gvproxy. `Refused` when the helper gives none.
+pub fn takeLifeline(path: []const u8, uid: sys.Uid, timeout_ms: u32) error{ Unreachable, WrongPeer, RecvFailed, Refused }!Fd {
+    const fd = socket.connect(path) catch return error.Unreachable;
+    defer sys.close(fd);
+    if (!socket.peerIs(fd, uid)) return error.WrongPeer;
+    socket.setTimeouts(fd, timeout_ms);
+    socket.sendAll(fd, take_lifeline) catch return error.Unreachable;
+    return recvFd(fd);
+}
+
 /// Asks the helper at `path` for a connection to the computer's SSH server, as `silo proxy`
 /// does: the descriptor, or `Refused` when the helper gives none.
 pub fn connectSsh(path: []const u8, uid: sys.Uid, timeout_ms: u32) error{ Unreachable, WrongPeer, RecvFailed, Refused }!Fd {
@@ -573,9 +610,19 @@ const Fake = struct {
     give: ?Fd = null,
     ports: [4]u16 = @splat(0),
     n_ports: usize = 0,
+    /// The write end of a lifeline it hands over once, and whether it has a lifeline function.
+    line: ?Fd = null,
+    gives_lines: bool = false,
 
     fn handler(f: *Fake) Handler {
-        return .{ .ctx = f, .command_fn = command, .connect_fn = connect };
+        return .{ .ctx = f, .command_fn = command, .connect_fn = connect, .lifeline_fn = if (f.gives_lines) lifeline else null };
+    }
+
+    fn lifeline(ctx: *anyopaque) ?Fd {
+        const f: *Fake = @ptrCast(@alignCast(ctx));
+        const fd = f.line orelse return null;
+        f.line = null;
+        return fd;
     }
 
     fn command(ctx: *anyopaque, cmd: *const Command) Reply {
@@ -887,6 +934,59 @@ test "connect passes a descriptor of the computer's port over the helper socket,
     }
     // No helper listening.
     try testing.expectError(error.Unreachable, connectSsh(path, sys.geteuid(), 5000));
+}
+
+test "the engine takes the lifeline's write end, the helper keeps no copy, and closing it ends the line" {
+    var dir = try TestDir.make();
+    defer dir.remove();
+    var hbuf: sys.PathBuf = undefined;
+    const hdir = try sys.pathZ(&hbuf, "{s}/h", .{dir.path()});
+    try sys.mkdirExclusive(hdir);
+    defer sys.rmdir(hdir) catch {};
+    var pbuf: [socket.path_len_max + 1]u8 = undefined;
+    const path = try socketPath(&pbuf, dir.path(), 43);
+    var pipe: [2]Fd = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&pipe));
+    defer sys.close(pipe[0]);
+    var fake: Fake = .{ .line = pipe[1], .gives_lines = true };
+    {
+        var listener = try Listener.open(path);
+        defer listener.close();
+        var l: Acceptor = .{ .listen_fd = listener.fd, .fake = &fake };
+        l.thread = try std.Thread.spawn(.{}, Acceptor.run, .{&l});
+        const line = try takeLifeline(path, sys.geteuid(), 5000);
+        l.thread.join();
+        try testing.expectEqual(End.connected, l.end);
+        try testing.expect(fake.line == null);
+        // The line holds while the engine holds its end: nothing to read, no end yet.
+        try testing.expect(!(try socket.pollReadable(pipe[0], 50)));
+        // The engine closes it: the guard's read end sees the end at once.
+        sys.close(line);
+        try testing.expect(try socket.pollReadable(pipe[0], 1000));
+        var b: [1]u8 = undefined;
+        try testing.expectEqual(@as(isize, 0), c.read(pipe[0], &b, 1));
+    }
+    {
+        // Asked again, the helper has no line left to give: a refusal.
+        var listener = try Listener.open(path);
+        defer listener.close();
+        var l: Acceptor = .{ .listen_fd = listener.fd, .fake = &fake };
+        l.thread = try std.Thread.spawn(.{}, Acceptor.run, .{&l});
+        try testing.expectError(error.Refused, takeLifeline(path, sys.geteuid(), 5000));
+        l.thread.join();
+        try testing.expectEqual(End.connected, l.end);
+    }
+    {
+        // A helper with no lifeline function refuses.
+        var plain: Fake = .{};
+        var listener = try Listener.open(path);
+        defer listener.close();
+        var l: Acceptor = .{ .listen_fd = listener.fd, .fake = &plain };
+        l.thread = try std.Thread.spawn(.{}, Acceptor.run, .{&l});
+        try testing.expectError(error.Refused, takeLifeline(path, sys.geteuid(), 5000));
+        l.thread.join();
+    }
+    try testing.expectError(error.Unreachable, takeLifeline(path, sys.geteuid(), 5000));
 }
 
 test "a descriptor is passed whole over a socket pair, and a bare byte is a refusal" {

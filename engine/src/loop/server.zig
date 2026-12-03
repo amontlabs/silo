@@ -231,6 +231,11 @@ pub const Engine = struct {
         self.sink.wake = &self.wake;
         opts.driver.attach(&self.sink);
         errdefer opts.driver.attach(null);
+        // The sink keeps the exits of the computers the engine holds from the start: a driver
+        // that watches helpers from the view sees one gone before the loop's first turn.
+        self.tellSinkLive();
+        opts.driver.setView(self.engineView());
+        errdefer opts.driver.setView(null);
         self.conns = @splat(.{});
         self.stop_requested = .init(false);
         self.stats = .{};
@@ -271,6 +276,7 @@ pub const Engine = struct {
     /// Stops the engine: a clean stop saves the state; a crash, for tests, leaves the log to
     /// replay. Either way every secret value is wiped.
     pub fn deinit(self: *Engine, how: enum { clean, crash }) void {
+        self.opts.driver.setView(null);
         self.opts.driver.attach(null);
         for (&self.conns) |*c| self.closeConn(c);
         var sock_buf: sys.PathBuf = undefined;
@@ -305,6 +311,25 @@ pub const Engine = struct {
         }
         const gpa = self.gpa;
         gpa.destroy(self);
+    }
+
+    /// What a driver may read of the engine while it is handed an effect, on this thread.
+    fn engineView(self: *Engine) drivers.EngineView {
+        return .{ .ctx = self, .state_fn = viewState, .secret_value_fn = viewSecret };
+    }
+
+    fn viewState(ctx: *anyopaque) *const core.State {
+        const self: *Engine = @ptrCast(@alignCast(ctx));
+        return self.rt.store.state;
+    }
+
+    /// Copies the value the vault holds of `id` into `out`, the driver's to wipe.
+    fn viewSecret(ctx: *anyopaque, id: core.ids.SecretId, out: []u8) ?[]const u8 {
+        const self: *Engine = @ptrCast(@alignCast(ctx));
+        const value = self.rt.vault.value(id) orelse return null;
+        if (value.len > out.len) return null;
+        @memcpy(out[0..value.len], value);
+        return out[0..value.len];
     }
 
     /// Frees what the engine knows of each record: a read makes it again from the record.
