@@ -68,8 +68,13 @@ fn addedBy(reply: api.Reply) ?api.SecretId {
 
 /// Whether the state holds the secret `id`.
 fn rowOf(state: *const core.State, id: api.SecretId) bool {
-    for (state.secrets.constSlice()) |*row| if (row.id == id) return true;
-    return false;
+    return digestOf(state, id) != null;
+}
+
+/// The digest the core keeps of secret `id`'s value, when the state holds the secret.
+fn digestOf(state: *const core.State, id: api.SecretId) ?*const [32]u8 {
+    for (state.secret_digests.constSlice()) |*row| if (row.id == id) return &row.value_digest;
+    return null;
 }
 
 /// What a caller is told.
@@ -213,8 +218,9 @@ pub const Runtime = struct {
     }
 
     /// Fills the vault from every item of Silo's in the Keychain (`VaultGate`, `OrphanSearch`).
-    /// An item of this history whose secret the state holds, and whose value is the one the
-    /// secret was added with (`DigestCheck`), gives the secret its live value; every other value,
+    /// An item of this history whose secret the state holds, whose own digest holds
+    /// (`DigestCheck`), and whose value is the one the core recorded the secret was added with,
+    /// gives the secret its live value; every other value,
     /// of a secret deleted since, of a lost history, of an add that did not finish, or that is
     /// not its secret's own, is kept to search for only. An item Silo did not write is left.
     fn loadVault(rt: *Runtime) OpenError!void {
@@ -239,8 +245,9 @@ pub const Runtime = struct {
                 rt.setAside(it.account, item.value);
                 id = null;
             };
-            if (id) |own| if (rowOf(st, own)) {
-                const own_value = std.crypto.timing_safe.eql([32]u8, item.digest, secret_vault.itemDigest(&rt.seal_key, it.account, item.value));
+            if (id) |own| if (digestOf(st, own)) |recorded| {
+                const own_value = std.crypto.timing_safe.eql([32]u8, item.digest, secret_vault.itemDigest(&rt.seal_key, it.account, item.value)) and
+                    secret_vault.coreRecorded(&rt.seal_key, recorded, item.value);
                 if (own_value and !rt.vault.has(own)) {
                     rt.vault.put(own, item.value) catch |err| switch (err) {
                         error.Full, error.TooLong => return error.KeychainUnavailable,
@@ -1036,6 +1043,26 @@ test "a secret's value is kept in the Keychain, named by its history, and comes 
     const links = c.rt.state().links.constSlice();
     try testing.expectEqual(@as(usize, 1), links.len);
     try testing.expect(std.mem.indexOf(u8, links[0].url.slice(), "kc-value-0042") == null);
+}
+
+test "a Keychain item whose value is not the one the core recorded is only searched for, never handed out" {
+    const c = try testing.allocator.create(Caller);
+    defer testing.allocator.destroy(c);
+    try c.open();
+    defer c.close();
+    const id = (try c.accepted(try addSecret("tok", &.{"api.example.com"}, "recorded-value-7"))).secret.secret;
+    // Another value under the secret's own name, with an item digest that holds: what a write of
+    // another program, or a Keychain put back from elsewhere, can leave.
+    var acc_buf: [keychain.account_max]u8 = undefined;
+    const account = c.rt.accountOf(&acc_buf, id);
+    var item_buf: [secret_vault.item_max]u8 = undefined;
+    const digest = secret_vault.itemDigest(&c.rt.seal_key, account, "swapped-value-9");
+    try c.rt.keychain.put(account, secret_vault.encodeItem(&item_buf, .live, &digest, "swapped-value-9"));
+    try restartAfterCrash(c);
+    try testing.expect(c.rt.vault.value(id) == null);
+    try testing.expect(!c.rt.vaultComplete());
+    // It is searched for all the same: no text that holds it is kept as it is.
+    try testing.expect(c.rt.vault.appearsIn("x swapped-value-9 x"));
 }
 
 test "a Keychain that refuses or is locked fails the add before the core sees it, and leaves no item" {
