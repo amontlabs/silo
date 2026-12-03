@@ -52,6 +52,9 @@ pub const Spec = struct {
     keep: []const Keep = &.{},
 };
 
+/// Descriptors a spawn keeps, at most.
+pub const keep_max = 8;
+
 pub const SpawnError = error{ Unsupported, SpawnFailed, NotFound, BadSpec };
 
 /// Variables a child's environment may hold: the names gvproxy and the tools a helper starts
@@ -76,15 +79,13 @@ pub fn spawn(spec: Spec) SpawnError!c.pid_t {
     while (spec.env[i]) |e| : (i += 1) {
         if (!envAllowed(std.mem.span(e))) return error.BadSpec;
     }
-    // The mappings are applied in order: one whose target is another's source, or two onto one
-    // target, would hand the child a descriptor already overwritten.
+    // Any permutation of descriptors is kept (each goes through a temporary first); two onto
+    // one target is not.
+    if (spec.keep.len > keep_max) return error.BadSpec;
     for (spec.keep, 0..) |k, ki| {
         if (k.from < 0 or k.to < 0) return error.BadSpec;
         for (spec.keep[ki + 1 ..]) |later| {
             if (later.to == k.to) return error.BadSpec;
-        }
-        for (spec.keep, 0..) |other, j| {
-            if (ki != j and other.from == k.to and other.from != other.to) return error.BadSpec;
         }
     }
     if (!is_darwin) return error.Unsupported;
@@ -119,15 +120,22 @@ fn spawnDarwin(spec: Spec) SpawnError!c.pid_t {
     const none = std.posix.sigemptyset();
     if (posix_spawnattr_setsigmask(&attr, &none) != 0) return error.SpawnFailed;
 
+    // Each kept descriptor is first copied to a temporary above every number in play, then
+    // from there to its target, and the temporary closed: a target that is another's source is
+    // never written before it is copied. A descriptor `dup2` made is kept across the exec even
+    // with `CLOEXEC_DEFAULT`.
+    var top: c.fd_t = 2;
+    for (spec.keep) |k| top = @max(top, @max(k.from, k.to));
     var std_kept = [3]bool{ false, false, false };
-    for (spec.keep) |k| {
+    for (spec.keep, 0..) |k, i| {
+        const temp = top + 1 + @as(c.fd_t, @intCast(i));
+        if (c.posix_spawn_file_actions_adddup2(&actions, k.from, temp) != 0) return error.SpawnFailed;
+    }
+    for (spec.keep, 0..) |k, i| {
+        const temp = top + 1 + @as(c.fd_t, @intCast(i));
         if (k.to < 3) std_kept[@intCast(k.to)] = true;
-        // `dup2` onto itself leaves the descriptor close-on-exec; `addinherit_np` keeps it.
-        const rc = if (k.from == k.to)
-            c.posix_spawn_file_actions_addinherit_np(&actions, k.from)
-        else
-            c.posix_spawn_file_actions_adddup2(&actions, k.from, k.to);
-        if (rc != 0) return error.SpawnFailed;
+        if (c.posix_spawn_file_actions_adddup2(&actions, temp, k.to) != 0) return error.SpawnFailed;
+        if (c.posix_spawn_file_actions_addclose(&actions, temp) != 0) return error.SpawnFailed;
     }
     for (std_kept, 0..) |kept, fd| {
         if (kept) continue;
@@ -253,10 +261,28 @@ test "a child that runs is not reaped, and one killed is reaped once" {
     try testing.expectEqual(Exit{ .signal = 9 }, try wait(pid));
 }
 
-test "descriptor mappings that would clobber one another are refused" {
+test "two descriptors onto one target are refused" {
     const argv = [_:null]?[*:0]const u8{"true"};
-    // 3 goes to 4, then 4, already overwritten, would go to 5.
-    try testing.expectError(error.BadSpec, spawn(.{ .path = "/usr/bin/true", .argv = &argv, .env = &clean_env, .keep = &.{ .{ .from = 3, .to = 4 }, .{ .from = 4, .to = 5 } } }));
-    // Two sources onto one target.
     try testing.expectError(error.BadSpec, spawn(.{ .path = "/usr/bin/true", .argv = &argv, .env = &clean_env, .keep = &.{ .{ .from = 6, .to = 3 }, .{ .from = 7, .to = 3 } } }));
+}
+
+test "descriptors kept at each other's numbers reach the child swapped, not clobbered" {
+    if (!is_darwin) return;
+    var a: [2]c.fd_t = undefined;
+    var b: [2]c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&a));
+    try testing.expectEqual(@as(c_int, 0), c.pipe(&b));
+    defer for ([_]c.fd_t{ a[0], b[0] }) |fd| {
+        _ = c.close(fd);
+    };
+    _ = c.write(a[1], "a\n", 2);
+    _ = c.write(b[1], "b\n", 2);
+    _ = c.close(a[1]);
+    _ = c.close(b[1]);
+    var script_buf: [128]u8 = undefined;
+    // In the child, a's number holds b's pipe and b's number holds a's.
+    const script = try std.fmt.bufPrintSentinel(&script_buf, "read x <&{d}; read y <&{d}; [ \"$x\" = b ] && [ \"$y\" = a ]", .{ a[0], b[0] }, 0);
+    const argv = [_:null]?[*:0]const u8{ "sh", "-c", script.ptr };
+    const pid = try spawn(.{ .path = "/bin/sh", .argv = &argv, .env = &clean_env, .keep = &.{ .{ .from = a[0], .to = b[0] }, .{ .from = b[0], .to = a[0] } } });
+    try testing.expectEqual(Exit{ .code = 0 }, try wait(pid));
 }

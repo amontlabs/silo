@@ -122,6 +122,18 @@ pub fn build(b: *std.Build) void {
 
     const made = makeModules(b, target, optimize, limits_profile, paths, header_mod, native);
 
+    // `gvguard`, gvproxy's guard as a program of its own, and its path for the helper's tests.
+    // Its module is gvproxy's file alone, so that the helper's module, which the tests import
+    // with the path, is not part of it.
+    const guard_mod = b.createModule(.{ .root_source_file = b.path("src/helper/daemon/gvproxy.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    guard_mod.addImport("io", moduleOf(made, "io"));
+    const guard_main = b.createModule(.{ .root_source_file = b.path("src/helper/daemon/gvguard_main.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    guard_main.addImport("helper_guard", guard_mod);
+    const gvguard_exe = b.addExecutable(.{ .name = "gvguard", .root_module = guard_main });
+    const gvguard = b.addOptions();
+    gvguard.addOptionPath("path", gvguard_exe.getEmittedBin());
+    moduleOf(made, "helper_daemon").addOptions("gvguard", gvguard);
+
     // `silo`, the command, and its path for the suite that runs it as a program.
     const silo_exe = b.addExecutable(.{ .name = "silo", .root_module = moduleOf(made, "command") });
     const silo_bin = b.addOptions();

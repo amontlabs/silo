@@ -203,7 +203,13 @@ pub fn guard(lines: []const c.fd_t, child: c.pid_t, polls: u32, poll_ms: i32) Gu
         const n = c.poll(&fds, @intCast(n_lines), poll_ms);
         if (n < 0) switch (c.errno(n)) {
             .INTR => continue,
-            else => return error.PollFailed,
+            else => {
+                // A guard that cannot watch its lines ends gvproxy rather than leave it running
+                // unguarded.
+                try spawn.killChild(child);
+                _ = try spawn.wait(child);
+                return error.PollFailed;
+            },
         };
         if (n == 0) continue;
         // Readable or hung up: a line ended. Any byte on it means the same.
@@ -226,8 +232,87 @@ fn sealed(m: lease.Mode) bool {
     };
 }
 
-/// Descriptors the guard closes, from 3 up: more than a helper holds.
-const guard_fds_max: c.fd_t = 4096;
+/// gvproxy's guard: a program of its own (the helper's, run with `flag`), started with
+/// `posix_spawn` like any child, so that it holds no descriptor the helper did not give it.
+pub const EngineGuard = struct {
+    /// The read end of the engine's lifeline.
+    engine_line: c.fd_t,
+    program: [*:0]const u8,
+    /// The argument that makes `program` run the guard (`--gvproxy-guard`), if it needs one.
+    flag: ?[*:0]const u8 = null,
+};
+
+/// The guard's descriptors: gvproxy's link, the engine's lifeline, the helper's line, and the
+/// report of gvproxy's start.
+pub const guard_link: c.fd_t = 3;
+pub const guard_engine_line: c.fd_t = 4;
+pub const guard_helper_line: c.fd_t = 5;
+pub const guard_report: c.fd_t = 6;
+/// gvproxy's arguments a guard passes on, at most.
+pub const guard_argv_max = 12;
+
+/// How gvproxy's start went, as the guard reports it: a tag (0 started, 1 not found, 2 failed)
+/// and gvproxy's pid, 5 bytes.
+const Report = enum(u8) { started = 0, not_found = 1, failed = 2 };
+
+fn writeReport(fd: c.fd_t, tag: Report, pid: c.pid_t) bool {
+    var buf: [5]u8 = undefined;
+    buf[0] = @backingInt(tag);
+    std.mem.writeInt(i32, buf[1..5], pid, .little);
+    var done: usize = 0;
+    while (done < buf.len) {
+        const n = c.write(fd, buf[done..].ptr, buf.len - done);
+        if (n < 0) switch (c.errno(n)) {
+            .INTR => continue,
+            else => return false,
+        };
+        if (n == 0) return false;
+        done += @intCast(n);
+    }
+    return true;
+}
+
+/// Reads the guard's report: its 5 bytes, or fewer when the guard ended first.
+fn readReport(fd: c.fd_t, buf: *[5]u8) usize {
+    var got: usize = 0;
+    while (got < buf.len) {
+        const n = c.read(fd, buf[got..].ptr, buf.len - got);
+        if (n < 0) switch (c.errno(n)) {
+            .INTR => continue,
+            else => break,
+        };
+        if (n == 0) break;
+        got += @intCast(n);
+    }
+    return got;
+}
+
+/// The guard program's whole work, from its arguments after any flag: gvproxy's path, then its
+/// arguments. It starts gvproxy on its link, reports how that went, watches the two lines, and
+/// exits with gvproxy's end (128 + the signal when it was killed).
+pub fn runGuardArgs(args: []const [:0]const u8) noreturn {
+    if (args.len < 2 or args.len - 1 > guard_argv_max) c._exit(2);
+    var argv: [guard_argv_max:null]?[*:0]const u8 = @splat(null);
+    for (args[1..], 0..) |a, i| argv[i] = a.ptr;
+    const keep = [_]spawn.Keep{.{ .from = guard_link, .to = guard_link }};
+    const gv = spawn.spawn(.{ .path = args[0].ptr, .argv = &argv, .env = &spawn.clean_env, .keep = &keep }) catch |err| {
+        const tag: Report = switch (err) {
+            error.NotFound => .not_found,
+            error.Unsupported, error.SpawnFailed, error.BadSpec => .failed,
+        };
+        _ = writeReport(guard_report, tag, 0);
+        c._exit(126);
+    };
+    _ = c.close(guard_link);
+    _ = writeReport(guard_report, .started, gv);
+    _ = c.close(guard_report);
+    const exit = guard(&.{ guard_engine_line, guard_helper_line }, gv, std.math.maxInt(u32), 1000) catch c._exit(125);
+    const e = exit orelse c._exit(124);
+    c._exit(switch (e) {
+        .code => |code| code,
+        .signal => |sig| @intCast(@as(u32, 128) + @min(sig, 127)),
+    });
+}
 
 /// How the helper starts gvproxy.
 pub const Config = struct {
@@ -235,9 +320,9 @@ pub const Config = struct {
     handoff: [*:0]const u8,
     /// The computer's link: descriptor 3 in gvproxy.
     link: c.fd_t,
-    /// The read end of the engine's lifeline. With it, gvproxy runs under its guard, which ends
-    /// it once the engine closes the write end: the engine's kill of gvproxy (GvKill).
-    engine_line: ?c.fd_t = null,
+    /// With it, gvproxy runs under its guard, which ends it once the engine closes its lifeline:
+    /// the engine's kill of gvproxy (GvKill).
+    guard: ?EngineGuard = null,
     /// Arguments in place of gvproxy's, for a program that stands in for it in a test.
     argv: ?[*:null]const ?[*:0]const u8 = null,
 };
@@ -260,7 +345,7 @@ pub fn Supervisor(comptime conns_cap: usize) type {
         sockets: u64 = 0,
         conns: Conns(conns_cap) = .{},
 
-        pub const StartError = spawn.SpawnError || error{ AlreadyRunning, ForkFailed };
+        pub const StartError = spawn.SpawnError || error{AlreadyRunning};
 
         pub fn init(config: Config) Self {
             return .{ .config = config };
@@ -279,8 +364,8 @@ pub fn Supervisor(comptime conns_cap: usize) type {
                 .env = &spawn.clean_env,
                 .keep = &keep,
             };
-            if (s.config.engine_line) |line| {
-                try s.startGuarded(spec, line);
+            if (s.config.guard) |g| {
+                try s.startGuarded(spec, g);
             } else {
                 s.pid = try spawn.spawn(spec);
             }
@@ -290,9 +375,9 @@ pub fn Supervisor(comptime conns_cap: usize) type {
             return &s.policy;
         }
 
-        /// Forks gvproxy's guard. The child does only what is safe after a fork: it spawns
-        /// gvproxy, writes its pid, watches the two lines, and exits with gvproxy's end.
-        fn startGuarded(s: *Self, spec: spawn.Spec, engine_line: c.fd_t) StartError!void {
+        /// Starts gvproxy's guard, which starts gvproxy: the link at 3, the engine's lifeline at
+        /// 4, the helper's own line at 5, the report at 6.
+        fn startGuarded(s: *Self, spec: spawn.Spec, g: EngineGuard) StartError!void {
             var hl: [2]c.fd_t = undefined;
             if (c.pipe(&hl) != 0) return error.SpawnFailed;
             var rp: [2]c.fd_t = undefined;
@@ -301,57 +386,62 @@ pub fn Supervisor(comptime conns_cap: usize) type {
                 _ = c.close(hl[1]);
                 return error.SpawnFailed;
             }
-            const pid = c.fork();
-            if (pid < 0) {
-                for ([_]c.fd_t{ hl[0], hl[1], rp[0], rp[1] }) |fd| _ = c.close(fd);
-                return error.ForkFailed;
-            }
-            if (pid == 0) guardChild(spec, engine_line, hl, rp);
-            _ = c.close(hl[0]);
-            _ = c.close(rp[1]);
             defer _ = c.close(rp[0]);
-            var buf: [4]u8 = undefined;
-            var got: usize = 0;
-            while (got < buf.len) {
-                const n = c.read(rp[0], buf[got..].ptr, buf.len - got);
-                if (n <= 0) break;
-                got += @intCast(n);
+            defer _ = c.close(hl[0]);
+            var argv: [guard_argv_max + 4:null]?[*:0]const u8 = @splat(null);
+            var n: usize = 0;
+            argv[n] = g.program;
+            n += 1;
+            if (g.flag) |f| {
+                argv[n] = f;
+                n += 1;
             }
-            if (got != buf.len) {
-                // The guard could not start gvproxy: it has exited, and is reaped here.
+            argv[n] = spec.path;
+            n += 1;
+            var i: usize = 0;
+            while (spec.argv[i]) |a| : (i += 1) {
+                if (i >= guard_argv_max) {
+                    _ = c.close(rp[1]);
+                    _ = c.close(hl[1]);
+                    return error.BadSpec;
+                }
+                argv[n] = a;
+                n += 1;
+            }
+            const keep = [_]spawn.Keep{
+                .{ .from = spec.keep[0].from, .to = guard_link },
+                .{ .from = g.engine_line, .to = guard_engine_line },
+                .{ .from = hl[0], .to = guard_helper_line },
+                .{ .from = rp[1], .to = guard_report },
+            };
+            const pid = spawn.spawn(.{ .path = g.program, .argv = &argv, .env = &spawn.clean_env, .keep = &keep }) catch |err| {
+                _ = c.close(rp[1]);
+                _ = c.close(hl[1]);
+                return err;
+            };
+            _ = c.close(rp[1]);
+            var buf: [5]u8 = undefined;
+            const got = readReport(rp[0], &buf);
+            const tag: ?Report = if (got == buf.len) std.enums.fromInt(Report, buf[0]) else null;
+            const started = if (tag) |t| switch (t) {
+                .started => true,
+                .not_found, .failed => false,
+            } else false;
+            if (!started) {
+                // The guard could not start gvproxy, and has exited or will: it is reaped here.
                 _ = c.close(hl[1]);
                 _ = spawn.wait(pid) catch |err| switch (err) {
                     error.WaitFailed => return error.SpawnFailed,
                 };
-                return error.SpawnFailed;
+                const t = tag orelse return error.SpawnFailed;
+                return switch (t) {
+                    .not_found => error.NotFound,
+                    .started, .failed => error.SpawnFailed,
+                };
             }
             s.pid = pid;
-            s.gv_pid = std.mem.readInt(i32, &buf, .little);
+            s.gv_pid = std.mem.readInt(i32, buf[1..5], .little);
             s.helper_line = hl[1];
-        }
-
-        fn guardChild(spec: spawn.Spec, engine_line: c.fd_t, hl: [2]c.fd_t, rp: [2]c.fd_t) noreturn {
-            // The guard keeps only its lines, its report and gvproxy's link: a copy of anything
-            // else the helper holds (its lock, the engine's socket, a write end of a line) would
-            // outlive the helper in it.
-            const link = spec.keep[0].from;
-            var fd: c.fd_t = 3;
-            while (fd < guard_fds_max) : (fd += 1) {
-                if (fd == engine_line or fd == hl[0] or fd == rp[1] or fd == link) continue;
-                _ = c.close(fd);
-            }
-            const gv = spawn.spawn(spec) catch c._exit(126);
-            _ = c.close(link);
-            var buf: [4]u8 = undefined;
-            std.mem.writeInt(i32, &buf, gv, .little);
-            _ = c.write(rp[1], &buf, buf.len);
-            _ = c.close(rp[1]);
-            const exit = guard(&.{ engine_line, hl[0] }, gv, std.math.maxInt(u32), 1000) catch c._exit(125);
-            const e = exit orelse c._exit(124);
-            c._exit(switch (e) {
-                .code => |code| code,
-                .signal => |sig| @intCast(@as(u32, 128) + @min(sig, 127)),
-            });
         }
 
         fn ended(s: *Self) void {
@@ -597,57 +687,114 @@ test "the supervisor kills and reaps its own child in one step, and forgets its 
     try testing.expectEqual(@as(?spawn.Exit, null), try s.killNow());
 }
 
+/// The `gvguard` program the build makes: gvproxy's guard on its own.
+fn guardProgram() [*:0]const u8 {
+    const path = @import("gvguard").path;
+    const z = struct {
+        var buf: [1024:0]u8 = @splat(0);
+    };
+    @memcpy(z.buf[0..path.len], path);
+    return &z.buf;
+}
+
+const Pipe = struct {
+    fds: [2]c.fd_t,
+
+    fn make() !Pipe {
+        var p: Pipe = .{ .fds = undefined };
+        if (c.pipe(&p.fds) != 0) return error.PipeFailed;
+        return p;
+    }
+
+    fn closeRead(p: *Pipe) void {
+        if (p.fds[0] >= 0) _ = c.close(p.fds[0]);
+        p.fds[0] = -1;
+    }
+
+    fn closeWrite(p: *Pipe) void {
+        if (p.fds[1] >= 0) _ = c.close(p.fds[1]);
+        p.fds[1] = -1;
+    }
+
+    fn close(p: *Pipe) void {
+        p.closeRead();
+        p.closeWrite();
+    }
+};
+
+fn waitEnd(s: *Supervisor(4)) !spawn.Exit {
+    var tries: usize = 0;
+    while (tries < 400) : (tries += 1) {
+        if (try s.poll()) |e| return e;
+        @import("io").sys.sleepMs(5);
+    }
+    return error.TestUnexpectedResult;
+}
+
 test "closing the engine's lifeline ends gvproxy through its guard, a process of its own, and only gvproxy" {
     if (!is_darwin) return;
-    var link: [2]c.fd_t = undefined;
-    try testing.expectEqual(@as(c_int, 0), c.pipe(&link));
-    defer _ = c.close(link[0]);
-    defer _ = c.close(link[1]);
-    var engine_line: [2]c.fd_t = undefined;
-    try testing.expectEqual(@as(c_int, 0), c.pipe(&engine_line));
-    defer _ = c.close(engine_line[0]);
-    var s: Supervisor(4) = .init(.{ .program = "/bin/sleep", .handoff = "/h.sock", .link = link[0], .engine_line = engine_line[0], .argv = &sleep_argv });
+    var link = try Pipe.make();
+    defer link.close();
+    var engine_line = try Pipe.make();
+    defer engine_line.close();
+    var s: Supervisor(4) = .init(.{ .program = "/bin/sleep", .handoff = "/h.sock", .link = link.fds[0], .guard = .{ .engine_line = engine_line.fds[0], .program = guardProgram() }, .argv = &sleep_argv });
     var applied = try mkPolicy(1, .open, &.{});
     const leased = try mkPolicy(1, .open, &.{});
     _ = try s.start(&applied, &leased);
-    const guard_pid = s.pid.?;
     const gv = s.gv_pid.?;
-    try testing.expect(gv != guard_pid);
+    try testing.expect(gv != s.pid.?);
     try testing.expect(!processGone(gv));
     try testing.expectEqual(@as(?spawn.Exit, null), try s.poll());
     // The engine closes its end: the guard kills and reaps gvproxy, then ends with its end.
-    _ = c.close(engine_line[1]);
-    var tries: usize = 0;
-    const exit = while (tries < 400) : (tries += 1) {
-        if (try s.poll()) |e| break e;
-        @import("io").sys.sleepMs(5);
-    } else return error.TestUnexpectedResult;
-    try testing.expectEqual(spawn.Exit{ .code = 128 + 9 }, exit);
+    engine_line.closeWrite();
+    try testing.expectEqual(spawn.Exit{ .code = 128 + 9 }, try waitEnd(&s));
     try testing.expect(processGone(gv));
     try testing.expect(s.pid == null and s.helper_line == null);
 }
 
 test "the helper's own kill of a guarded gvproxy closes its line, and signals no pid" {
     if (!is_darwin) return;
-    var link: [2]c.fd_t = undefined;
-    try testing.expectEqual(@as(c_int, 0), c.pipe(&link));
-    defer _ = c.close(link[0]);
-    defer _ = c.close(link[1]);
-    var engine_line: [2]c.fd_t = undefined;
-    try testing.expectEqual(@as(c_int, 0), c.pipe(&engine_line));
-    defer _ = c.close(engine_line[0]);
-    defer _ = c.close(engine_line[1]);
-    var s: Supervisor(4) = .init(.{ .program = "/bin/sleep", .handoff = "/h.sock", .link = link[0], .engine_line = engine_line[0], .argv = &sleep_argv });
+    var link = try Pipe.make();
+    defer link.close();
+    var engine_line = try Pipe.make();
+    defer engine_line.close();
+    var s: Supervisor(4) = .init(.{ .program = "/bin/sleep", .handoff = "/h.sock", .link = link.fds[0], .guard = .{ .engine_line = engine_line.fds[0], .program = guardProgram() }, .argv = &sleep_argv });
     var applied = try mkPolicy(1, .open, &.{});
     const leased = try mkPolicy(1, .open, &.{});
     _ = try s.start(&applied, &leased);
     const gv = s.gv_pid.?;
     try testing.expectEqual(spawn.Exit{ .code = 128 + 9 }, (try s.killNow()).?);
     try testing.expect(processGone(gv));
-    // A guard whose gvproxy cannot start says so.
-    var bad: Supervisor(4) = .init(.{ .program = "/nonexistent/gvproxy", .handoff = "/h.sock", .link = link[0], .engine_line = engine_line[0], .argv = &sleep_argv });
-    try testing.expectError(error.SpawnFailed, bad.start(&applied, &leased));
+    // A gvproxy the guard cannot find is reported as not found, and the guard reaped.
+    var bad: Supervisor(4) = .init(.{ .program = "/nonexistent/gvproxy", .handoff = "/h.sock", .link = link.fds[0], .guard = .{ .engine_line = engine_line.fds[0], .program = guardProgram() }, .argv = &sleep_argv });
+    try testing.expectError(error.NotFound, bad.start(&applied, &leased));
     try testing.expect(bad.pid == null);
+}
+
+test "neither the guard nor gvproxy holds a descriptor the helper did not give it, at any number" {
+    if (!is_darwin) return;
+    var link = try Pipe.make();
+    defer link.close();
+    var engine_line = try Pipe.make();
+    defer engine_line.close();
+    // A pipe whose write end the helper holds at a high number, without close-on-exec.
+    var leak = try Pipe.make();
+    defer leak.close();
+    const high = c.fcntl(leak.fds[1], c.F.DUPFD, @as(c_int, 5000));
+    const at: c.fd_t = if (high >= 0) high else c.fcntl(leak.fds[1], c.F.DUPFD, @as(c_int, 200));
+    try testing.expect(at >= 0);
+    var s: Supervisor(4) = .init(.{ .program = "/bin/sleep", .handoff = "/h.sock", .link = link.fds[0], .guard = .{ .engine_line = engine_line.fds[0], .program = guardProgram() }, .argv = &sleep_argv });
+    var applied = try mkPolicy(1, .open, &.{});
+    const leased = try mkPolicy(1, .open, &.{});
+    _ = try s.start(&applied, &leased);
+    defer _ = s.killNow() catch |err| switch (err) {
+        error.WaitFailed, error.KillFailed => null,
+    };
+    // Once the helper closes its copies, the read end sees the end: no other process has one.
+    _ = c.close(at);
+    leak.closeWrite();
+    var buf: [1]u8 = undefined;
+    try testing.expectEqual(@as(isize, 0), c.read(leak.fds[0], &buf, 1));
 }
 
 test "a policy across closed and the rest starts gvproxy again, and traffic goes once it is open" {
