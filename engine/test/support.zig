@@ -380,13 +380,13 @@ pub const FakeEngine = struct {
                     self.roles[self.roles_len] = hello.role;
                     self.roles_len += 1;
                 }
-                const welcome: api.Welcome = .{ .version = api.version, .history = self.projection.history, .last_event = self.projection.seq };
-                try socket.sendMessage(fd, self.buf, .welcome, 0, 0, &welcome);
+                const welcome: api.Welcome = .{ .version = api.version, .history = self.projection.history, .last_event = self.projection.seq, .nonce = @splat(0) };
+                try socket.sendMessage(fd, self.buf, .welcome, 0, 0, &socket.no_nonce, &welcome);
             },
             .register => {
                 self.registers_seen += 1;
                 const registered: api.Registered = .{ .session = @fromBackingInt(self.registers_seen) };
-                try socket.sendMessage(fd, self.buf, .registered, self.registers_seen, 0, &registered);
+                try socket.sendMessage(fd, self.buf, .registered, self.registers_seen, 0, &socket.no_nonce, &registered);
             },
             .read => try self.sendState(fd),
             .follow => {
@@ -401,7 +401,7 @@ pub const FakeEngine = struct {
                     defer self.gpa.destroy(events);
                     events.* = .{ .history = self.projection.history, .records = .{} };
                     for (records[at..][0..take]) |r| try events.records.append(r);
-                    try socket.sendMessage(fd, self.buf, .events, 0, 0, events);
+                    try socket.sendMessage(fd, self.buf, .events, 0, 0, &socket.no_nonce, events);
                     at += take;
                 }
             },
@@ -415,13 +415,13 @@ pub const FakeEngine = struct {
                     .garbage => {
                         // A reply of a case the protocol does not have.
                         self.buf[api.header_size] = 0xff;
-                        try socket.sendRaw(fd, self.buf, .reply, msg.header.session, msg.header.number, 1);
+                        try socket.sendRaw(fd, self.buf, .reply, msg.header.session, msg.header.number, &socket.no_nonce, 1);
                     },
                     .reply => |r| {
                         const reply = try self.gpa.create(api.ReplyBody);
                         defer self.gpa.destroy(reply);
                         reply.* = .{ .call = r };
-                        try socket.sendMessage(fd, self.buf, .reply, msg.header.session, msg.header.number, reply);
+                        try socket.sendMessage(fd, self.buf, .reply, msg.header.session, msg.header.number, &socket.no_nonce, reply);
                     },
                 }
             },
@@ -448,7 +448,7 @@ pub const FakeEngine = struct {
                 .count = @intCast(count),
                 .bytes = try @FieldType(api.StateChunk, "bytes").init(bytes[i * size .. @min(bytes.len, (i + 1) * size)]),
             };
-            try socket.sendMessage(fd, self.buf, .state, 0, 0, chunk);
+            try socket.sendMessage(fd, self.buf, .state, 0, 0, &socket.no_nonce, chunk);
         }
     }
 };

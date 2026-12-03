@@ -352,24 +352,29 @@ pub fn readFrame(fd: Fd, buf: *FrameBuf, read_count: *u64) Received {
     return .{ .message = .{ .header = header, .body = body } };
 }
 
-/// Encodes `value` as the body of a message of `kind` and sends it, using `buf` for the frame.
+/// The nonce of a message that echoes none: a `hello`, and every message the engine sends.
+pub const no_nonce: [api.nonce_size]u8 = @splat(0);
+
+/// Encodes `value` as the body of a message of `kind` and sends it, using `buf` for the frame,
+/// with `nonce` in its header: the one the connection's `welcome` gave, or `no_nonce`.
 pub fn sendMessage(
     fd: Fd,
     buf: *FrameBuf,
     comptime kind: api.Kind,
     session: u64,
     number: u64,
+    nonce: *const [api.nonce_size]u8,
     value: *const api.Body(kind),
 ) SendError!void {
     const body = api.encodeToBuffer(api.Body(kind), value, buf[api.header_size..]) catch |err| switch (err) {
         // Every body fits in a frame: the protocol checks it when compiling.
         error.NoSpace => return error.SendFailed,
     };
-    try sendRaw(fd, buf, kind, session, number, body.len);
+    try sendRaw(fd, buf, kind, session, number, nonce, body.len);
 }
 
 /// Encodes a whole message of `kind` into `buf` and returns its bytes.
-pub fn encodeMessage(buf: *FrameBuf, comptime kind: api.Kind, session: u64, number: u64, value: *const api.Body(kind)) []const u8 {
+pub fn encodeMessage(buf: *FrameBuf, comptime kind: api.Kind, session: u64, number: u64, nonce: *const [api.nonce_size]u8, value: *const api.Body(kind)) []const u8 {
     const body = api.encodeToBuffer(api.Body(kind), value, buf[api.header_size..]) catch |err| switch (err) {
         // Every body fits in a frame: the protocol checks it when compiling.
         error.NoSpace => unreachable,
@@ -381,13 +386,14 @@ pub fn encodeMessage(buf: *FrameBuf, comptime kind: api.Kind, session: u64, numb
         .body_crc = api.crc32c(body),
         .session = session,
         .number = number,
+        .nonce = nonce.*,
     };
     api.encodeHeader(header, buf[0..api.header_size]);
     return buf[0 .. api.header_size + body.len];
 }
 
 /// Sends the frame whose body is already in `buf` after the header.
-pub fn sendRaw(fd: Fd, buf: *FrameBuf, kind: api.Kind, session: u64, number: u64, body_len: usize) SendError!void {
+pub fn sendRaw(fd: Fd, buf: *FrameBuf, kind: api.Kind, session: u64, number: u64, nonce: *const [api.nonce_size]u8, body_len: usize) SendError!void {
     const body = buf[api.header_size..][0..body_len];
     const header: api.Header = .{
         .version = api.version,
@@ -396,6 +402,7 @@ pub fn sendRaw(fd: Fd, buf: *FrameBuf, kind: api.Kind, session: u64, number: u64
         .body_crc = api.crc32c(body),
         .session = session,
         .number = number,
+        .nonce = nonce.*,
     };
     api.encodeHeader(header, buf[0..api.header_size]);
     try sendAll(fd, buf[0 .. api.header_size + body_len]);
@@ -416,8 +423,8 @@ test "a frame goes through a socket pair, and a bad one is refused" {
 
     const buf = try std.testing.allocator.create(FrameBuf);
     defer std.testing.allocator.destroy(buf);
-    const welcome: api.Welcome = .{ .version = api.version, .history = @fromBackingInt(5), .last_event = @fromBackingInt(9) };
-    try sendMessage(fds[0], buf, .welcome, 0, 0, &welcome);
+    const welcome: api.Welcome = .{ .version = api.version, .history = @fromBackingInt(5), .last_event = @fromBackingInt(9), .nonce = @splat(4) };
+    try sendMessage(fds[0], buf, .welcome, 0, 0, &no_nonce, &welcome);
     var count: u64 = 0;
     const got = readFrame(fds[1], buf, &count);
     var back: api.Welcome = undefined;
@@ -425,7 +432,7 @@ test "a frame goes through a socket pair, and a bad one is refused" {
     try std.testing.expectEqual(welcome, back);
 
     // A CRC that does not match closes.
-    try sendMessage(fds[0], buf, .welcome, 0, 0, &welcome);
+    try sendMessage(fds[0], buf, .welcome, 0, 0, &no_nonce, &welcome);
     var raw: [api.header_size + 64]u8 = undefined;
     _ = try recvFull(fds[1], raw[0..api.header_size]);
     raw[12] ^= 1;

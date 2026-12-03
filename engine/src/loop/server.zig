@@ -46,10 +46,25 @@ pub const PeerAuth = struct {
     /// For tests: who every peer is recorded as, in place of what the kernel and its code say,
     /// so that what a test's record holds does not hang on where its program was built.
     test_identity: ?*const io.peer_auth.Identity = null,
+    /// For tests: a value mixed into every audit token read of a peer, so a test can make the
+    /// peer another process between its `hello` and a later message, as an `exec` would.
+    test_token_shift: ?*const std.atomic.Value(u32) = null,
 
     pub fn allows(self: PeerAuth, ops: *const sys.Sys, fd: sys.Fd) bool {
         if (self.test_gate) |gate| if (!gate.load(.acquire)) return false;
         return socket.peerIs(fd, self.expected_uid orelse ops.geteuid());
+    }
+
+    /// The audit token of the peer of `fd`, read now from the kernel. Off a Mac the kernel gives
+    /// none: every peer has the same empty token there, and the nonce alone binds a message to
+    /// the connection that was welcomed. On a Mac, a token the kernel does not give is none.
+    pub fn token(self: PeerAuth, fd: sys.Fd) ?io.peer_auth.AuditToken {
+        var t: io.peer_auth.AuditToken = if (comptime sys.is_darwin)
+            io.peer_auth.peerToken(fd) orelse return null
+        else
+            @splat(0);
+        if (self.test_token_shift) |shift| t[5] ^= shift.load(.acquire);
+        return t;
     }
 };
 
@@ -158,6 +173,9 @@ const Conn = struct {
     /// Whether the engine's record says who the peer is yet: read when it first registers or
     /// calls, never for a connection that only reads or follows.
     caller_recorded: bool = false,
+    /// The nonce the connection's `welcome` gave, and the peer's audit token read before it was
+    /// sent: every later message echoes the one and comes from the other.
+    challenge: ?io.peer_auth.Challenge = null,
 
     fn live(c: *const Conn) bool {
         return c.fd >= 0;
@@ -449,7 +467,7 @@ pub const Engine = struct {
             // register or a request. The connection is told so and closed, unread.
             .computer => {
                 const body: api.ErrorMsg = .{ .code = .not_allowed };
-                const bytes = socket.encodeMessage(self.out_buf, .error_msg, 0, 0, &body);
+                const bytes = socket.encodeMessage(self.out_buf, .error_msg, 0, 0, &socket.no_nonce, &body);
                 _ = socket.sendSome(fd, bytes) catch |err| switch (err) {
                     error.SendFailed => 0,
                 };
@@ -476,7 +494,7 @@ pub const Engine = struct {
             self.gpa.destroy(in);
             self.stats.add(.refused_full, 1);
             const body: api.ErrorMsg = .{ .code = .engine_unreachable };
-            const bytes = socket.encodeMessage(self.out_buf, .error_msg, 0, 0, &body);
+            const bytes = socket.encodeMessage(self.out_buf, .error_msg, 0, 0, &socket.no_nonce, &body);
             _ = socket.sendSome(fd, bytes) catch |err| switch (err) {
                 error.SendFailed => 0,
             };
@@ -575,7 +593,7 @@ pub const Engine = struct {
     }
 
     fn send(self: *Engine, c: *Conn, comptime kind: api.Kind, session: u64, number: u64, value: *const api.Body(kind)) void {
-        self.queue(c, socket.encodeMessage(self.out_buf, kind, session, number, value));
+        self.queue(c, socket.encodeMessage(self.out_buf, kind, session, number, &socket.no_nonce, value));
     }
 
     /// Tells the peer why it is being closed, and closes it.
@@ -661,6 +679,13 @@ pub const Engine = struct {
             };
         };
         if (!c.ready) return self.hello(c, &msg);
+        // Every message after the welcome echoes its nonce, from the peer the welcome was sent
+        // to: the token read again now is the one read before it (`who-can-call-the-engine-v2`).
+        const challenge = c.challenge orelse return self.closeWith(c, .unauthenticated);
+        if (!challenge.accepts(&msg.header.nonce, self.opts.peer_auth.token(c.fd))) {
+            self.stats.add(.refused_peers, 1);
+            return self.closeWith(c, .unauthenticated);
+        }
         switch (msg.header.kind) {
             .register, .request => try self.call(c, &msg),
             .read => self.read(c, &msg),
@@ -679,7 +704,22 @@ pub const Engine = struct {
             error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return self.closeWith(c, .invalid_input),
         };
         if (std.mem.indexOfScalar(u16, h.versions.constSlice(), api.version) == null) return self.closeWith(c, .version_unsupported);
-        const w: api.Welcome = .{ .version = api.version, .history = self.rt.store.state.history, .last_event = self.rt.store.state.lastEvent() };
+        // The peer's token is read before the nonce is sent; a peer the kernel gives no token
+        // of is not welcomed.
+        const token = self.opts.peer_auth.token(c.fd) orelse {
+            self.stats.add(.refused_peers, 1);
+            return self.closeWith(c, .unauthenticated);
+        };
+        c.challenge = io.peer_auth.Challenge.begin(self.ops, token) catch |err| switch (err) {
+            // No nonce without the system's random bytes: the peer is not welcomed.
+            error.EntropyFailed => return self.closeWith(c, .engine_unreachable),
+        };
+        const w: api.Welcome = .{
+            .version = api.version,
+            .history = self.rt.store.state.history,
+            .last_event = self.rt.store.state.lastEvent(),
+            .nonce = if (c.challenge) |ch| ch.nonce else return,
+        };
         self.send(c, .welcome, 0, 0, &w);
         c.ready = true;
     }
@@ -2781,7 +2821,7 @@ test "a full engine refuses a newcomer with engine_unreachable, and never closes
     // The newcomer is told, then closed; every peer owed an answer is still there.
     var want_buf: socket.FrameBuf = undefined;
     const body: api.ErrorMsg = .{ .code = .engine_unreachable };
-    const want = socket.encodeMessage(&want_buf, .error_msg, 0, 0, &body);
+    const want = socket.encodeMessage(&want_buf, .error_msg, 0, 0, &socket.no_nonce, &body);
     var got: [256]u8 = undefined;
     var n: usize = 0;
     while (true) {

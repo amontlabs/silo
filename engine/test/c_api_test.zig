@@ -677,11 +677,11 @@ const HeldCallEngine = struct {
         defer sys.close(fd);
         io.socket.setTimeouts(fd, 5000);
         _ = try self.expectKind(fd, .hello);
-        const w: api.Welcome = .{ .version = api.version, .history = @fromBackingInt(0xc105e), .last_event = @fromBackingInt(0) };
-        try io.socket.sendMessage(fd, self.buf, .welcome, 0, 0, &w);
+        const w: api.Welcome = .{ .version = api.version, .history = @fromBackingInt(0xc105e), .last_event = @fromBackingInt(0), .nonce = @splat(0) };
+        try io.socket.sendMessage(fd, self.buf, .welcome, 0, 0, &io.socket.no_nonce, &w);
         _ = try self.expectKind(fd, .register);
         const r: api.Registered = .{ .session = @fromBackingInt(1) };
-        try io.socket.sendMessage(fd, self.buf, .registered, 1, 0, &r);
+        try io.socket.sendMessage(fd, self.buf, .registered, 1, 0, &io.socket.no_nonce, &r);
         if (!try io.socket.pollReadable(fd, 5000)) return error.Timeout;
         var request: api.Header = undefined;
         if (self.read_late) {
@@ -695,7 +695,7 @@ const HeldCallEngine = struct {
         }
         self.reply.* = .{ .call = .{ .accepted = .{ .op = @fromBackingInt(7) } } };
         // The client's side is shut: the write may fail, or land where nothing reads it.
-        io.socket.sendMessage(fd, self.buf, .reply, request.session, request.number, self.reply) catch {};
+        io.socket.sendMessage(fd, self.buf, .reply, request.session, request.number, &io.socket.no_nonce, self.reply) catch {};
         self.replied.store(true, .release);
     }
 };
@@ -1975,11 +1975,11 @@ const ReplacedEngine = struct {
         const fd = try self.next();
         defer sys.close(fd);
         try self.expectKind(fd, .hello);
-        const w: api.Welcome = .{ .version = api.version, .history = @fromBackingInt(0xfa4e), .last_event = @fromBackingInt(0) };
-        try io.socket.sendMessage(fd, self.buf, .welcome, 0, 0, &w);
+        const w: api.Welcome = .{ .version = api.version, .history = @fromBackingInt(0xfa4e), .last_event = @fromBackingInt(0), .nonce = @splat(0) };
+        try io.socket.sendMessage(fd, self.buf, .welcome, 0, 0, &io.socket.no_nonce, &w);
         try self.expectKind(fd, .register);
         const r: api.Registered = .{ .session = @fromBackingInt(1) };
-        try io.socket.sendMessage(fd, self.buf, .registered, 1, 0, &r);
+        try io.socket.sendMessage(fd, self.buf, .registered, 1, 0, &io.socket.no_nonce, &r);
         try self.expectKind(fd, .request);
         self.took_call.store(true, .release);
     }
@@ -1990,7 +1990,7 @@ const ReplacedEngine = struct {
         defer sys.close(fd);
         try self.expectKind(fd, .hello);
         const e: api.ErrorMsg = .{ .code = .version_unsupported };
-        try io.socket.sendMessage(fd, self.buf, .error_msg, 0, 0, &e);
+        try io.socket.sendMessage(fd, self.buf, .error_msg, 0, 0, &io.socket.no_nonce, &e);
     }
 };
 

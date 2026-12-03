@@ -38,6 +38,8 @@ fn callReply(msg: *const socket.Message) !api.Reply {
 const Raw = struct {
     fd: sys.Fd,
     buf: *socket.FrameBuf,
+    /// The nonce the engine's welcome gave: every message after it echoes it.
+    nonce: [api.nonce_size]u8 = @splat(0),
 
     fn open(data: []const u8) !Raw {
         var pbuf: sys.PathBuf = undefined;
@@ -55,8 +57,13 @@ const Raw = struct {
     fn hello(self: *Raw) !void {
         var h: api.Hello = .{ .versions = .{}, .role = .command };
         try h.versions.append(api.version);
-        try socket.sendMessage(self.fd, self.buf, .hello, 0, 0, &h);
-        try testing.expectEqual(api.Kind.welcome, (try self.next()).?);
+        try socket.sendMessage(self.fd, self.buf, .hello, 0, 0, &socket.no_nonce, &h);
+        var n: u64 = 0;
+        const got = socket.readFrame(self.fd, self.buf, &n);
+        try testing.expectEqual(api.Kind.welcome, got.message.header.kind);
+        var w: api.Welcome = undefined;
+        try socket.decodeBody(.welcome, &got.message, &w);
+        self.nonce = w.nonce;
     }
 
     /// The kind of the next message, or null when the engine closed the connection.
@@ -105,7 +112,7 @@ test "a peer of another user is closed before one byte of it is read" {
     // the connection before the bytes are sent; that too is a refusal.
     var h: api.Hello = .{ .versions = .{}, .role = .command };
     try h.versions.append(api.version);
-    socket.sendMessage(raw.fd, raw.buf, .hello, 0, 0, &h) catch |err| switch (err) {
+    socket.sendMessage(raw.fd, raw.buf, .hello, 0, 0, &socket.no_nonce, &h) catch |err| switch (err) {
         error.SendFailed => {},
     };
     try support.waitFor(5000, r.engine, refusedOne);
@@ -134,13 +141,13 @@ test "a frame that claims another origin is refused, and a socket of computers r
         defer raw.close();
         try raw.hello();
         // Where a call comes from is not a field of the frame: bytes that would say so fall in
-        // the reserved part of the header, which must be zero.
+        // the header's nonce, which is then not the one the welcome gave.
         const body = "";
         var header: [api.header_size]u8 = undefined;
         api.encodeHeader(.{ .version = api.version, .kind = .register, .body_size = 0, .body_crc = api.crc32c(body), .session = 0, .number = 0 }, &header);
         header[32] = @backingInt(api.CallerOrigin.computer);
         try socket.sendAll(raw.fd, &header);
-        try testing.expectEqual(@as(?api.ErrorCode, .invalid_input), try raw.errorThenClose());
+        try testing.expectEqual(@as(?api.ErrorCode, .unauthenticated), try raw.errorThenClose());
         try testing.expectEqual(@as(u64, 0), r.engine.state().last_input);
         stopped = true;
         try r.stop(gpa);
@@ -180,7 +187,7 @@ test "a frame that claims another origin is refused, and a socket of computers r
                 },
                 else => 0,
             };
-            socket.sendRaw(raw.fd, raw.buf, kind, if (kind == .request) 1 else 0, if (kind == .request) 1 else 0, len) catch |err| switch (err) {
+            socket.sendRaw(raw.fd, raw.buf, kind, if (kind == .request) 1 else 0, if (kind == .request) 1 else 0, &raw.nonce, len) catch |err| switch (err) {
                 error.SendFailed => {},
             };
             try testing.expectEqual(@as(?api.ErrorCode, .not_allowed), try raw.errorThenClose());
@@ -209,7 +216,42 @@ test "the client checks the engine's user before it sends a byte" {
     try r.stop(gpa);
 }
 
-const Malformed = enum { bad_magic, old_version, later_version, bad_crc, oversized, reserved_not_zero, unknown_kind, short_body };
+test "a message is taken only from the peer the welcome was sent to: one that became another process is refused" {
+    var tmp = try support.TmpDir.make("auth-challenge");
+    defer tmp.remove();
+    var mock: drivers.MockDriver = .{};
+    // The token the kernel gives of the peer, changed by the test between two messages: what a
+    // program that `exec`s another, or exits and leaves its socket to another, shows.
+    var shift: std.atomic.Value(u32) = .init(0);
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .peer_auth = .{ .test_token_shift = &shift } });
+    var stopped = false;
+    errdefer if (!stopped) r.stop(gpa) catch {};
+
+    var raw = try Raw.open(tmp.path());
+    defer raw.close();
+    try raw.hello();
+    try socket.sendRaw(raw.fd, raw.buf, .register, 0, 0, &raw.nonce, 0);
+    try testing.expectEqual(api.Kind.registered, (try raw.next()).?);
+    const before = r.engine.state().last_input;
+    shift.store(1, .release);
+    try socket.sendRaw(raw.fd, raw.buf, .register, 0, 0, &raw.nonce, 0);
+    try testing.expectEqual(@as(?api.ErrorCode, .unauthenticated), try raw.errorThenClose());
+    try testing.expectEqual(before, r.engine.state().last_input);
+
+    // A peer that echoes no nonce at all is refused the same, the token unchanged.
+    shift.store(0, .release);
+    var bare = try Raw.open(tmp.path());
+    defer bare.close();
+    try bare.hello();
+    try socket.sendRaw(bare.fd, bare.buf, .register, 0, 0, &socket.no_nonce, 0);
+    try testing.expectEqual(@as(?api.ErrorCode, .unauthenticated), try bare.errorThenClose());
+    try testing.expectEqual(before, r.engine.state().last_input);
+
+    stopped = true;
+    try r.stop(gpa);
+}
+
+const Malformed = enum { bad_magic, old_version, later_version, bad_crc, oversized, nonce_not_echoed, unknown_kind, short_body };
 
 fn sendMalformed(raw: *Raw, which: Malformed) !void {
     const body = "\x02\x01";
@@ -222,7 +264,8 @@ fn sendMalformed(raw: *Raw, which: Malformed) !void {
         .later_version => std.mem.writeInt(u16, header[4..6], 3, .little),
         .bad_crc => header[12] ^= 0xff,
         .oversized => std.mem.writeInt(u32, header[8..12], api.body_size_max + 1, .little),
-        .reserved_not_zero => header[63] = 1,
+        // A nonce that is not the one the welcome gave, or a frame before any welcome.
+        .nonce_not_echoed => header[63] ^= 1,
         .unknown_kind => std.mem.writeInt(u16, header[6..8], 99, .little),
         .short_body => send_body = body[0..1],
     }
@@ -244,7 +287,7 @@ test "a hello that offers only another version of the protocol is refused by nam
         defer raw.close();
         var h: api.Hello = .{ .versions = .{}, .role = .command };
         try h.versions.append(other);
-        try socket.sendMessage(raw.fd, raw.buf, .hello, 0, 0, &h);
+        try socket.sendMessage(raw.fd, raw.buf, .hello, 0, 0, &socket.no_nonce, &h);
         try testing.expectEqual(@as(?api.ErrorCode, .version_unsupported), try raw.errorThenClose());
     }
     stopped = true;
@@ -272,7 +315,9 @@ test "a malformed frame closes the connection and never reaches the core" {
             const code = try raw.errorThenClose();
             const expected: ?api.ErrorCode = switch (which) {
                 .old_version, .later_version => .version_unsupported,
-                .reserved_not_zero => .invalid_input,
+                // Before a hello, any other frame is refused; after it, one that does not echo the
+                // welcome's nonce is not taken as the peer's.
+                .nonce_not_echoed => if (after_hello) .unauthenticated else .invalid_input,
                 .bad_magic, .bad_crc, .oversized, .unknown_kind, .short_body => null,
             };
             try testing.expectEqual(expected, code);
@@ -285,11 +330,11 @@ test "a malformed frame closes the connection and never reaches the core" {
     var raw = try Raw.open(tmp.path());
     defer raw.close();
     try raw.hello();
-    try socket.sendRaw(raw.fd, raw.buf, .register, 0, 0, 0);
+    try socket.sendRaw(raw.fd, raw.buf, .register, 0, 0, &raw.nonce, 0);
     try testing.expectEqual(api.Kind.registered, (try raw.next()).?);
     const before = r.engine.state().last_input;
     @memcpy(raw.buf[api.header_size..][0..3], "\xff\xff\xff");
-    try socket.sendRaw(raw.fd, raw.buf, .request, 1, 1, 3);
+    try socket.sendRaw(raw.fd, raw.buf, .request, 1, 1, &raw.nonce, 3);
     var n: u64 = 0;
     const got = socket.readFrame(raw.fd, raw.buf, &n);
     try testing.expectEqual(api.Reply{ .refused = .invalid_input }, try callReply(&got.message));
@@ -510,7 +555,7 @@ test "random peers and frames: only an authenticated, well-formed call changes t
                 var raw = try Raw.open(tmp.path());
                 defer raw.close();
                 try raw.hello();
-                try socket.sendRaw(raw.fd, raw.buf, .register, 0, 0, 0);
+                try socket.sendRaw(raw.fd, raw.buf, .register, 0, 0, &raw.nonce, 0);
                 try testing.expectEqual(api.Kind.registered, (try raw.next()).?);
                 if (sessions == engine.core.limits.sessions) {
                     expected += 2;
@@ -527,7 +572,7 @@ test "random peers and frames: only an authenticated, well-formed call changes t
                 defer raw.close();
                 var h: api.Hello = .{ .versions = .{}, .role = .command };
                 try h.versions.append(api.version);
-                socket.sendMessage(raw.fd, raw.buf, .hello, 0, 0, &h) catch |err| switch (err) {
+                socket.sendMessage(raw.fd, raw.buf, .hello, 0, 0, &socket.no_nonce, &h) catch |err| switch (err) {
                     error.SendFailed => {},
                 };
                 try testing.expectEqual(@as(?api.Kind, null), try raw.next());
@@ -581,7 +626,7 @@ test "W2B-4: a peer that shuts its side for writing still gets every answer the 
     var raw = try Raw.open(tmp.path());
     defer raw.close();
     try raw.hello();
-    try socket.sendRaw(raw.fd, raw.buf, .register, 0, 0, 0);
+    try socket.sendRaw(raw.fd, raw.buf, .register, 0, 0, &raw.nonce, 0);
     var n: u64 = 0;
     const session = switch (socket.readFrame(raw.fd, raw.buf, &n)) {
         .message => |m| if (m.header.kind == .registered) m.header.session else return error.TestUnexpectedResult,
@@ -596,9 +641,9 @@ test "W2B-4: a peer that shuts its side for writing still gets every answer the 
     defer frames.deinit(gpa);
     const reads = 2000;
     const status: api.Read = .{ .history = history, .call = .{ .engine = .status } };
-    for (0..reads) |i| try frames.appendSlice(gpa, socket.encodeMessage(fb, .read, 0, i + 1, &status));
+    for (0..reads) |i| try frames.appendSlice(gpa, socket.encodeMessage(fb, .read, 0, i + 1, &raw.nonce, &status));
     const setup: api.Request = .{ .history = history, .call = .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } } };
-    try frames.appendSlice(gpa, socket.encodeMessage(fb, .request, session, 1, &setup));
+    try frames.appendSlice(gpa, socket.encodeMessage(fb, .request, session, 1, &raw.nonce, &setup));
     try socket.sendAll(raw.fd, frames.items);
     try testing.expectEqual(@as(c_int, 0), std.c.shutdown(raw.fd, std.c.SHUT.WR));
 
@@ -654,7 +699,7 @@ fn owedPeerKept(side: enum { shut, open }) !void {
     defer frames.deinit(gpa);
     const reads = 2000;
     const status: api.Read = .{ .history = history, .call = .{ .engine = .status } };
-    for (0..reads) |i| try frames.appendSlice(gpa, socket.encodeMessage(fb, .read, 0, i + 1, &status));
+    for (0..reads) |i| try frames.appendSlice(gpa, socket.encodeMessage(fb, .read, 0, i + 1, &script.nonce, &status));
     const hello_bytes = r.engine.stats.load(.bytes_read);
     try socket.sendAll(script.fd, frames.items);
     switch (side) {

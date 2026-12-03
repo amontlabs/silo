@@ -41,6 +41,10 @@ pub const Options = struct {
     /// A fault planted for the loop's simulator, to show its check of stops catches it: see
     /// `Recording.Options`. Never set in the engine.
     unlabelled_catch_up: bool = false,
+    /// A fault planted for the loop's simulator: a Keychain value is taken on its item's own
+    /// digest alone, without the core's, so its check of a value swapped under a secret's name is
+    /// shown to catch what the core's digest keeps out.
+    item_digest_only: bool = false,
     /// Where the values of secrets are kept across restarts: the Mac's Keychain for
     /// `silo-engine`, or, when null, a Keychain in the runtime's memory that lives as long as it
     /// does, for tests.
@@ -100,6 +104,8 @@ pub const Runtime = struct {
     /// The key of `api.secretValueDigest`, kept in `engine/seal.key` so that a `secrets.add`
     /// sent again after a restart is the same call.
     seal_key: [32]u8,
+    /// `Options.item_digest_only`: a fault planted for the loop's simulator.
+    item_digest_only: bool,
     outputs: *core.Outputs,
     body_buf: *[api.body_size_max]u8,
     request: *api.Request,
@@ -151,6 +157,7 @@ pub const Runtime = struct {
         // With the lock held, before anything there is read or written again.
         try datadir.removeNewFiles(&rt.dir, gpa);
         rt.seal_key = try datadir.loadSealKey(&rt.dir);
+        rt.item_digest_only = opts.item_digest_only;
         errdefer std.crypto.secureZero(u8, &rt.seal_key);
         rt.store = try store_mod.Store.open(gpa, &rt.dir, opts.save_every);
         errdefer rt.store.deinit();
@@ -247,7 +254,7 @@ pub const Runtime = struct {
             };
             if (id) |own| if (digestOf(st, own)) |recorded| {
                 const own_value = std.crypto.timing_safe.eql([32]u8, item.digest, secret_vault.itemDigest(&rt.seal_key, it.account, item.value)) and
-                    secret_vault.coreRecorded(&rt.seal_key, recorded, item.value);
+                    (rt.item_digest_only or secret_vault.coreRecorded(&rt.seal_key, recorded, item.value));
                 if (own_value and !rt.vault.has(own)) {
                     rt.vault.put(own, item.value) catch |err| switch (err) {
                         error.Full, error.TooLong => return error.KeychainUnavailable,

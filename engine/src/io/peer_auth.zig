@@ -3,11 +3,11 @@
 //! program it names: its path and how its code is signed. A program signed ad hoc, as every
 //! development build is, is said to be `ad_hoc`, and never claims more.
 //!
-//! The engine records who called as a fact. The challenge below is the check a call will carry
-//! once the protocol has a field for it: the engine reads the peer's token, sends a random nonce,
-//! and takes the call only when it echoes the nonce and the token read again after the call is
-//! the same, byte for byte, so a program that `exec`s another, or exits and leaves its socket to
-//! another, after the first read is refused.
+//! The engine records who called as a fact. The challenge below is the check every message after
+//! the welcome carries: the engine reads the peer's token, sends a random nonce in its welcome,
+//! and takes a message only when its header echoes the nonce and the token read again after it
+//! arrived is the same, byte for byte, so a program that `exec`s another, or exits and leaves its
+//! socket to another, after the first read is refused.
 
 const std = @import("std");
 const sys = @import("sys.zig");

@@ -160,6 +160,8 @@ const Peer = struct {
     rig: *Rig,
     fd: sys.Fd,
     buf: *socket.FrameBuf,
+    /// The nonce the engine's welcome gave: every message after it echoes it.
+    nonce: [api.nonce_size]u8 = @splat(0),
 
     fn open(rig: *Rig) !Peer {
         var pbuf: sys.PathBuf = undefined;
@@ -176,7 +178,7 @@ const Peer = struct {
 
     /// Sends one message; false when the engine closed the connection.
     fn send(p: *Peer, comptime kind: api.Kind, session: u64, number: u64, value: *const api.Body(kind)) bool {
-        socket.sendMessage(p.fd, p.buf, kind, session, number, value) catch |err| switch (err) {
+        socket.sendMessage(p.fd, p.buf, kind, session, number, &p.nonce, value) catch |err| switch (err) {
             error.SendFailed => return false,
         };
         return true;
@@ -546,6 +548,7 @@ const Rig = struct {
         };
         var w: api.Welcome = undefined;
         try socket.decodeBody(.welcome, &msg, &w);
+        p.nonce = w.nonce;
         rig.history = w.history;
         const last = @backingInt(w.last_event);
         if (rig.ends.items.len == 0 or rig.ends.items[rig.ends.items.len - 1] != last) try rig.ends.append(tgpa, last);

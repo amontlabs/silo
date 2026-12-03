@@ -63,14 +63,19 @@ pub const Header = struct {
     session: u64,
     /// The request's number in its session; 0 for a message that is not a request.
     number: u64,
+    /// The nonce the engine's `welcome` gave this connection, echoed by every message after it
+    /// (`who-can-call-the-engine-v2`); zero in a `hello` and in what the engine sends.
+    nonce: [nonce_size]u8 = @splat(0),
 };
+
+/// The size of the nonce a `welcome` gives and every later message of the connection echoes.
+pub const nonce_size = 32;
 
 pub const HeaderError = error{
     BadMagic,
     VersionUnsupported,
     UnknownKind,
     BodyTooLarge,
-    ReservedNotZero,
 };
 
 pub const FrameError = error{ BodyTooLarge, BodySizeMismatch, CrcMismatch };
@@ -87,7 +92,6 @@ pub fn headerVerdict(err: HeaderError) FrameVerdict {
     return switch (err) {
         error.BadMagic, error.UnknownKind, error.BodyTooLarge => .close,
         error.VersionUnsupported => .{ .refuse = .version_unsupported },
-        error.ReservedNotZero => .{ .refuse = .invalid_input },
     };
 }
 
@@ -112,6 +116,7 @@ pub fn encodeHeader(header: Header, out: *[header_size]u8) void {
     std.mem.writeInt(u32, out[12..16], header.body_crc, .little);
     std.mem.writeInt(u64, out[16..24], header.session, .little);
     std.mem.writeInt(u64, out[24..32], header.number, .little);
+    out[32..64].* = header.nonce;
 }
 
 pub fn decodeHeader(bytes: *const [header_size]u8) HeaderError!Header {
@@ -122,9 +127,6 @@ pub fn decodeHeader(bytes: *const [header_size]u8) HeaderError!Header {
         return error.UnknownKind;
     const body_size = std.mem.readInt(u32, bytes[8..12], .little);
     if (body_size > body_size_max) return error.BodyTooLarge;
-    for (bytes[32..64]) |b| {
-        if (b != 0) return error.ReservedNotZero;
-    }
     return .{
         .version = v,
         .kind = kind,
@@ -132,6 +134,7 @@ pub fn decodeHeader(bytes: *const [header_size]u8) HeaderError!Header {
         .body_crc = std.mem.readInt(u32, bytes[12..16], .little),
         .session = std.mem.readInt(u64, bytes[16..24], .little),
         .number = std.mem.readInt(u64, bytes[24..32], .little),
+        .nonce = bytes[32..64].*,
     };
 }
 
@@ -971,7 +974,9 @@ pub const ReadReply = union(enum(u8)) {
 pub const ReplyBody = union(enum(u8)) { call: Reply = 1, read: ReadReply = 2 };
 
 pub const Hello = struct { versions: List(u16, 8), role: ClientRole };
-pub const Welcome = struct { version: u16, history: HistoryId, last_event: EventSeq };
+/// `nonce`: what every later message of the connection echoes in its header. The engine takes
+/// a message only with it, from the peer whose audit token it read before sending it.
+pub const Welcome = struct { version: u16, history: HistoryId, last_event: EventSeq, nonce: [nonce_size]u8 };
 pub const Registered = struct { session: SessionId };
 pub const Events = struct { history: HistoryId, records: List(EventRecord, events_per_message_max) };
 pub const Resync = struct { history: HistoryId, last_event: EventSeq };
@@ -1259,10 +1264,14 @@ test "a header round-trips and its reserved bytes must be zero" {
     try checkFrame(back, "abc");
     try testing.expectError(error.CrcMismatch, checkFrame(back, "abd"));
 
+    // The nonce a message echoes travels in the header's last 32 bytes.
+    var echoed = h;
+    echoed.nonce = @splat(9);
+    encodeHeader(echoed, &bytes);
+    try testing.expectEqual(echoed, try decodeHeader(&bytes));
+    encodeHeader(h, &bytes);
+
     var bad = bytes;
-    bad[40] = 1;
-    try testing.expectError(error.ReservedNotZero, decodeHeader(&bad));
-    try testing.expectEqual(FrameVerdict{ .refuse = .invalid_input }, headerVerdict(error.ReservedNotZero));
 
     // Version 1, of before computers were peers, and a later one.
     for ([_]u16{ 1, 3 }) |other| {
