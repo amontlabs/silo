@@ -2382,8 +2382,14 @@ test "a tick that expires every link while binds waiting for them are due tells 
         }
     }
     try testing.expectEqual(@as(u16, limits.links), h.state.links.len);
-    // Every link's time passes, and every bind's wait: the core takes as many ticks as it asks.
-    try h.run(.{ .clock = .{ .awake_ns = limits.link_ttl_ns + 1 } });
+    // Every link's time passes, and every bind's wait: one tick ends no more binds than its
+    // bound, and asks for the clock again at once for the rest.
+    const now = limits.link_ttl_ns + 1;
+    try h.run(.{ .clock = .{ .awake_ns = now } });
+    try testing.expectEqual(@as(usize, binds - limits.waits_ended_per_tick), h.state.operations.len);
+    try testing.expectEqual(@as(usize, binds - limits.waits_ended_per_tick), h.state.ports.len);
+    try testing.expectEqual(@as(?u64, now), h.out.deadline_awake_ns);
+    // The core takes as many ticks as it asks.
     var ticks: usize = 0;
     while (h.out.deadline_awake_ns) |due| : (ticks += 1) {
         if (ticks > 64) return error.TestUnexpectedResult;
