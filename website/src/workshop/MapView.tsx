@@ -6,6 +6,7 @@ import { featureBadge, featurePip, partInspectorFeatures } from './plan';
 import type { PartSummary, Plan, ProposalKind, Row } from './plan';
 import { Thread } from './Thread';
 import type { Workshop } from './useWorkshop';
+import { UpMark } from './UpMark';
 
 function nodeStat(part: PartSummary | undefined): string {
   if (!part) return '';
@@ -73,35 +74,44 @@ export function MapView({
               <span className="ws-leg"><i className="ws-leg-dot built" />Built</span>
               <span className="ws-leg"><i className="ws-leg-dot next" />Next (v0.1)</span>
               <span className="ws-leg"><i className="ws-leg-dot plan" />Full vision</span>
-              <span className="ws-leg"><i className="ws-leg-dot ok" />Validated</span>
+              <span className="ws-leg"><i className="ws-leg-tick" />Validated</span>
             </div>
-            <span className="ws-hint">Click any block to inspect · Boundary sits outside the VMs</span>
+            <div className="ws-map-legend">
+              <span className="ws-leg"><i className="ws-leg-rail fact" />Fact</span>
+              <span className="ws-leg"><i className="ws-leg-rail report" />Report</span>
+              <span className="ws-leg"><i className="ws-leg-opinion" />Opinion</span>
+            </div>
           </div>
 
           <svg className="ws-map-svg" viewBox="0 0 980 464" role="img" aria-label="Silo spatial architecture map">
-            {/* ZONE 1: OUTSIDE · YOUR MAC */}
-            <rect className="z-outer" x="10" y="10" width="392" height="382" rx="6" />
-            <text className="z-tag" x="24" y="29">OUTSIDE · YOUR MAC</text>
-            <text className="z-sub" x="388" y="29" textAnchor="end">Trusted · Untouchable</text>
+            <defs>
+              <pattern id="ws-field" width="14" height="14" patternUnits="userSpaceOnUse">
+                <circle className="z-dot" cx="7" cy="7" r="0.9" />
+              </pattern>
+            </defs>
 
-            {/* ZONE 2: INSIDE · ISOLATED VMs */}
-            <rect className="z-vm" x="414" y="10" width="234" height="382" rx="6" />
-            <text className="z-tag" x="428" y="29">INSIDE · ISOLATED VMs</text>
-            <text className="z-sub" x="428" y="42">Full speed · Zero prompts</text>
+            {/* OUTSIDE · YOUR MAC: the calm field of points Silo's own parts sit on */}
+            <rect className="z-field" x="10" y="44" width="392" height="348" />
+            <text className="z-tag" x="24" y="30">outside · your Mac</text>
 
-            {/* ZONE 3: THE BOUNDARY SPINE */}
-            <rect className="z-bound" x="664" y="10" width="154" height="382" rx="6" />
-            <text className="z-tag z-tag-hot" x="741" y="29" textAnchor="middle">THE BOUNDARY</text>
-            <text className="z-sub" x="741" y="42" textAnchor="middle">Enforced outside VM</text>
+            {/* INSIDE: one membrane, doubled once Silo holds it */}
+            <rect className="z-vm-2" x="414" y="44" width="234" height="314" rx="40" />
+            <rect className="z-vm" x="420" y="50" width="222" height="302" rx="34" />
+            <text className="z-tag" x="531" y="30" textAnchor="middle">inside · computers</text>
 
-            {/* ZONE 4: WORLD */}
-            <text className="z-tag" x="834" y="29">WORLD</text>
-            <rect x="834" y="64" width="136" height="46" rx="4" fill="none" stroke="var(--line)" strokeWidth="1.15" />
+            {/* THE BOUNDARY: two rails; Silo's control sits on them where calls cross */}
+            <path className="z-rail" d="M664 44 V358" />
+            <path className="z-rail" d="M818 44 V358" />
+            <text className="z-tag z-tag-hot" x="741" y="30" textAnchor="middle">the boundary</text>
+
+            {/* WORLD */}
+            <text className="z-tag" x="834" y="30">world</text>
+            <rect className="ext-box" x="834" y="64" width="136" height="46" rx="3" />
             <text className="ext-t" x="844" y="84">Model providers</text>
-            <text className="ext-s" x="844" y="99">Claude · OpenAI</text>
-            <rect x="834" y="148" width="136" height="46" rx="4" fill="none" stroke="var(--line)" strokeWidth="1.15" />
+            <text className="ext-s" x="844" y="100">Claude · OpenAI</text>
+            <rect className="ext-box" x="834" y="148" width="136" height="46" rx="3" />
             <text className="ext-t" x="844" y="168">The internet</text>
-            <text className="ext-s" x="844" y="183">Allowlisted hosts</text>
+            <text className="ext-s" x="844" y="184">Allowed hosts</text>
             <g
               className="ws-node"
               role="button"
@@ -110,33 +120,40 @@ export function MapView({
               onClick={() => onSelectPart('computers', 'teams')}
               onKeyDown={(e) => onNodeKey(e, () => onSelectPart('computers', 'teams'))}
             >
-              <rect x="834" y="274" width="136" height="74" rx="4" fill="none" stroke="var(--wire)" strokeWidth="1" strokeDasharray="4 3" opacity=".75" />
-              <text className="ext-t" x="844" y="296" opacity=".86">Scale out</text>
-              <text className="ext-s" x="844" y="312" opacity=".8">Linux servers</text>
-              <text className="ext-s" x="844" y="326" opacity=".8">Team hosts · Cloud</text>
-              <text className="ext-s" x="844" y="340" opacity=".8">Phone alerts</text>
+              <rect className="nbox is-later" x="834" y="268" width="136" height="84" rx="3" />
+              <text className="ext-t" x="844" y="290">Scale out</text>
+              <text className="ext-s" x="844" y="307">Linux servers</text>
+              <text className="ext-s" x="844" y="323">Team hosts · Cloud</text>
+              <text className="ext-s" x="844" y="339">Phone alerts</text>
             </g>
 
-            {/* PLANAR NON-CROSSING WIRES */}
+            {/* WIRES: what runs where, what crosses the boundary, and how facts, reports and opinions travel */}
             <path className="w-line" d="M192 106 H212" /><polygon className="w-arr" points="216,106 209,102 209,110" />
             <path className="w-line" d="M382 106 H426" /><polygon className="w-arr" points="430,106 423,102 423,110" />
-            <text className="w-lbl" x="406" y="99" textAnchor="middle">runs</text>
-            <path className="w-hot" d="M632 90 H672" /><polygon className="w-arr-hot" points="676,90 669,86 669,94" />
-            <path className="w-hot" d="M632 172 H672" /><polygon className="w-arr-hot" points="676,172 669,168 669,176" />
-            <path className="w-hot" d="M806 87 H830" /><polygon className="w-arr-hot" points="834,87 827,83 827,91" />
-            <path className="w-hot" d="M806 172 H830" /><polygon className="w-arr-hot" points="834,172 827,168 827,176" />
-            <path className="w-hot" d="M718 226 V358 H392 V258 H386" /><polygon className="w-arr-hot" points="382,258 389,254 389,262" />
-            <text className="w-lbl w-lbl-hot" x="710" y="294" textAnchor="end">facts</text>
-            <path className="w-line" d="M336 364 V378 H752 V230" /><polygon className="w-arr" points="752,226 748,233 756,233" />
-            <text className="w-lbl" x="759" y="294">enforces</text>
+            <text className="w-lbl" x="398" y="124" textAnchor="middle">runs</text>
+            <path className="w-line" d="M628 90 H672" /><polygon className="w-arr" points="676,90 669,86 669,94" />
+            <path className="w-line" d="M628 172 H672" /><polygon className="w-arr" points="676,172 669,168 669,176" />
+            <circle className="w-ctrl" cx="664" cy="90" r="4.5" />
+            <circle className="w-ctrl" cx="664" cy="172" r="4.5" />
+            <path className="w-line" d="M806 87 H830" /><polygon className="w-arr" points="834,87 827,83 827,91" />
+            <path className="w-line" d="M806 172 H830" /><polygon className="w-arr" points="834,172 827,168 827,176" />
+            {/* facts: seen at the boundary, solid, into the record */}
+            <path className="w-fact" d="M718 226 V370 H392 V258 H386" /><polygon className="w-arr-fact" points="382,258 389,254 389,262" />
+            <text className="w-lbl w-lbl-fact" x="710" y="362" textAnchor="end">facts</text>
+            {/* reports: told from inside, dotted, unverified */}
+            <path className="w-report" d="M430 186 H404 V240 H388" /><polygon className="w-arr" points="384,240 391,236 391,244" />
+            <text className="w-lbl" x="398" y="182" textAnchor="end">reports</text>
+            <path className="w-line" d="M336 364 V382 H752 V230" /><polygon className="w-arr" points="752,226 748,233 756,233" />
+            <text className="w-lbl" x="759" y="300">enforces</text>
             <path className="w-line" d="M216 258 H196" /><polygon className="w-arr" points="192,258 199,254 199,262" />
             <path className="w-line" d="M299 294 V306" /><polygon className="w-arr" points="299,310 295,303 303,303" />
-            <path className="w-line" d="M108 294 V338 H212" /><polygon className="w-arr" points="216,338 209,334 209,342" />
+            {/* opinions: kept apart, they reach only precautions and bypass the engine */}
+            <path className="w-opinion" d="M108 294 V338 H212" /><polygon className="w-arr-opinion" points="216,338 209,334 209,342" />
             <path className="w-line" d="M242 224 V170 H204 V132 H196" /><polygon className="w-arr" points="192,132 199,128 199,136" />
 
             {/* NODES: OUTSIDE */}
             <g className={nodeClass('views')} data-part="views" role="button" tabIndex={0} aria-pressed={selectedPart === 'views'} onClick={() => onSelectPart('views')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('views'))}>
-              <rect className="nbox" x="24" y="64" width="168" height="86" rx="5" />
+              <rect className="nbox" x="24" y="64" width="168" height="86" rx="3" />
               <text className="n-title" x="36" y="87">What you see</text>
               <text className="n-role" x="36" y="105">{MAP_ROLES.views}</text>
               <rect className="n-bar-bg" x="36" y="119" width="144" height="4" rx="2" />
@@ -145,7 +162,7 @@ export function MapView({
             </g>
 
             <g className={nodeClass('engine')} data-part="engine" role="button" tabIndex={0} aria-pressed={selectedPart === 'engine'} onClick={() => onSelectPart('engine')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('engine'))}>
-              <rect className="nbox" x="216" y="64" width="166" height="86" rx="5" />
+              <rect className="nbox" x="216" y="64" width="166" height="86" rx="3" />
               <text className="n-title" x="228" y="87">The engine</text>
               <text className="n-role" x="228" y="105">{MAP_ROLES.engine}</text>
               <rect className="n-bar-bg" x="228" y="119" width="142" height="4" rx="2" />
@@ -154,70 +171,69 @@ export function MapView({
             </g>
 
             <g className={nodeClass('extensions')} data-part="extensions" role="button" tabIndex={0} aria-pressed={selectedPart === 'extensions'} onClick={() => onSelectPart('extensions')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('extensions'))}>
-              <rect className="nbox" x="24" y="160" width="168" height="54" rx="5" />
+              <rect className="nbox" x="24" y="160" width="168" height="54" rx="3" />
               <text className="n-title" x="36" y="182">Extensions</text>
               <text className="n-role" x="36" y="200">{MAP_ROLES.extensions}</text>
             </g>
 
             <g className={nodeClass('opinions')} data-part="opinions" role="button" tabIndex={0} aria-pressed={selectedPart === 'opinions'} onClick={() => onSelectPart('opinions')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('opinions'))}>
-              <rect className="nbox" x="24" y="224" width="168" height="70" rx="5" />
+              <rect className="nbox" x="24" y="224" width="168" height="70" rx="3" />
+              <path className="w-mark-opinion" d="M176 236 182 242 176 248 170 242Z" />
               <text className="n-title" x="36" y="247">Opinions</text>
               <text className="n-role" x="36" y="265">{MAP_ROLES.opinions}</text>
               <text className="n-stat" x="36" y="283">{nodeStat(p('opinions'))}</text>
             </g>
 
             <g className={nodeClass('record')} data-part="record" role="button" tabIndex={0} aria-pressed={selectedPart === 'record'} onClick={() => onSelectPart('record')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('record'))}>
-              <rect className="nbox" x="216" y="224" width="166" height="70" rx="5" />
+              <rect className="nbox" x="216" y="224" width="166" height="70" rx="3" />
               <text className="n-title" x="228" y="247">The record</text>
               <text className="n-role" x="228" y="265">{MAP_ROLES.record}</text>
               <text className="n-stat" x="228" y="283">{nodeStat(p('record'))}</text>
             </g>
 
             <g className={nodeClass('rules')} data-part="rules" role="button" tabIndex={0} aria-pressed={selectedPart === 'rules'} onClick={() => onSelectPart('rules')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('rules'))}>
-              <rect className="nbox" x="216" y="310" width="166" height="54" rx="5" />
+              <rect className="nbox" x="216" y="310" width="166" height="54" rx="3" />
               <text className="n-title" x="228" y="332">Rules &amp; precautions</text>
               <text className="n-role" x="228" y="350">{MAP_ROLES.rules}</text>
             </g>
 
             {/* NODES: INSIDE */}
-            <rect x="440" y="72" width="198" height="140" rx="5" fill="var(--surface)" stroke="var(--line)" strokeWidth="1.1" />
-            <rect x="435" y="68" width="198" height="140" rx="5" fill="var(--surface)" stroke="var(--line)" strokeWidth="1.1" />
             <g className={nodeClass('computers')} data-part="computers" role="button" tabIndex={0} aria-pressed={selectedPart === 'computers'} onClick={() => onSelectPart('computers')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('computers'))}>
-              <rect className="nbox" x="430" y="64" width="198" height="140" rx="5" />
+              <rect className="nbox" x="430" y="64" width="198" height="140" rx="3" />
               <text className="n-title" x="442" y="86">Computers</text>
               <text className="n-role" x="442" y="104">{MAP_ROLES.computers}</text>
               <text className="n-stat" x="442" y="194">{nodeStat(p('computers'))}</text>
             </g>
             <g className={nodeClass('agent-programs')} data-part="agent-programs" role="button" tabIndex={0} aria-pressed={selectedPart === 'agent-programs'} onClick={() => onSelectPart('agent-programs')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('agent-programs'))}>
-              <rect className="nbox" x="442" y="116" width="174" height="58" rx="4" />
-              <text className="n-title n-title-sm" x="452" y="136">Agent programs</text>
-              <text className="n-role n-role-sm" x="452" y="152">{MAP_ROLES['agent-programs']}</text>
-              <text className="n-stat n-stat-sm" x="452" y="166">{nodeStat(p('agent-programs'))}</text>
+              <rect className="nbox" x="438" y="116" width="182" height="58" rx="3" />
+              <text className="n-title n-title-sm" x="448" y="136">Agent programs</text>
+              <text className="n-role n-role-sm" x="448" y="152">{MAP_ROLES['agent-programs']}</text>
+              <text className="n-stat n-stat-sm" x="448" y="167">{nodeStat(p('agent-programs'))}</text>
             </g>
 
             <g className={nodeClass('going-back')} data-part="going-back" role="button" tabIndex={0} aria-pressed={selectedPart === 'going-back'} onClick={() => onSelectPart('going-back')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('going-back'))}>
-              <rect className="nbox" x="430" y="218" width="198" height="58" rx="5" />
+              <rect className="nbox" x="430" y="218" width="198" height="58" rx="3" />
               <text className="n-title" x="442" y="239">Going back</text>
               <text className="n-role" x="442" y="256">{MAP_ROLES['going-back']}</text>
               <text className="n-stat" x="442" y="270">{nodeStat(p('going-back'))}</text>
             </g>
 
             <g className={nodeClass('recipes')} data-part="recipes" role="button" tabIndex={0} aria-pressed={selectedPart === 'recipes'} onClick={() => onSelectPart('recipes')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('recipes'))}>
-              <rect className="nbox" x="430" y="288" width="198" height="54" rx="5" />
+              <rect className="nbox" x="430" y="288" width="198" height="54" rx="3" />
               <text className="n-title" x="442" y="310">Recipes &amp; tasks</text>
               <text className="n-role" x="442" y="328">{MAP_ROLES.recipes}</text>
             </g>
 
             {/* NODES: BOUNDARY */}
             <g className={nodeClass('traffic', 'is-bound')} data-part="traffic" role="button" tabIndex={0} aria-pressed={selectedPart === 'traffic'} onClick={() => onSelectPart('traffic')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('traffic'))}>
-              <rect className="nbox" x="676" y="64" width="130" height="62" rx="5" />
+              <rect className="nbox" x="676" y="64" width="130" height="62" rx="3" />
               <text className="n-title" x="687" y="86">Model traffic</text>
               <text className="n-role" x="687" y="103">{MAP_ROLES.traffic}</text>
               <text className="n-stat" x="687" y="118">{nodeStat(p('traffic'))}</text>
             </g>
 
             <g className={nodeClass('boundary', 'is-bound')} data-part="boundary" role="button" tabIndex={0} aria-pressed={selectedPart === 'boundary'} onClick={() => onSelectPart('boundary')} onKeyDown={(e) => onNodeKey(e, () => onSelectPart('boundary'))}>
-              <rect className="nbox" x="676" y="142" width="130" height="84" rx="5" />
+              <rect className="nbox" x="676" y="142" width="130" height="84" rx="3" />
               <text className="n-title" x="687" y="165">The boundary</text>
               <text className="n-role" x="687" y="183">Network policy</text>
               <text className="n-role" x="687" y="197">Wire secret swap</text>
@@ -226,12 +242,12 @@ export function MapView({
 
             {/* BOTTOM BEDROCK: VERIFICATION */}
             <g className="ws-node is-check" data-part="checking" role="button" tabIndex={0} aria-label="Open Technical view to inspect validated guarantees" onClick={onOpenTechnical} onKeyDown={(e) => onNodeKey(e, onOpenTechnical)}>
-              <rect className="nbox" x="10" y="404" width="960" height="50" rx="5" />
+              <rect className="nbox" x="10" y="404" width="960" height="50" rx="3" />
               <text className="n-title" x="26" y="434">Verification bedrock</text>
               <text className="n-role" x="192" y="434">TLA+ models · Zig fault simulator · OOM &amp; fuzz · Hostile tests</text>
               <rect className="n-bar-bg" x="622" y="427" width="110" height="5" rx="2.5" />
               {valWidth > 0 ? <rect className="n-bar-ok" x="622" y="427" width={valWidth} height="5" rx="2.5" /> : null}
-              <text className="n-stat" x="954" y="434" textAnchor="end">{plan.validatedCount} / {plan.guarantees.length} validated in code →</text>
+              <text className="n-stat" x="954" y="434" textAnchor="end">{plan.validatedCount} / {plan.guarantees.length} validated in code</text>
             </g>
           </svg>
         </div>
@@ -342,7 +358,7 @@ function PartInspector({
                 <i className={`ws-pip ${featurePip(feat)}`} />
                 <span className="ws-insp-nm">{feat.name}</span>
                 <span className={`ws-insp-meta${isBuilt ? ' is-built' : ''}`}>
-                  {isBuilt ? 'Built' : votes ? `👍 ${votes}` : featureBadge(feat)}
+                  {isBuilt ? 'Built' : votes ? <><UpMark />{votes}</> : featureBadge(feat)}
                 </span>
               </button>
             );

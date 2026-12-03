@@ -8,6 +8,7 @@ import { RichText } from './RichText';
 import { relativeTime } from './plan';
 import type { Row } from './plan';
 import type { Workshop } from './useWorkshop';
+import { UpMark } from './UpMark';
 
 export function entryGitHubUrl(row: Row, repo: string): string | null {
   if (row.kind !== 'entry' || !row.of) return null;
@@ -76,7 +77,7 @@ export function Thread({
             disabled={!workshop.liveOk || voting || row.closed}
             onClick={() => void workshop.toggleVote(row)}
           >
-            <span aria-hidden="true">👍</span>
+            <UpMark />
             <span>{voteCount ?? '–'}</span>
           </button>
         ) : (
@@ -85,7 +86,7 @@ export function Thread({
             href={loginUrl(returnHash)}
             title="Sign in with GitHub to vote"
           >
-            <span aria-hidden="true">👍</span>
+            <UpMark />
             <span>{voteCount ?? '–'}</span>
           </a>
         )}
@@ -153,10 +154,10 @@ export function Thread({
                       disabled={cPending || !workshop.liveOk}
                       onClick={() => void workshop.toggleCommentVote(row, comment)}
                     >
-                      <span aria-hidden="true">👍</span> {comment.up ?? 0}
+                      <UpMark /> {comment.up ?? 0}
                     </button>
                   ) : (comment.up ?? 0) > 0 ? (
-                    <span className="ws-cvote is-static">👍 {comment.up}</span>
+                    <span className="ws-cvote is-static"><UpMark /> {comment.up}</span>
                   ) : null
                 ) : null}
               </div>

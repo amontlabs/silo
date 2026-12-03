@@ -17,7 +17,8 @@ import {
   type SwarmSnap,
 } from './stage';
 import { NP, SwarmClock, evalSwarm, makeSeeds, type SwarmFrame, type SwarmSeeds } from './swarm';
-import { MARK, arcAngles, css, mix, strokeOf, type RGB } from './tokens';
+import { COL_CORE, COL_HALF, paintBrackets, paintCore } from './collimator';
+import { css, mix, type RGB } from './tokens';
 
 // =====================================================================================
 // Technical overview: one continuous sculpture. Every element is a closed-form function of the
@@ -78,9 +79,10 @@ const V4: Geo = { x: 300, y: CY, R: 155 };
 const V5: Geo = { x: 890, y: CY, R: 215 };
 const V6: Geo = { x: 1320, y: 295, R: 30 };
 const MC: Pt = { x: 960, y: 425 };
-/** Inner radius of the mark the film closes on: arcs at 3k, 2k and k. */
-const K_MARK = 40;
-const VC: Geo = { x: MC.x, y: MC.y, R: 3 * K_MARK };
+/** Pixels per unit of the mark the film closes on (the Collimator, 48 units across). */
+const COL_S = 5.4;
+const COL_R = COL_HALF * COL_S;
+const VC: Geo = { x: MC.x, y: MC.y, R: COL_R };
 
 const H0: Geo = { ...V0, R: 298 };
 const H1: Geo = { ...V1, R: 252 };
@@ -88,16 +90,17 @@ const H2: Geo = { ...V2, R: 438 };
 const H4: Geo = { ...V4, R: 200 };
 const H5: Geo = { ...V5, R: 272 };
 const H6: Geo = { ...V6, R: 44 };
-const HC: Geo = { x: MC.x, y: MC.y, R: 2 * K_MARK };
+const HC: Geo = { x: MC.x, y: MC.y, R: 0.62 * COL_R };
 
 const E1: Geo = { x: 1410, y: CY, R: 108 };
 const Z4: Geo = { x: 685, y: CY, R: 112 };
 const E5: Geo = { x: 1485, y: CY, R: 96 };
 const Z6: Geo = { x: 680, y: CY, R: 118 };
-const EC: Geo = { x: MC.x, y: MC.y, R: K_MARK };
+const EC: Geo = { x: MC.x, y: MC.y, R: COL_CORE * COL_S };
 
-// The fold into the mark follows the last spoken word and finishes, amber arc lit, just before
-// the silent close at 256.84. Past GLIDE0 + FOLD the three rings are drawn as the mark's arcs.
+// The fold into the mark follows the last spoken word and finishes just before the silent close at
+// 256.84: the VM's boundary straightens into the hull of the mark and gives way to its two
+// brackets, the helper's collar dissolves, and the engine seats between them as the petrol core.
 const GLIDE0 = 255.68;
 const GLIDE1 = 256.48;
 const FOLD = 0.5;
@@ -105,8 +108,6 @@ const OPEN0 = 256.18;
 const OPEN1 = 256.68;
 const STROKE0 = 256.33;
 const STROKE1 = 256.78;
-const ROT_SIGN = [1, -1, 1]; // neighbouring rings turn opposite ways as they settle, like gears
-const markRot = (t: number) => 18 * DEG * (1 - eIO(seg(t, 256.13, 256.73)));
 
 const T_S1: readonly [number, number] = [20.6, 22.77];
 const T_S2: readonly [number, number] = [53.6, 55.55];
@@ -343,6 +344,8 @@ class MemBuf {
   color: RGB | null = null;
   lw = 0;
   round = false;
+  /** 0 a circle, 1 the octagonal hull of the mark. */
+  hull = 0;
   set(g: Geo) {
     this.x = g.x;
     this.y = g.y;
@@ -359,6 +362,7 @@ class MemBuf {
     this.color = null;
     this.lw = 0;
     this.round = false;
+    this.hull = 0;
   }
 }
 
@@ -552,15 +556,11 @@ export class ArchitectureSculpture implements SculptureFilm {
 
     this.gestures(t, gV, fA, mV);
     if (t >= GLIDE0 + FOLD) {
-      // the three processes open, once, into the arcs of the mark
+      // the VM's boundary straightens into the hull of the mark, then gives way to its brackets
       const open = eIO(seg(t, OPEN0, OPEN1));
-      const sg = eIO(seg(t, STROKE0, STROKE1));
-      const [a0, sw] = arcAngles(MARK[0], open, ROT_SIGN[0] * markRot(t));
-      mV.start = a0;
-      mV.sweep = sw;
-      mV.lw = lerp(0, strokeOf(K_MARK), sg);
-      mV.offK = 1 - sg;
-      mV.round = open > 0.001;
+      mV.hull = open;
+      mV.offK = 1 - open;
+      mV.alpha *= 1 - seg(t, STROKE0, STROKE1 + 0.1);
     }
     fA.offset = (a) => mV.flex.at(a);
     if (A.on) {
@@ -717,6 +717,8 @@ export class ArchitectureSculpture implements SculptureFilm {
       this.paintSwarms(P);
       this.paintMembranes(P);
       this.paintHelper(P, t);
+      const fuse = eIO(seg(t, STROKE0 - 0.1, STROKE1 + 0.05));
+      if (fuse > 0) paintBrackets(P, MC.x, MC.y, COL_S, P.pal.ink, fuse);
       this.paintEngine(P, t);
     }
     this.frontUid(P, t);
@@ -786,7 +788,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       if (!m.on || m.alpha <= 0.003 || m.sweep <= 1e-3) continue;
       P.stroke(m.color ?? P.pal.ink, m.alpha, m.lw > P.BW ? m.lw : P.BW);
       c.lineCap = m.round ? 'round' : 'butt';
-      P.ring(m.x, m.y, m.R, m.start, m.sweep, m.flex, m.offK);
+      P.ring(m.x, m.y, m.R, m.start, m.sweep, m.flex, m.offK, m.hull);
       c.stroke();
     }
     c.lineCap = 'butt';
@@ -864,13 +866,10 @@ export class ArchitectureSculpture implements SculptureFilm {
     let ticks = 0.18 * (1 - seg(t, GLIDE0, GLIDE0 + FOLD)) * (t > T_S6[0] ? 1 - seg(t, T_S6[0], T_S6[0] + 0.8) : 1);
     let round = false;
     if (t >= GLIDE0 + FOLD) {
-      const open = eIO(seg(t, OPEN0, OPEN1));
-      const sg = eIO(seg(t, STROKE0, STROKE1));
-      [start, sweep] = arcAngles(MARK[1], open, ROT_SIGN[1] * markRot(t));
-      lw = lerp(P.HW, strokeOf(K_MARK), sg);
-      alpha = lerp(0.62, 1, sg);
+      // the collar dissolves as the hull of the mark forms around it
+      alpha *= 1 - seg(t, OPEN0, OPEN1);
       ticks = 0;
-      round = open > 0.001;
+      if (alpha <= 0.003) return;
     }
     this.collar(P, g, alpha, { start, sweep, ticks, fracture, lw, round });
     if (gap > 1e-3 && t < GLIDE0) {
@@ -891,16 +890,17 @@ export class ArchitectureSculpture implements SculptureFilm {
     const dbl = this.engineDouble(t);
     const start = -Math.PI / 2 - st.sweep / 2;
     if (t >= GLIDE0 + FOLD) {
-      // the engine becomes the inner arc of the mark, in amber
-      const open = eIO(seg(t, OPEN0, OPEN1));
-      const sg = eIO(seg(t, STROKE0, STROKE1));
-      const [a0, sw] = arcAngles(MARK[2], open, ROT_SIGN[2] * markRot(t));
-      P.stroke(mix(pal.ink, pal.accent, seg(t, 256.38, 256.78)), 1, Math.max(P.HW * 1.2, lerp(P.HW * 1.2, strokeOf(K_MARK), sg)));
-      c.lineCap = open > 0.001 ? 'round' : 'butt';
-      c.beginPath();
-      c.arc(g.x, g.y, g.R, a0, a0 + sw);
-      c.stroke();
-      c.lineCap = 'butt';
+      // the engine seats between the brackets as the core of the mark, in petrol
+      const morph = eIO(seg(t, OPEN0, OPEN1));
+      const fill = eIO(seg(t, STROKE0, STROKE1));
+      if (fill < 1) {
+        P.stroke(pal.ink, 0.86 * (1 - fill), P.HW * 1.2);
+        c.beginPath();
+        c.arc(g.x, g.y, g.R, 0, TAU);
+        c.stroke();
+        c.globalAlpha = 1;
+      }
+      paintCore(P, g.x, g.y, g.R, COL_CORE * COL_S, morph, pal.accent, fill);
       return;
     }
     P.stroke(pal.ink, 0.86 * st.alpha, P.HW * 1.2);
@@ -943,7 +943,7 @@ export class ArchitectureSculpture implements SculptureFilm {
   private ripple(P: Painter, x: number, y: number, t: number, t0: number, dur: number, r0: number, r1: number, color: RGB, alpha: number) {
     const u = seg(t, t0, t0 + dur);
     if (u <= 0 || u >= 1 || alpha <= 0.003) return;
-    P.stroke(color, (1 - u) * alpha, P.HW);
+    P.stroke(color, (1 - u) * alpha, color === P.pal.accent ? P.BW : P.HW);
     P.circle(x, y, lerp(r0, r1, eO(u)));
   }
 
@@ -1025,7 +1025,7 @@ export class ArchitectureSculpture implements SculptureFilm {
     const a = (this.launchedFromPoster ? 1 : seg(t, 0.5, 1.1)) * (1 - seg(t, 53.0, 53.6));
     if (a <= 0) return;
     const g = this.vmGeo(t);
-    this.lbl(P, 'main', g.x, g.y - g.R + 38, a, { align: 'center', color: mix(P.pal.muted, P.pal.bad, 0.5 * win(t, 0.5, 1.5, 5.4, 6.58)) });
+    this.lbl(P, 'web-app', g.x, g.y - g.R + 38, a, { align: 'center', color: mix(P.pal.muted, P.pal.bad, 0.5 * win(t, 0.5, 1.5, 5.4, 6.58)) });
   }
 
   // =====================================================================================
@@ -1110,17 +1110,17 @@ export class ArchitectureSculpture implements SculptureFilm {
       if (cu > 0) {
         P.fill(pal.paper, a3);
         P.disc(HOLD_P.x, HOLD_P.y, 15 * cu);
-        P.stroke(pal.accent, a3, P.BW);
+        P.stroke(pal.warn, a3, P.BW);
         P.circle(HOLD_P.x, HOLD_P.y, 15 * cu);
       }
       const bu = eIO(seg(t, 13.47, 14.28));
       const b = polar(g, ang, lerp(46, HOLD_R, bu) + seat(t, 14.28, 4));
       this.bead(P, b.x, b.y, 4.4, pal.ink, a3 * seg(t, 13.42, 13.58));
-      this.ripple(P, HOLD_P.x, HOLD_P.y, t, 14.28, 0.7, 15, 34, pal.accent, a3);
+      this.ripple(P, HOLD_P.x, HOLD_P.y, t, 14.28, 0.7, 15, 34, pal.warn, a3);
       // the hold keeps counting while the computer runs on
       const hu = seg(t, 14.33, 16.17);
       if (hu > 0) {
-        P.stroke(pal.accent, 0.7 * a3, P.HW);
+        P.stroke(pal.warn, 0.7 * a3, P.HW);
         c.beginPath();
         c.arc(HOLD_P.x, HOLD_P.y, 22, -Math.PI / 2, -Math.PI / 2 + TAU * hu);
         c.stroke();
@@ -1562,7 +1562,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       // the reply comes back through an amber comb at the rim and enters clean
       const ca = win(t, 92.3, 92.74, 95.95, 96.34);
       if (ca > 0) {
-        P.stroke(pal.accent, 0.85 * ca, P.HW);
+        P.stroke(pal.accent, 0.85 * ca, P.BW);
         P.line(COMB_X, y - 22, COMB_X, y + 22);
         for (let k = 0; k < 7; k++) P.line(COMB_X, y - 18 + k * 6, COMB_X + 9, y - 18 + k * 6);
       }
@@ -1575,7 +1575,7 @@ export class ArchitectureSculpture implements SculptureFilm {
           const caught = x < COMB_X + 10;
           const sx = caught ? COMB_X + 12 + k * 3 : x + Math.cos(ang) * 9;
           const sy = caught ? y - 6 + k * 6 : y + Math.sin(ang) * 9;
-          this.bead(P, sx, sy, 1.9, pal.accent, sa * (caught ? 1 - seg(t, 94.67, 95.3) : 1));
+          this.bead(P, sx, sy, 1.9, pal.ink, sa * (caught ? 1 - seg(t, 94.67, 95.3) : 1));
         }
       }
     }
@@ -1642,9 +1642,9 @@ export class ArchitectureSculpture implements SculptureFilm {
       const gu = click(seg(t, 110.6, 111.07));
       if (gu > 0) {
         const gx = BLOCK_X(11);
-        P.stroke(pal.accent, wa, P.HW * 1.1);
+        P.stroke(pal.warn, wa, P.HW * 1.1);
         c.strokeRect(gx - 7, W_Y - 12 * gu, 14, 24 * gu);
-        this.lbl(P, 'gap', gx, W_Y - 34, wa * seg(t, 110.74, 111.28) * (1 - seg(t, 112.9, 113.68)), { align: 'center', color: pal.accentInk });
+        this.lbl(P, 'gap', gx, W_Y - 34, wa * seg(t, 110.74, 111.28) * (1 - seg(t, 112.9, 113.68)), { align: 'center', color: pal.warnInk });
       }
       // a raw mounted write never reaches /dev/vda
       const va = win(t, 107.9, 108.24, 112.9, 113.68);
@@ -1678,11 +1678,11 @@ export class ArchitectureSculpture implements SculptureFilm {
       c.setLineDash([]);
       this.lbl(P, 'Linux 6.12', KRING.x, KRING.y - KRING.R - 22, ka * seg(t, 113.42, 114.07), { color: pal.ink, align: 'center' });
       // the notch where reports drop under flood
-      P.stroke(pal.accent, 0.85 * ka * seg(t, 124.0, 124.25), P.HW * 1.1);
+      P.stroke(pal.warn, 0.85 * ka * seg(t, 124.0, 124.25), P.HW * 1.1);
       c.beginPath();
       c.arc(NOTCH_X, TRACK_Y, 12, 0, Math.PI);
       c.stroke();
-      this.lbl(P, 'gap', NOTCH_X, TRACK_Y + 34, ka * seg(t, 124.17, 124.51), { align: 'center', color: pal.accentInk });
+      this.lbl(P, 'gap', NOTCH_X, TRACK_Y + 34, ka * seg(t, 124.17, 124.51), { align: 'center', color: pal.warnInk });
       // a report bead orbits the ring before it is sent
       const orbit = this.liveT * 2.2;
       this.bead(P, KRING.x + Math.cos(orbit) * KRING.R, KRING.y + Math.sin(orbit) * KRING.R, 2.6, pal.ink, ka * seg(t, 113.81, 114.32));
@@ -1724,7 +1724,7 @@ export class ArchitectureSculpture implements SculptureFilm {
           P.circle(x, TRACK_Y, 3.6);
         } else {
           const d = seg(x, NOTCH_X - 12, NOTCH_X + 40);
-          P.stroke(pal.accent, 0.7 * ka * (1 - d), P.HW);
+          P.stroke(pal.warn, 0.7 * ka * (1 - d), P.HW);
           P.circle(NOTCH_X - 6 + 12 * d, TRACK_Y + 4 + 10 * d, 3.6 * (1 - 0.5 * d));
         }
       }
@@ -2032,7 +2032,7 @@ export class ArchitectureSculpture implements SculptureFilm {
         const hx = 1680;
         P.fill(pal.paper, ca2);
         P.disc(hx, yi, 12);
-        P.stroke(pal.accent, 0.9 * ca2, P.HW * 1.1);
+        P.stroke(pal.accent, 0.9 * ca2, P.BW);
         P.circle(hx, yi, 12 * click(seg(t, 182.86, 183.19)));
         const iu = seg(t, 183.42, 184.07);
         const ib = iu < 1 ? lerp(1760, hx, eIO(iu)) : hx;
@@ -2245,7 +2245,7 @@ export class ArchitectureSculpture implements SculptureFilm {
           const p = polar(z, ang, r);
           pts.push({ x: p.x - Math.sin(ang) * off, y: p.y + Math.cos(ang) * off });
         }
-        const col = st.n === 3 ? mix(pal.bad, pal.accent, amber) : pal.bad;
+        const col = st.n === 3 ? mix(pal.bad, pal.warn, amber) : pal.bad;
         const la = ra * st.a * (1 - 0.4 * seg(t, 236.08, 236.71));
         P.stroke(col, 0.95 * la, P.BW);
         c.beginPath();
@@ -2350,19 +2350,19 @@ export class ArchitectureSculpture implements SculptureFilm {
       const den = seg(t, T_DENY, T_DENY + 0.15);
       P.fill(pal.paper, hA);
       P.disc(1470, GY[3], 14);
-      P.stroke(mix(pal.accent, pal.bad, den), hA, P.BW);
+      P.stroke(mix(pal.warn, pal.bad, den), hA, P.BW);
       P.circle(1470, GY[3], 14);
       this.bead(P, 1470, GY[3], 4, pal.ink, hA * (1 - den));
       const left = 1 - seg(t, T_HOLD + 0.1, T_DENY);
       if (left > 0) {
-        P.stroke(pal.accent, 0.8 * hA, P.HW);
+        P.stroke(pal.warn, 0.8 * hA, P.HW);
         c.beginPath();
         c.arc(1470, GY[3], 22, -Math.PI / 2, -Math.PI / 2 + TAU * left);
         c.stroke();
       }
       this.bar(P, 1500, GY[3], 0, 13, pal.bad, gA * den);
-      if (t < T_DENY) this.lbl(P, 'hold', 1496, GY[3] - 28, hA, { color: pal.accentInk });
-      else P.flipText('hold', 'deny', 1496, GY[3] - 28, T_DENY, t, { alpha: hA, size: SMALL, from: pal.accentInk, to: pal.bad });
+      if (t < T_DENY) this.lbl(P, 'hold', 1496, GY[3] - 28, hA, { color: pal.warnInk });
+      else P.flipText('hold', 'deny', 1496, GY[3] - 28, T_DENY, t, { alpha: hA, size: SMALL, from: pal.warnInk, to: pal.bad });
     }
   }
 
@@ -2370,7 +2370,7 @@ export class ArchitectureSculpture implements SculptureFilm {
   private frontClose(P: Painter, t: number) {
     if (t < 256.78) return;
     const pal = P.pal;
-    const base = MC.y + 3 * K_MARK + strokeOf(K_MARK) / 2;
+    const base = MC.y + COL_R + 10;
     P.text('Silo', MC.x, base + 82, { align: 'center', face: 'sans', size: 64, weight: 600, ls: -0.01, alpha: eO(seg(t, 256.88, 257.58)), halo: false });
     P.text('Free and open source', MC.x, base + 142, { align: 'center', size: 24, color: pal.muted, alpha: eO(seg(t, 257.28, 257.98)), halo: false });
     if (this.options.exportMode) {
@@ -2428,13 +2428,8 @@ export class ArchitectureSculpture implements SculptureFilm {
         let ticks = 0.18 * (1 - seg(t, GLIDE0, GLIDE0 + FOLD)) * (t > T_S6[0] ? 1 - seg(t, T_S6[0], T_S6[0] + 0.8) : 1);
         let round = false;
         if (t >= GLIDE0 + FOLD) {
-          const open = eIO(seg(t, OPEN0, OPEN1));
-          const sg = eIO(seg(t, STROKE0, STROKE1));
-          [start, sweep] = arcAngles(MARK[1], open, ROT_SIGN[1] * markRot(t));
-          lw = lerp(0, strokeOf(K_MARK), sg);
-          alpha = lerp(0.62, 1, sg);
+          alpha *= 1 - seg(t, OPEN0, OPEN1);
           ticks = 0;
-          round = open > 0.001;
         }
         collar = { x: gH.x, y: gH.y, R: gH.R, alpha, sweep, start, ticks, lw, round };
       }
@@ -2448,21 +2443,16 @@ export class ArchitectureSculpture implements SculptureFilm {
         const dbl = this.engineDouble(t);
         const handAngle = -Math.PI / 2 + this.liveT * 52 * DEG * this.calm;
         if (t >= GLIDE0 + FOLD) {
-          const open = eIO(seg(t, OPEN0, OPEN1));
-          const sg = eIO(seg(t, STROKE0, STROKE1));
-          const [a0, sw] = arcAngles(MARK[2], open, ROT_SIGN[2] * markRot(t));
           engine = {
             x: gE.x,
             y: gE.y,
             R: gE.R,
-            alpha: 1,
-            sweep: sw,
-            start: a0,
+            alpha: 0.86 * (1 - seg(t, STROKE0, STROKE1)),
+            sweep: TAU,
+            start: 0,
             dbl: 0,
             handAlpha: 0,
             handAngle,
-            lw: lerp(0, strokeOf(K_MARK), sg),
-            round: open > 0.001,
           };
         } else {
           const handAlpha = st.alpha * dbl * dbl * seg(t, 139.62, 140.25) * (t > GLIDE0 ? 1 - seg(t, GLIDE0, GLIDE0 + FOLD) : 1);
@@ -2489,9 +2479,9 @@ export class ArchitectureSculpture implements SculptureFilm {
       collar,
       engine,
       label: isPoster
-        ? { text: 'main', x: PV.x, y: PV.y - PV.R + 40, alpha: 1 }
+        ? { text: 'web-app', x: PV.x, y: PV.y - PV.R + 40, alpha: 1 }
         : t < 53.6
-          ? { text: 'main', x: m0.x, y: m0.y - m0.R + 38, alpha: 1 }
+          ? { text: 'web-app', x: m0.x, y: m0.y - m0.R + 38, alpha: 1 }
           : null,
       swarm: snapSwarm(this.sw[0]),
       extraSwarms: [snapSwarm(this.sw[1]), snapSwarm(this.sw[2])],
@@ -2524,7 +2514,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       mem: { ...PV },
       collar: { R: PH, ticks: 1, alpha: 0.62 },
       amber: { x: PZ.x + sway, y: PZ.y, r: AMBER_R },
-      label: { text: 'main', yOff: 40 },
+      label: { text: 'web-app', yOff: 40 },
       primaryMoatR: PH + 18,
       extraMoats: [{ x: PZ.x, y: PZ.y, r: PZ.R + 20, a: 1 }],
       seeds: this.seedsA,
@@ -2555,7 +2545,7 @@ export class ArchitectureSculpture implements SculptureFilm {
     return {
       mem: { x: gV.x, y: gV.y, R: gV.R, alpha: 1, sweep: TAU, start: 0 },
       collar: { x: gH.x, y: gH.y, R: gH.R, alpha: 0.62, sweep: TAU, start: 0, ticks: 0.18 },
-      label: { text: 'main', x: gV.x, y: gV.y - gV.R + 38, alpha: 1 },
+      label: { text: 'web-app', x: gV.x, y: gV.y - gV.R + 38, alpha: 1 },
       swarmSize: this.ones,
       swarmAlpha: 1,
       seeds: this.seedsA,
@@ -2643,7 +2633,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       }
       const sw = seg(cyc, 0.28, 0.32) * (1 - seg(cyc, 0.36, 0.5)) * p;
       if (sw > 0.01) {
-        P.stroke(pal.accent, 0.7 * sw, P.HW);
+        P.stroke(pal.accent, 0.7 * sw, P.BW);
         P.circle(U0.x, U0.y, 8 + 16 * (1 - sw));
       }
       const ok = seg(cyc, 0.82, 0.86) * (1 - seg(cyc, 0.9, 0.99)) * p;
@@ -2684,7 +2674,7 @@ export class ArchitectureSculpture implements SculptureFilm {
     const ex1 = zX - zR - 6;
     if (ex1 > ex0 + 4) {
       if (focus > 0.02) {
-        P.stroke(pal.accent, (0.35 + 0.5 * focus) * p, P.HW * (1 + 0.4 * focus));
+        P.stroke(pal.accent, (0.35 + 0.5 * focus) * p, P.BW * (1 + 0.3 * focus));
         P.line(ex0, PZ.y, ex1, PZ.y);
       }
       c.setLineDash([3, 6]);
@@ -2700,12 +2690,12 @@ export class ArchitectureSculpture implements SculptureFilm {
     P.circle(zX, PZ.y, zR);
     P.stroke(pal.ink, 0.6 * p, P.HW);
     P.circle(zX, PZ.y, Math.max(4, zR - 8));
-    // its own detent: an amber bead seated on a precision rail inside
+    // its own detent: a petrol bead seated on a precision rail inside
     P.stroke(pal.ink, 0.5 * p, P.HW);
     P.line(zX - 30 * p, PZ.y, zX + 30 * p, PZ.y);
     this.detent(P, zX, PZ.y, Math.PI / 2, 13 * p, 0.7 * p);
     if (focus > 0.02) {
-      P.stroke(pal.accent, 0.55 * focus * p, P.HW * 1.1);
+      P.stroke(pal.accent, 0.55 * focus * p, P.BW);
       P.circle(zX, PZ.y, zR + 12 + 3 * Math.sin(m * 3.2) * focus);
     }
     this.lbl(P, 'Zig core', zX, PZ.y + zR + 30, 0.9 * p, { align: 'center', color: pal.ink });
@@ -2836,7 +2826,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       c.stroke();
       c.lineCap = 'butt';
     }
-    this.lbl(P, 'main', PV.x, PV.y - PV.R + 40, 1, { align: 'center' });
+    this.lbl(P, 'web-app', PV.x, PV.y - PV.R + 40, 1, { align: 'center' });
     this.bead(P, PZ.x + sway, PZ.y, AMBER_R + focus * 1.2, pal.accent, 1);
   }
 }

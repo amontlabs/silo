@@ -1,26 +1,45 @@
 /* Shared by the home page and the Workshop: tokens, the frame and its diamonds, the header, buttons and icons. */
 :root {
   color-scheme: light;
+  /* Mineral paper and ink. */
   --paper: #f7f7f4;
-  --surface: #fafaf8;
+  --surface: #fcfcfa;
   --surface-hover: #fff;
-  --media: #eeefed;
-  --ink: #282a2f;
-  --muted: #666a73;
-  --line: #dfe1df;
-  --wire: #888c92;
-  --accent: #ff9f0a;
-  --accent-ink: #995700;
-  --accent-hover: #f09300;
-  /* What is drawn on the accent, the same in both themes. */
-  --on-accent: #282016;
-  --accent-wash: #fff2dc;
-  --serif: "IBM Plex Serif", Georgia, serif;
-  --sans: "IBM Plex Sans", Arial, sans-serif;
-  --mono: "IBM Plex Mono", ui-monospace, monospace;
-  /* One left and right inset for every row inside the frame: header, sections, footer. */
+  --media: #eeefeb;
+  --ink: #191f23;
+  --muted: #5d646a;
+  --line: #dcdfdc;
+  --wire: #858b90;
+  /* Optical Petrol: Silo itself and its outside control. Never drawn thinner than 1.9 px. */
+  --accent: #0d6a87;
+  --accent-ink: #085974;
+  --accent-hover: #0a5c75;
+  --accent-wash: #e2f4f9;
+  --on-accent: #fff;
+  /* Amber: waits for you, held, a gap, a host seen for the first time. */
+  --warn: #c07a0c;
+  --warn-ink: #875200;
+  --warn-wash: #fbf1df;
+  /* Crimson: wrong, denied, a contradiction. */
+  --bad: #c2352e;
+  --bad-ink: #a42a24;
+  --bad-wash: #fbe9e7;
+  /* Emerald: running, passed, validated in code. */
+  --ok: #17804a;
+  --ok-ink: #11683b;
+  --ok-wash: #e5f5ec;
+  /* Indigo: an opinion, an extension. */
+  --opinion: #5a4fc4;
+  --opinion-ink: #4a3fae;
+  --opinion-wash: #eeecfb;
+  --sans: "IBM Plex Sans", "Plex Sans Fallback", Arial, sans-serif;
+  --mono: "IBM Plex Mono", "Plex Mono Fallback", ui-monospace, monospace;
+  /* One left and right inset for every row: header, sections, footer. */
   --gutter: 24px;
   --header-height: 57px;
+  /* The reading column, and the full width the instruments may take. */
+  --measure: 1136px;
+  --wide: 1440px;
   /* Drawn icons, so no glyph falls back to a system font. */
   --icon-out: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 9 9' fill='none' stroke='%23000' stroke-width='1.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 7 7.5 1.5M3.2 1.5h4.3v4.3'/%3E%3C/svg%3E");
   --icon-check: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23000' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 6.3 5 8.7l4.6-5.4'/%3E%3C/svg%3E");
@@ -37,16 +56,31 @@
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --paper: #171a1b;
-  --surface: #202425;
-  --surface-hover: #282d2e;
-  --media: #192122;
-  --ink: #e5e7e4;
-  --muted: #a5adaa;
-  --line: #343b3b;
-  --wire: #66706f;
-  --accent-ink: #e8b66e;
-  --accent-wash: #30291f;
+  --paper: #101416;
+  --surface: #161a1d;
+  --surface-hover: #1d2226;
+  --media: #14191b;
+  --ink: #ecebe7;
+  --muted: #99a0a4;
+  --line: #2a3135;
+  --wire: #636c71;
+  --accent: #44b8d6;
+  --accent-ink: #88d5e7;
+  --accent-hover: #5cc4df;
+  --accent-wash: #0f2932;
+  --on-accent: #08171c;
+  --warn: #e3a03a;
+  --warn-ink: #f0bf6c;
+  --warn-wash: #2c2314;
+  --bad: #f0716a;
+  --bad-ink: #f59c96;
+  --bad-wash: #2e1918;
+  --ok: #3dd68c;
+  --ok-ink: #6fe3a9;
+  --ok-wash: #11281d;
+  --opinion: #a99cff;
+  --opinion-ink: #c3b9ff;
+  --opinion-wash: #1f1c33;
 }
 * {
   box-sizing: border-box;
@@ -103,7 +137,7 @@ h3 {
 h1,
 h2,
 h3 {
-  font-weight: 400;
+  font-weight: 500;
 }
 svg {
   display: block;
@@ -226,7 +260,8 @@ svg.go {
 .page-shell:after {
   right: -25px;
 }
-/* A row of the frame: a line under it, with a diamond where that line meets each side. */
+/* A row of the frame: a line under it, with a small ring where that line meets each side (a hollow
+   diamond would read as an opinion). */
 .joint {
   position: relative;
   border-bottom: 1px solid var(--line);
@@ -235,13 +270,13 @@ svg.go {
 .joint:after {
   content: "";
   position: absolute;
-  width: 5px;
-  height: 5px;
-  border: 1px solid var(--line);
+  width: 7px;
+  height: 7px;
+  border: 1px solid var(--wire);
+  border-radius: 50%;
   background: var(--paper);
   bottom: -4px;
   z-index: 2;
-  transform: rotate(45deg);
   pointer-events: none;
 }
 .joint:before {
@@ -298,8 +333,11 @@ svg.go {
   flex-shrink: 0;
 }
 .brand svg {
-  width: 22px;
-  height: 22px;
+  width: 20px;
+  height: 20px;
+}
+.brand-core {
+  fill: var(--accent);
 }
 .site-header nav {
   display: flex;
@@ -337,7 +375,7 @@ svg.go {
   border: 1px solid var(--line);
   background: var(--surface);
   border-radius: 3px;
-  box-shadow: 0 1px 2px #34251710;
+  box-shadow: none;
   transition:
     background 0.16s,
     border-color 0.16s,
@@ -349,19 +387,17 @@ svg.go {
   border-color: var(--muted);
   color: var(--ink);
 }
+/* The primary action is ink on paper: high contrast, no brand fill. */
 .button.primary {
-  background: var(--accent);
-  border-color: #d68200;
-  color: var(--on-accent);
-  box-shadow:
-    inset 0 0 0 2px #ffffff10,
-    0 2px 3px #70421116;
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--paper);
+  box-shadow: none;
 }
 .button.primary:hover {
-  background: var(--accent-hover);
-  box-shadow:
-    inset 0 0 0 2px #ffffff15,
-    0 3px 6px #70421122;
+  background: color-mix(in srgb, var(--ink) 86%, var(--accent));
+  border-color: color-mix(in srgb, var(--ink) 86%, var(--accent));
+  color: var(--paper);
 }
 .button.small {
   min-height: 34px;
@@ -402,7 +438,7 @@ svg.go {
   border: 1px solid var(--line);
   border-radius: 5px;
   background: var(--paper);
-  box-shadow: 0 8px 24px #0002, 0 2px 6px #0001;
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--ink) 13%, transparent), 0 2px 6px color-mix(in srgb, var(--ink) 6%, transparent);
   z-index: 20;
 }
 .theme-menu button {
@@ -491,8 +527,8 @@ svg.go {
     gap: 6px;
   }
   .brand svg {
-    width: 20px;
-    height: 20px;
+    width: 18px;
+    height: 18px;
   }
   .site-header nav {
     gap: 18px;

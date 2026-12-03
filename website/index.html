@@ -4,17 +4,6 @@
     <script src="/theme.js"></script>
     <script>
       document.documentElement.classList.add('has-js');
-      // Show the page once its preloaded fonts arrive, or after 1.2 s regardless, so nothing shifts width on load.
-      (() => {
-        const root = document.documentElement;
-        const show = () => root.classList.remove('fonts-pending');
-        root.classList.add('fonts-pending');
-        setTimeout(show, 1200);
-        document.addEventListener('DOMContentLoaded', () => {
-          const faces = ['italic 40px "IBM Plex Serif"', '20px "IBM Plex Serif"', '14px "IBM Plex Sans"', '12px "IBM Plex Mono"'];
-          Promise.all(faces.map((face) => document.fonts.load(face))).then(show, show);
-        });
-      })();
     </script>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -41,12 +30,12 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <style>
       html { background: #f7f7f4; }
-      html[data-theme="dark"] { background: #171a1b; }
-      .fonts-pending body { visibility: hidden; }
+      html[data-theme="dark"] { background: #101416; }
       body { margin: 0; }
       .symbols { position: absolute; width: 0; height: 0; overflow: hidden; }
       .brand { display: inline-flex; align-items: center; gap: 7px; font-size: 20px; font-weight: 500; }
-      .brand svg { width: 22px; height: 22px; }
+      .brand svg { width: 20px; height: 20px; }
+      .brand-core { fill: var(--accent, #0d6a87); }
       .icon { width: 17px; height: 17px; }
       .out { width: 9px; height: 9px; }
       .go { width: 13px; height: 13px; }
@@ -54,11 +43,9 @@
       .skip-link:focus { top: 10px; }
       @media (max-width: 640px) {
         .brand { font-size: 18px; gap: 6px; }
-        .brand svg { width: 20px; height: 20px; }
+        .brand svg { width: 18px; height: 18px; }
       }
     </style>
-    <link rel="preload" href="/fonts/ibm-plex-serif-400-italic.woff2" as="font" type="font/woff2" crossorigin />
-    <link rel="preload" href="/fonts/ibm-plex-serif-400-normal.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/ibm-plex-sans-400-normal.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/ibm-plex-mono-400-normal.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="/fonts/fonts.css" />
@@ -69,12 +56,10 @@
   <body>
     <svg class="symbols" width="0" height="0" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
       <defs>
-        <symbol id="silo" viewBox="21.5 21.5 85 85">
-          <g fill="none" stroke-width="7" stroke-linecap="round">
-            <path d="M60.386 102.832A39 39 0 1 1 98.435 82.309" stroke="currentColor" />
-            <path d="M88.625 72.344A26 26 0 1 1 75.804 40.834" stroke="currentColor" />
-            <path d="M72.591 54.243A13 13 0 1 1 52.316 58.301" stroke="#ff9f0a" />
-          </g>
+        <symbol id="silo" viewBox="8 8 48 48">
+          <path d="M18 8H29V19L16 32L29 45V56H18L8 46V18Z" fill="currentColor" />
+          <path d="M35 8H46L56 18V46L46 56H35V45L48 32L35 19Z" fill="currentColor" />
+          <polygon class="brand-core" points="32,24 40,32 32,40 24,32" />
         </symbol>
         <symbol id="out" viewBox="0 0 9 9"><path d="M2 7 7.5 1.5M3.2 1.5h4.3v4.3" /></symbol>
         <symbol id="go" viewBox="0 0 13 13"><path d="M2 6.5h9M7.5 3 11 6.5 7.5 10" /></symbol>
@@ -93,10 +78,10 @@
       </defs>
     </svg>
     <a class="skip-link" href="#main">Skip to content</a>
-    <div class="page-shell">
-      <header class="site-header joint">
+    <div class="site">
+      <header class="site-header">
         <a class="brand" href="/" aria-label="Silo home"
-          ><svg width="22" height="22" aria-hidden="true"><use href="#silo" /></svg
+          ><svg width="20" height="20" aria-hidden="true"><use href="#silo" /></svg
           ><span>Silo</span></a
         >
         <nav aria-label="Main navigation">
@@ -117,13 +102,7 @@
         </div>
       </header>
       <main id="main">
-        <a class="strip joint" href="/workshop">
-          <span class="strip-name">Workshop</span>
-          <span class="strip-line">Read every decision and feature in the public plan, and suggest your own.</span>
-          <span class="button primary small">Open<svg class="go" aria-hidden="true"><use href="#go" /></svg></span>
-        </a>
-
-        <section class="hero joint" aria-labelledby="hero-title">
+        <section class="hero" aria-labelledby="hero-title">
           <div class="hero-copy">
             <h1 id="hero-title">Computers for agents, built on deterministic primitives.</h1>
             <p class="pitch">
@@ -327,379 +306,105 @@
           </div>
         </section>
 
-        <section class="band model joint" id="model" aria-labelledby="model-title">
-          <div class="band-head">
+        <section class="band shift" id="model" aria-labelledby="model-title" data-scroll="shift">
+          <div class="band-copy">
             <h2 class="title" id="model-title">Deterministic control, outside their reach</h2>
+            <ol class="states" role="list">
+              <li class="state" data-state="0">
+                <p class="state-label">today · inside the environment</p>
+                <h3>Guessing live, or rules the agent can reach</h3>
+                <p class="body">Classifiers block normal work and can be tricked. Hooks, logs and keys sit inside the system the agent controls.</p>
+              </li>
+              <li class="state" data-state="1">
+                <p class="state-label is-silo">silo · outside the computer</p>
+                <h3>Full access inside, deterministic primitives outside</h3>
+                <p class="body">Agents work with sudo in isolated computers. Rules, the record, secrets and checkpoints stay outside, where nothing inside can reach them.</p>
+              </li>
+            </ol>
           </div>
-          <div class="cmp-grid">
-            <article class="cmp-card cmp-old">
-              <p class="cmp-label">today · inside the environment</p>
-              <div class="diagram">
-                <svg viewBox="0 0 460 144" aria-hidden="true" focusable="false">
-                  <rect class="d-box d-dashed" x="10" y="12" width="440" height="120" rx="4" />
-                  <text class="d-title d-muted" x="24" y="34">your machine</text>
-                  <rect class="d-chip" x="24" y="48" width="96" height="68" rx="3" />
-                  <text class="d-title" x="72" y="76" text-anchor="middle">agent</text>
-                  <text class="d-mono d-muted" x="72" y="96" text-anchor="middle">host shell</text>
-                  <rect class="d-chip d-dashed" x="144" y="48" width="142" height="30" rx="3" />
-                  <text class="d-mono d-muted" x="215" y="67" text-anchor="middle">classifier (live)</text>
-                  <rect class="d-chip d-dashed" x="144" y="86" width="142" height="30" rx="3" />
-                  <text class="d-mono d-muted" x="215" y="105" text-anchor="middle">hooks &amp; logs</text>
-                  <path class="d-wire d-dashed" d="M120 63h24M120 101h24M286 63h24M286 101h24" />
-                  <rect class="d-chip" x="310" y="48" width="126" height="30" rx="3" />
-                  <text class="d-mono" x="373" y="67" text-anchor="middle">host files</text>
-                  <rect class="d-chip" x="310" y="86" width="126" height="30" rx="3" />
-                  <text class="d-mono" x="373" y="105" text-anchor="middle">SSH &amp; API keys</text>
-                </svg>
-              </div>
-              <h3>Guessing live, or rules the agent can reach</h3>
-              <p class="card-body">
-                Classifiers block normal work and get tricked. In-guest hooks and logs live inside the same system the agent controls.
-              </p>
-            </article>
-
-            <article class="cmp-card cmp-silo">
-              <p class="cmp-label cmp-accent">silo · outside the computer</p>
-              <div class="diagram">
-                <svg viewBox="0 0 460 144" aria-hidden="true" focusable="false">
-                  <rect class="d-box" x="10" y="12" width="164" height="120" rx="4" />
-                  <text class="d-title" x="22" y="35">computer</text>
-                  <text class="d-mono d-muted" x="22" y="53">macOS / Linux</text>
-                  <rect class="d-chip" x="22" y="66" width="140" height="23" rx="3" />
-                  <text class="d-mono" x="92" y="82" text-anchor="middle">your usual tools</text>
-                  <rect class="d-chip" x="22" y="95" width="140" height="23" rx="3" />
-                  <text class="d-mono" x="92" y="111" text-anchor="middle">full access</text>
-
-                  <path class="d-boundary" d="M198 10v124" />
-                  <rect class="d-pill-accent" x="176" y="62" width="44" height="20" rx="3" />
-                  <text class="d-mono d-on-accent" x="198" y="76" text-anchor="middle">edge</text>
-
-                  <rect class="d-box d-accent-box" x="222" y="12" width="146" height="120" rx="4" />
-                  <text class="d-title d-hot" x="236" y="35">Silo outside</text>
-                  <text class="d-mono" x="236" y="60">outside record</text>
-                  <text class="d-mono" x="236" y="80">exact rules</text>
-                  <text class="d-mono" x="236" y="100">secrets</text>
-                  <text class="d-mono" x="236" y="120">rewind &amp; forks</text>
-
-                  <rect class="d-box d-dashed" x="378" y="12" width="72" height="120" rx="4" />
-                  <text class="d-title d-muted" x="414" y="64" text-anchor="middle">your</text>
-                  <text class="d-title d-muted" x="414" y="82" text-anchor="middle">host</text>
-                  <text class="d-mono d-muted" x="414" y="106" text-anchor="middle">clean</text>
-                </svg>
-              </div>
-              <h3>Full access inside, deterministic primitives outside</h3>
-              <p class="card-body">
-                Agents work freely in isolated computers while Silo holds exact rules, truth, secrets and recovery outside their reach.
-              </p>
-            </article>
-          </div>
+          <div class="instrument shift-instrument" data-instrument="shift" aria-hidden="true"></div>
+          <span class="axis" aria-hidden="true"><span class="axis-bead"></span></span>
         </section>
 
-        <section class="band features joint" id="features" aria-labelledby="features-title">
-          <div class="band-head">
+        <section class="band primitives" id="features" aria-labelledby="features-title" data-scroll="primitives">
+          <div class="band-copy">
             <h2 class="title" id="features-title">Primitives to enforce, verify and recover</h2>
           </div>
-
-          <ul class="feat-grid" role="list">
-            <li class="feat-card">
-              <div class="diagram">
-                <svg viewBox="0 0 480 168" aria-hidden="true" focusable="false">
-                  <rect class="d-box d-dashed" x="10" y="16" width="152" height="136" rx="4" />
-                  <text class="d-title d-muted" x="22" y="39">your machine</text>
-                  <rect class="d-chip" x="20" y="51" width="132" height="23" rx="3" />
-                  <text class="d-mono" x="86" y="67" text-anchor="middle">terminal &amp; editor</text>
-                  <rect class="d-chip" x="20" y="80" width="132" height="23" rx="3" />
-                  <text class="d-mono" x="86" y="96" text-anchor="middle">localhost</text>
-                  <rect class="d-chip" x="20" y="109" width="132" height="23" rx="3" />
-                  <text class="d-mono" x="86" y="125" text-anchor="middle">plain-text recipes</text>
-
-                  <path class="d-wire-hot" d="M162 84h34" />
-                  <circle class="d-dot-hot" cx="179" cy="84" r="3.5" />
-
-                  <rect class="d-box d-back" x="218" y="12" width="252" height="114" rx="4" />
-                  <text class="d-mono d-muted" x="232" y="31">Linux · Docker · CLI</text>
-
-                  <rect class="d-box" x="196" y="38" width="274" height="118" rx="4" />
-                  <circle class="d-dot-muted" cx="210" cy="52" r="2.5" />
-                  <circle class="d-dot-muted" cx="220" cy="52" r="2.5" />
-                  <circle class="d-dot-muted" cx="230" cy="52" r="2.5" />
-                  <text class="d-title" x="244" y="57">macOS desktop</text>
-                  <path class="d-hair" d="M197 66h272" />
-
-                  <rect class="d-chip" x="208" y="76" width="144" height="68" rx="3" />
-                  <rect class="d-bar" x="218" y="88" width="82" height="5" rx="2.5" />
-                  <rect class="d-bar" x="218" y="100" width="114" height="5" rx="2.5" />
-                  <rect class="d-chip d-accent-box" x="216" y="113" width="102" height="22" rx="3" />
-                  <text class="d-mono d-hot" x="267" y="128" text-anchor="middle">agent clicks</text>
-                  <path class="d-cursor" d="M326 116v16l4-3.8 2.8 6.4 2.8-1.2-2.7-6.2h5.5Z" />
-
-                  <rect class="d-sim" x="364" y="76" width="94" height="68" rx="6" />
-                  <text class="d-mono d-sim-text" x="411" y="106" text-anchor="middle">iOS</text>
-                  <text class="d-mono d-sim-text" x="411" y="123" text-anchor="middle">Simulator</text>
-                </svg>
-              </div>
-              <div class="feat-copy">
-                <p class="card-tag">computers</p>
-                <h3>Isolated macOS and Linux computers</h3>
-                <p class="card-body">
-                  Keep your usual tools and localhost. Spin up peer computers from plain-text recipes, with real desktops.
-                </p>
-              </div>
+          <ol class="prim-list" role="list">
+            <li class="prim" data-step="0">
+              <p class="card-tag">computers</p>
+              <h3>Isolated macOS and Linux computers</h3>
+              <p class="body">Peer virtual machines on your machines, made from base images, plain-text recipes or checkpoints. Agents get sudo and their own screen, and never touch your mouse, focus or ports.</p>
             </li>
-
-            <li class="feat-card">
-              <div class="diagram">
-                <svg viewBox="0 0 480 168" aria-hidden="true" focusable="false">
-                  <rect class="d-box" x="10" y="18" width="122" height="132" rx="4" />
-                  <text class="d-title" x="22" y="41">computer</text>
-                  <rect class="d-chip" x="20" y="56" width="102" height="26" rx="3" />
-                  <text class="d-mono" x="71" y="73" text-anchor="middle">wire calls</text>
-                  <rect class="d-chip" x="20" y="90" width="102" height="26" rx="3" />
-                  <text class="d-mono" x="71" y="107" text-anchor="middle">disk writes</text>
-                  <text class="d-mono d-muted" x="22" y="137">inside claim</text>
-
-                  <path class="d-boundary" d="M156 12v144" />
-                  <path class="d-wire-hot" d="M132 69h24M132 103h24" />
-                  <path class="d-wire d-dashed" d="M132 133h24" />
-
-                  <path class="d-wire" d="M156 41h24M156 89h24M156 135h24" />
-                  <path class="d-diamond-hot" d="M156 35 162 41 156 47 150 41Z" />
-                  <path class="d-diamond-open" d="M156 83 162 89 156 95 150 89Z" />
-                  <circle class="d-dot-muted" cx="156" cy="135" r="4.5" />
-
-                  <rect class="d-box d-accent-box" x="180" y="18" width="290" height="44" rx="4" />
-                  <text class="d-mono d-hot" x="194" y="37">fact</text>
-                  <text class="d-mono" x="242" y="37">seen outside</text>
-                  <text class="d-mono d-muted" x="194" y="54">model calls · HTTP · disk journal</text>
-
-                  <rect class="d-box d-dashed" x="180" y="68" width="290" height="44" rx="4" />
-                  <text class="d-mono" x="194" y="87">report</text>
-                  <text class="d-mono d-muted" x="256" y="87">from inside</text>
-                  <text class="d-mono d-muted" x="194" y="104">unverified claim</text>
-
-                  <rect class="d-box" x="180" y="118" width="290" height="34" rx="4" />
-                  <text class="d-mono" x="194" y="139">opinion</text>
-                  <text class="d-mono d-muted" x="262" y="139">classifier · kept apart</text>
-                </svg>
-              </div>
-              <div class="feat-copy">
-                <p class="card-tag">outside record</p>
-                <h3>Untamperable record from outside</h3>
-                <p class="card-body">
-                  Model calls on the wire and live disk writes become immutable facts, kept apart from claims.
-                </p>
-              </div>
+            <li class="prim" data-step="1">
+              <p class="card-tag">outside record</p>
+              <h3>A record nothing inside can edit</h3>
+              <p class="body">Disk writes and network calls, including every call to a model, land in an append-only, hash-chained record. Reports from inside stay unverified, and opinions are kept apart.</p>
             </li>
-
-            <li class="feat-card">
-              <div class="diagram">
-                <svg viewBox="0 0 480 168" aria-hidden="true" focusable="false">
-                  <rect class="d-box d-accent-box" x="10" y="16" width="116" height="56" rx="4" />
-                  <path class="d-diamond-hot" d="M23 37 28 42 23 47 18 42Z" />
-                  <text class="d-title d-hot" x="35" y="43">exact fact</text>
-                  <text class="d-mono d-muted" x="20" y="61">host · method</text>
-
-                  <path class="d-wire-hot" d="M126 44h16" />
-                  <rect class="d-box" x="142" y="18" width="152" height="52" rx="4" />
-                  <text class="d-title" x="218" y="41" text-anchor="middle">hard rule</text>
-                  <text class="d-mono d-muted" x="218" y="58" text-anchor="middle">allow · hold · deny</text>
-                  <path class="d-wire-hot" d="M294 44h16" />
-
-                  <rect class="d-box d-accent-box" x="310" y="18" width="160" height="52" rx="4" />
-                  <text class="d-title d-hot" x="390" y="41" text-anchor="middle">secret swap</text>
-                  <text class="d-mono d-muted" x="390" y="58" text-anchor="middle">kept off computer</text>
-
-                  <path class="d-hair" d="M10 86h460" />
-
-                  <rect class="d-box d-dashed" x="10" y="100" width="134" height="52" rx="4" />
-                  <text class="d-title d-muted" x="22" y="122">opinion / report</text>
-                  <text class="d-mono d-muted" x="22" y="140">can be wrong</text>
-
-                  <path class="d-wire d-dashed" d="M144 126h22" />
-                  <rect class="d-box d-dashed" x="166" y="101" width="114" height="50" rx="4" />
-                  <text class="d-title" x="223" y="124" text-anchor="middle">precaution</text>
-                  <text class="d-mono d-muted" x="223" y="141" text-anchor="middle">protective</text>
-                  <path class="d-wire" d="M280 126h20" />
-
-                  <rect class="d-chip" x="300" y="100" width="170" height="24" rx="3" />
-                  <text class="d-mono" x="385" y="116" text-anchor="middle">hold · pause · alert</text>
-                  <text class="d-mono d-hot" x="385" y="146" text-anchor="middle">never grants / destroys</text>
-                </svg>
-              </div>
-              <div class="feat-copy">
-                <p class="card-tag">boundary</p>
-                <h3>Exact rules and off-computer secrets</h3>
-                <p class="card-body">
-                  Facts trigger hard rules and swap real secrets at the edge. Guesses can only pause or alert.
-                </p>
-              </div>
+            <li class="prim" data-step="2">
+              <p class="card-tag">boundary</p>
+              <h3>Exact rules and off-computer secrets</h3>
+              <p class="body">Real keys never enter a computer: placeholders are swapped outside, only for allowed hosts. Rules act on facts. Reports and opinions can only trigger protective precautions.</p>
             </li>
-
-            <li class="feat-card">
-              <div class="diagram">
-                <svg viewBox="0 0 480 168" aria-hidden="true" focusable="false">
-                  <text class="d-title" x="10" y="47">computer</text>
-                  <path class="d-wire" d="M84 43h210" />
-                  <circle class="d-dot" cx="104" cy="43" r="5" />
-                  <text class="d-mono d-muted" x="104" y="28" text-anchor="middle">cp-11</text>
-                  <circle class="d-dot-hot" cx="186" cy="43" r="6" />
-                  <text class="d-mono d-hot" x="186" y="28" text-anchor="middle">cp-12</text>
-                  <circle class="d-dot-muted" cx="274" cy="43" r="5" />
-                  <text class="d-mono d-muted" x="274" y="28" text-anchor="middle">broken</text>
-
-                  <path class="d-wire-hot" d="M266 56c-22 14-50 14-72 2" />
-                  <path class="d-wire-hot" d="M194 66l-2-9 9 2" />
-                  <text class="d-mono d-hot" x="250" y="83" text-anchor="middle">1-click rewind</text>
-
-                  <path class="d-wire" d="M186 49c0 48 16 76 52 76h12" />
-                  <rect class="d-box" x="250" y="100" width="144" height="50" rx="4" />
-                  <text class="d-title" x="262" y="121">fork</text>
-                  <text class="d-mono d-muted" x="262" y="139">0 copied secrets</text>
-
-                  <path class="d-wire" d="M394 114h20V43H294" />
-                  <text class="d-mono" x="414" y="33" text-anchor="middle">compare</text>
-
-                  <path class="d-wire d-dashed" d="M394 136h26" />
-                  <rect class="d-chip d-dashed" x="420" y="123" width="48" height="26" rx="3" />
-                  <text class="d-mono d-muted" x="444" y="140" text-anchor="middle">bin</text>
-                </svg>
-              </div>
-              <div class="feat-copy">
-                <p class="card-tag">rewind &amp; forks</p>
-                <h3>Whole-computer rewind and instant forks</h3>
-                <p class="card-body">
-                  Checkpoints cover files, packages and local databases beyond Git. Rewind in one click, or fork cleanly.
-                </p>
-              </div>
+            <li class="prim" data-step="3">
+              <p class="card-tag">rewind &amp; forks</p>
+              <h3>Whole-computer rewind and instant forks</h3>
+              <p class="body">Copy-on-write checkpoints cover files, packages and local databases beyond Git. Rewind in one click, or fork any checkpoint with zero copied secrets.</p>
             </li>
-          </ul>
-
-          <div class="spec-strip">
-            <span class="spec-label">zero lock-in</span>
-            <span class="spec-text">Standard disk images, JSON-lines records, signed PR receipts, and 1Password, Vault, Doppler or Infisical secrets.</span>
+          </ol>
+          <div class="prim-stage">
+            <div class="instrument prim-instrument" data-instrument="primitives" aria-hidden="true"></div>
           </div>
+          <p class="spec-strip"><span class="spec-label">zero lock-in</span><span>Standard disk images, JSON-lines records, signed PR receipts, and 1Password, Vault, Doppler or Infisical secrets.</span></p>
+          <span class="axis" aria-hidden="true"><span class="axis-bead"></span></span>
         </section>
 
-        <section class="band extensions joint" id="extensions" aria-labelledby="ext-title">
-          <div class="band-head band-head-wide">
+        <section class="band extensions" id="extensions" aria-labelledby="ext-title" data-scroll="extensions">
+          <div class="band-copy">
             <h2 class="title" id="ext-title">Small composable core, isolated extensions</h2>
             <p class="band-lead">
-              Silo gives you the runtime and primitives to build extensions like spend budgets or package-age checks on the same guarantees. Inside its own isolated computer, an extension runs whatever code you write. To act on your other computers, Silo provides tools to read records, show alerts or panels, and take protective actions like holding, pausing or denying. None of those tools are destructive, and none can grant access.
+              Build spend budgets, package-age rules or your own checks on the same primitives. An extension runs your code in its own isolated computer and uses only the tools its manifest declares: read records, show alerts or panels, hold, pause or deny. None of them destroys state or grants access.
             </p>
           </div>
-
+          <div class="instrument ext-instrument" data-instrument="extensions" aria-hidden="true"></div>
           <p class="ext-subhead">Example extensions built upon the primitives</p>
-
-          <ul class="ext-grid" role="list" aria-label="Example extensions built upon the primitives">
-            <li class="ext-card">
-              <div class="diagram diagram-compact">
-                <svg viewBox="0 0 320 96" aria-hidden="true" focusable="false">
-                  <rect class="d-chip" x="6" y="14" width="98" height="24" rx="3" />
-                  <text class="d-mono" x="55" y="30" text-anchor="middle">your prompt</text>
-                  <rect class="d-chip d-dashed" x="6" y="54" width="98" height="24" rx="3" />
-                  <text class="d-mono d-muted" x="55" y="70" text-anchor="middle">web output</text>
-                  <path class="d-wire-hot" d="M116 58l14 16M130 58l-14 16" />
-
-                  <path class="d-wire" d="M104 26h42" />
-                  <rect class="d-box" x="146" y="12" width="104" height="72" rx="4" />
-                  <text class="d-title" x="198" y="37" text-anchor="middle">ext VM</text>
-                  <text class="d-mono d-muted" x="198" y="56" text-anchor="middle">blind to</text>
-                  <text class="d-mono d-muted" x="198" y="72" text-anchor="middle">web output</text>
-
-                  <path class="d-wire-hot" d="M250 48h14" />
-                  <rect class="d-chip d-accent-box" x="264" y="34" width="50" height="28" rx="3" />
-                  <text class="d-mono d-hot" x="289" y="52" text-anchor="middle">hold</text>
-                </svg>
-              </div>
+          <ol class="ext-grid" role="list">
+            <li class="ext-card" data-ext="0">
               <p class="ext-badge">example 01</p>
               <h3>Auto-mode, inverted</h3>
-              <p class="card-body">
-                Judges a held call from your prompt alone, blind to poisoned output.
-              </p>
+              <p class="body">Checks a held call from your prompt alone, blind to poisoned tool or web output.</p>
             </li>
-
-            <li class="ext-card">
-              <div class="diagram diagram-compact">
-                <svg viewBox="0 0 320 96" aria-hidden="true" focusable="false">
-                  <rect class="d-chip d-dashed" x="6" y="14" width="126" height="26" rx="3" />
-                  <text class="d-mono d-muted" x="69" y="31" text-anchor="middle">"only auth.ts"</text>
-                  <rect class="d-chip d-accent-box" x="6" y="54" width="126" height="26" rx="3" />
-                  <text class="d-mono d-hot" x="69" y="71" text-anchor="middle">disk · +tests.ts</text>
-
-                  <path class="d-wire" d="M132 27h18v20M132 67h18V47h18" />
-                  <rect class="d-box d-accent-box" x="168" y="22" width="146" height="52" rx="4" />
-                  <text class="d-title d-hot" x="241" y="45" text-anchor="middle">mismatch</text>
-                  <text class="d-mono d-muted" x="241" y="63" text-anchor="middle">flag silent edit</text>
-                </svg>
-              </div>
+            <li class="ext-card" data-ext="1">
               <p class="ext-badge">example 02</p>
               <h3>Claims vs. facts</h3>
-              <p class="card-body">
-                Checks an agent's claims against outside disk and wire facts to catch silent edits, weakened tests or covert sabotage.
-              </p>
+              <p class="body">Compares an agent's summary with recorded disk and wire facts, to catch faked test passes and edits left out.</p>
             </li>
-
-            <li class="ext-card">
-              <div class="diagram diagram-compact">
-                <svg viewBox="0 0 320 96" aria-hidden="true" focusable="false">
-                  <rect class="d-chip" x="6" y="34" width="98" height="28" rx="3" />
-                  <text class="d-mono" x="55" y="52" text-anchor="middle">deploy prod</text>
-                  <path class="d-boundary" d="M122 12v72" />
-                  <path class="d-wire-hot" d="M104 48h36" />
-
-                  <rect class="d-box" x="140" y="22" width="84" height="52" rx="4" />
-                  <text class="d-title" x="182" y="45" text-anchor="middle">dry run</text>
-                  <text class="d-mono d-muted" x="182" y="62" text-anchor="middle">outside</text>
-
-                  <path class="d-wire" d="M224 48h16" />
-                  <rect class="d-chip d-accent-box" x="240" y="28" width="74" height="40" rx="3" />
-                  <text class="d-mono d-hot" x="277" y="45" text-anchor="middle">approve</text>
-                  <text class="d-mono d-muted" x="277" y="60" text-anchor="middle">by you</text>
-                </svg>
-              </div>
+            <li class="ext-card" data-ext="2">
               <p class="ext-badge">example 03</p>
               <h3>Deploy guard</h3>
-              <p class="card-body">
-                Holds irreversible deploys at the edge, simulates them outside, and waits for you.
-              </p>
+              <p class="body">Holds an irreversible deploy at the boundary, dry-runs it in a disposable fork, and waits for you.</p>
             </li>
-          </ul>
+          </ol>
+          <span class="axis" aria-hidden="true"><span class="axis-bead"></span></span>
         </section>
 
-        <section class="band deeper joint" id="deeper" aria-labelledby="deeper-title">
-          <div class="closing">
-            <div class="closing-copy">
-              <h2 class="title" id="deeper-title">Built in the open</h2>
-              <p class="card-body">
-                Follow the architecture, verified guarantees and open decisions in the Workshop, or jump straight into a walkthrough.
-              </p>
-            </div>
-            <div class="closing-actions">
-              <a class="button primary small" href="/workshop">
-                <span>Open Workshop</span>
-                <svg class="go" aria-hidden="true"><use href="#go" /></svg>
-              </a>
-              <button class="button small" type="button" data-jump-video="overview">
-                <span>Product overview (2:41)</span>
-                <svg class="go" aria-hidden="true"><use href="#go" /></svg>
-              </button>
-              <button class="button small" type="button" data-jump-video="architecture">
-                <span>Technical overview (4:21)</span>
-                <svg class="go" aria-hidden="true"><use href="#go" /></svg>
-              </button>
-            </div>
+        <section class="band closing" id="deeper" aria-labelledby="deeper-title">
+          <div class="closing-copy">
+            <h2 class="title" id="deeper-title">Built in the open</h2>
+            <p class="body">The architecture map, guarantees checked in code and open decisions are public in the Workshop.</p>
           </div>
+          <a class="button primary" href="/workshop">
+            <span>Open Workshop</span>
+            <svg class="go" aria-hidden="true"><use href="#go" /></svg>
+          </a>
         </section>
 
-        <div class="notice joint">
-          <p class="notice-label"><i class="mark" aria-hidden="true"></i>in heavy development</p>
-          <p>
-            Treat Silo as a build in public for now. If you try it, expect rough edges, breaking changes, no security guarantees and no data
-            migration between versions. Don't keep anything in it that isn't backed up.
-          </p>
+        <div class="notice" role="note">
+          <p class="notice-label">in heavy development</p>
+          <p>Expect rough edges, breaking changes, no security guarantees and no data migration between versions. Don't keep anything in Silo that isn't backed up.</p>
         </div>
       </main>
-      <footer class="site-footer joint">
+      <footer class="site-footer">
         <nav aria-label="Footer navigation">
           <a href="/workshop">Workshop</a>
           <a href="https://github.com/amontlabs/silo">GitHub<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>

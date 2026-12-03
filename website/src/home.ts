@@ -5,6 +5,7 @@ import './trilogy/trilogy.css';
 import { PlaybackClock } from './trilogy/clock';
 import { TrilogyEngine, activeSubtitleAt, activeTheme } from './trilogy/engine';
 import { FILM_MODULES, FILM_ORDER, FILMS, type FilmCatalogEntry } from './trilogy/registry';
+import { mountHomeInstruments } from './instruments';
 import type { FilmId, FilmModule } from './trilogy/types';
 
 export type VideoId = FilmId;
@@ -1372,15 +1373,6 @@ export function mountStage(root: HTMLElement = document.body): StageController |
     });
   }
 
-  for (const jump of root.querySelectorAll<HTMLElement>('[data-jump-video]')) {
-    jump.addEventListener('click', () => {
-      const id = jump.dataset.jumpVideo as FilmId;
-      if (!(id in FILMS)) return;
-      stage.scrollIntoView?.({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'center' });
-      select(id, { autoplay: true });
-    });
-  }
-
   const resizeObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => updateScale()) : null;
   resizeObserver?.observe(viewport);
   window.addEventListener('resize', updateScale);
@@ -1461,4 +1453,5 @@ export function mountStage(root: HTMLElement = document.body): StageController |
 
 if (typeof document !== 'undefined' && document.querySelector('[data-video-stage]')) {
   mountStage(document.body);
+  mountHomeInstruments(document);
 }

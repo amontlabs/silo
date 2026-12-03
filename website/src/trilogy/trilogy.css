@@ -22,21 +22,21 @@
   --st-accent-border: color-mix(in srgb, var(--accent-ink) 42%, var(--line));
   --st-accent-card: linear-gradient(180deg, var(--accent-wash) 0%, var(--surface-hover) 100%);
 
-  --st-ok: #15803d;
-  --st-ok-bright: #16a34a;
+  --st-ok: var(--ok);
+  --st-ok-bright: var(--ok);
   --st-ok-wash: rgba(22, 163, 74, 0.10);
   --st-ok-wash-strong: rgba(22, 163, 74, 0.17);
   --st-ok-border: rgba(21, 128, 61, 0.36);
   --st-ok-card: linear-gradient(180deg, #f2fbf5 0%, var(--surface-hover) 100%);
 
-  --st-bad: #c53030;
+  --st-bad: var(--bad);
   --st-bad-wash: rgba(220, 38, 38, 0.09);
   --st-bad-wash-strong: rgba(220, 38, 38, 0.16);
   --st-bad-border: rgba(197, 48, 48, 0.38);
   --st-bad-card: linear-gradient(180deg, #fef3f3 0%, var(--surface-hover) 100%);
 
-  --st-violet: #6d28d9;
-  --st-violet-soft: #5b21b6;
+  --st-violet: var(--opinion);
+  --st-violet-soft: var(--opinion-ink);
   --st-violet-wash: rgba(124, 58, 237, 0.09);
   --st-violet-border: rgba(109, 40, 217, 0.34);
   --st-violet-card: linear-gradient(180deg, #f7f4fe 0%, var(--surface-hover) 100%);
@@ -101,21 +101,21 @@
   --st-accent-border: color-mix(in srgb, var(--accent) 46%, var(--line));
   --st-accent-card: linear-gradient(180deg, color-mix(in srgb, var(--accent-wash) 92%, var(--surface)) 0%, var(--surface) 100%);
 
-  --st-ok: #4ade80;
-  --st-ok-bright: #4ade80;
+  --st-ok: var(--ok);
+  --st-ok-bright: var(--ok);
   --st-ok-wash: rgba(74, 222, 128, 0.11);
   --st-ok-wash-strong: rgba(74, 222, 128, 0.18);
   --st-ok-border: rgba(74, 222, 128, 0.42);
   --st-ok-card: linear-gradient(180deg, rgba(22, 41, 32, 0.92) 0%, var(--surface) 100%);
 
-  --st-bad: #f26b6b;
+  --st-bad: var(--bad);
   --st-bad-wash: rgba(242, 107, 107, 0.12);
   --st-bad-wash-strong: rgba(242, 107, 107, 0.22);
   --st-bad-border: rgba(242, 107, 107, 0.48);
   --st-bad-card: linear-gradient(180deg, rgba(46, 24, 26, 0.92) 0%, var(--surface) 100%);
 
-  --st-violet: #c4b5fd;
-  --st-violet-soft: #e4ddff;
+  --st-violet: var(--opinion);
+  --st-violet-soft: var(--opinion-ink);
   --st-violet-wash: rgba(139, 92, 246, 0.14);
   --st-violet-border: rgba(167, 139, 250, 0.46);
   --st-violet-card: linear-gradient(180deg, rgba(35, 27, 54, 0.92) 0%, var(--surface) 100%);
@@ -264,9 +264,8 @@
 }
 
 .st-serif {
-  font-family: var(--serif);
-  font-style: italic;
-  font-weight: 400;
+  font-family: var(--sans);
+  font-weight: 500;
   color: var(--st-ink);
   letter-spacing: -0.024em;
   line-height: 1.12;

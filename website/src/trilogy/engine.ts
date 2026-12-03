@@ -73,8 +73,8 @@ const TOKEN_CSS_VAR: Record<ThemeColorToken, string> = {
 // Fallback RGB triples used only in non-CSS environments (e.g. jsdom tests).
 const FALLBACK_RGB: Record<ThemeMode, Record<ThemeColorToken, [number, number, number]>> = {
   light: {
-    accent: [255, 159, 10],
-    accentHi: [153, 87, 0],
+    accent: [13, 106, 135],
+    accentHi: [8, 89, 116],
     ok: [21, 128, 61],
     okBright: [22, 163, 74],
     bad: [197, 48, 48],
@@ -87,8 +87,8 @@ const FALLBACK_RGB: Record<ThemeMode, Record<ThemeColorToken, [number, number, n
     muted: [102, 106, 115],
   },
   dark: {
-    accent: [255, 159, 10],
-    accentHi: [232, 182, 110],
+    accent: [68, 184, 214],
+    accentHi: [136, 213, 231],
     ok: [74, 222, 128],
     okBright: [74, 222, 128],
     bad: [242, 107, 107],
@@ -173,11 +173,12 @@ const ICONS: Record<string, string> = {
 const svgIcon = (name: string, size = 20, color = 'currentColor', sw = 1.85) =>
   `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;display:block" aria-hidden="true">${ICONS[name] || ''}</svg>`;
 
+// The Collimator: two chamfered brackets around a diamond core, with real slits between them.
 const SILO_MARK = (size = 48, ids: readonly string[] = []) => `
-  <svg width="${size}" height="${size}" viewBox="21.5 21.5 85 85" fill="none" stroke-width="6.8" stroke-linecap="round" aria-hidden="true">
-    <path ${ids[0] ? `id="${ids[0]}"` : ''} d="M60.386 102.832A39 39 0 1 1 98.435 82.309" stroke="currentColor" />
-    <path ${ids[1] ? `id="${ids[1]}"` : ''} d="M88.625 72.344A26 26 0 1 1 75.804 40.834" stroke="currentColor" />
-    <path ${ids[2] ? `id="${ids[2]}"` : ''} d="M72.591 54.243A13 13 0 1 1 52.316 58.301" stroke="var(--accent)" />
+  <svg width="${size}" height="${size}" viewBox="8 8 48 48" aria-hidden="true">
+    <path ${ids[0] ? `id="${ids[0]}"` : ''} d="M18 8H29V19L16 32L29 45V56H18L8 46V18Z" fill="currentColor" />
+    <path ${ids[1] ? `id="${ids[1]}"` : ''} d="M35 8H46L56 18V46L46 56H35V45L48 32L35 19Z" fill="currentColor" />
+    <polygon ${ids[2] ? `id="${ids[2]}"` : ''} points="32,24 40,32 32,40 24,32" fill="var(--accent)" />
   </svg>`;
 
 interface BuiltScene {

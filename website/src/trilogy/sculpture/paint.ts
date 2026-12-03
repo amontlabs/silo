@@ -1,6 +1,7 @@
 import type { Flex } from './membrane';
-import { TAU, clamp, seg } from './math';
-import { MARK, MONO, SANS, css, type RGB, type SculpturePalette } from './tokens';
+import { TAU, clamp, lerp, seg } from './math';
+import { hullK, paintCollimator } from './collimator';
+import { MONO, SANS, css, type RGB, type SculpturePalette } from './tokens';
 
 /** Logical size of the stage: every coordinate in the film is in these pixels. */
 export const STAGE_W = 1920;
@@ -192,29 +193,34 @@ export class Painter {
     c.lineCap = 'butt';
   }
 
-  /** The mark drawn small and thin: the seal on a receipt. */
-  seal(x: number, y: number, r: number, color: RGB, lw: number, alpha: number) {
+  /** The mark drawn small: the seal on a receipt. Brackets in the given colour, the core in petrol. */
+  seal(x: number, y: number, r: number, color: RGB, _lw: number, alpha: number) {
     if (alpha <= 0.004) return;
-    const c = this.ctx;
-    this.stroke(color, alpha, lw);
-    c.lineCap = 'round';
-    for (let j = 0; j < 3; j++) {
-      const m = MARK[j];
-      c.beginPath();
-      c.arc(x, y, (r * (3 - j)) / 3, m.a0, m.a0 + m.span);
-      c.stroke();
-    }
-    c.lineCap = 'butt';
+    paintCollimator(this, x, y, r, color, this.pal.accent, alpha);
   }
 
   /**
    * Path of a boundary (or an arc of the mark) through its flex. A boundary at rest is a true arc:
    * thick strokes along many tiny segments crack on their inner edge.
    */
-  ring(cx: number, cy: number, R: number, start: number, sweep: number, flex: Flex | null, offK = 1) {
+  ring(cx: number, cy: number, R: number, start: number, sweep: number, flex: Flex | null, offK = 1, hull = 0) {
     const c = this.ctx;
     c.beginPath();
     const full = sweep >= TAU - 1e-4;
+    if (hull > 0.0005) {
+      // Straightening into the octagonal hull of the mark, R being its half-width.
+      const steps = Math.max(48, Math.round((sweep / TAU) * 360));
+      for (let j = 0; j <= steps; j++) {
+        const a = start + (sweep * j) / steps;
+        const r = lerp(R + (flex ? flex.at(a) * offK : 0), R * hullK(a), hull);
+        const x = cx + Math.cos(a) * r;
+        const y = cy + Math.sin(a) * r;
+        if (j) c.lineTo(x, y);
+        else c.moveTo(x, y);
+      }
+      if (full) c.closePath();
+      return;
+    }
     if (!flex || offK <= 0 || flex.max() * offK < 0.05) {
       c.arc(cx, cy, Math.max(0.01, R), start, start + sweep);
       if (full) c.closePath();
