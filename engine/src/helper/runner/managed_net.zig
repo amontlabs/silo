@@ -21,6 +21,7 @@ const io = @import("io");
 const daemon = @import("helper_daemon");
 const boundary = @import("boundary");
 const adapters = @import("helper_adapters");
+const signin_mod = @import("managed_signin.zig");
 
 const c = std.c;
 const sys = io.sys;
@@ -397,6 +398,29 @@ pub const CaServer = struct {
         s.wake.deinit();
     }
 
+    /// Sends the whole text on `fd`, which does not wait. A reader that does not take it in
+    /// `ca_send_timeout_ms` in all is dropped, and a stop ends the send: no reader holds the next
+    /// one, nor the stop, longer.
+    fn sendOne(s: *CaServer, fd: Fd) bool {
+        const began = sys.tryAwakeNs() catch |err| switch (err) {
+            error.ClockFailed => return false,
+        };
+        const until = began + @as(u64, ca_send_timeout_ms) * std.time.ns_per_ms;
+        var done: usize = 0;
+        while (done < s.pem.len) {
+            const n = io.socket.sendSome(fd, s.pem[done..]) catch |err| switch (err) {
+                error.SendFailed => return false,
+            };
+            done += n;
+            if (done == s.pem.len) break;
+            switch (signin_mod.waitReady(fd, io.socket.poll_out, &s.wake, &s.stopping, until)) {
+                .ready => {},
+                .stopping, .timed_out => return false,
+            }
+        }
+        return true;
+    }
+
     fn loop(s: *CaServer) void {
         var fds = [_]io.socket.PollFd{
             .{ .fd = s.listener.fd, .events = io.socket.poll_in, .revents = 0 },
@@ -417,14 +441,7 @@ pub const CaServer = struct {
                 };
                 const fd = next orelse break;
                 defer sys.close(fd);
-                // A reader that does not take the text in time is dropped: the next one waits
-                // no longer than this. The timeout holds only on a socket that waits.
-                if (!daemon.control.blocking(fd)) continue;
-                io.socket.setTimeouts(fd, ca_send_timeout_ms);
-                io.socket.sendAll(fd, s.pem) catch |err| switch (err) {
-                    error.SendFailed => continue,
-                };
-                s.served += 1;
+                if (s.sendOne(fd)) s.served += 1;
             }
         }
     }

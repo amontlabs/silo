@@ -170,12 +170,17 @@ pub const Numbered = struct {
     ended: bool = false,
     /// When the last frame of this source was sent.
     last_frame_ns: u64 = 0,
+    /// The ordinary lines kept, and their bytes.
+    ordinary_len: usize = 0,
+    ordinary_bytes: u64 = 0,
     /// Lines given numbers, and those dropped for want of room.
     numbered: u64 = 0,
     dropped: u64 = 0,
 
-    pub const Entry = struct { n: u64, off: u64, len: u32 };
-    /// Whether a line may take the room kept: `ordinary` lines leave a quarter of the ring free.
+    pub const Entry = struct { n: u64, off: u64, len: u32, class: Class };
+    /// Whether a line may take the room kept: `ordinary` lines never take more than three
+    /// quarters of the ring, so a flood of them leaves a quarter for the `kept` ones; a `kept`
+    /// line takes any room free, and an ordinary one any room free within its three quarters.
     pub const Class = enum { ordinary, kept };
 
     pub fn init(gpa: std.mem.Allocator, bytes_max: usize, entries_max: usize) error{OutOfMemory}!Numbered {
@@ -201,19 +206,22 @@ pub const Numbered = struct {
         const n = self.next_n;
         self.next_n += 1;
         self.numbered += 1;
-        const reserve_entries: usize, const reserve_bytes: u64 = switch (class) {
-            .ordinary => .{ self.entries.len / 4, self.bytes.len / 4 },
-            .kept => .{ 0, 0 },
-        };
-        if (kind.len == 0 or kind.len > 64 or 1 + kind.len + fields.len > line_max or self.len + reserve_entries >= self.entries.len) {
+        if (kind.len == 0 or kind.len > 64 or 1 + kind.len + fields.len > line_max or self.len == self.entries.len) {
             self.dropped += 1;
             return;
         }
         const len = 1 + kind.len + fields.len;
         const cap: u64 = self.bytes.len;
+        switch (class) {
+            .ordinary => if (self.ordinary_len >= self.entries.len - self.entries.len / 4 or self.ordinary_bytes + len > cap - cap / 4) {
+                self.dropped += 1;
+                return;
+            },
+            .kept => {},
+        }
         const pos = self.byte_hi % cap;
         const pad: u64 = if (pos + len > cap) cap - pos else 0;
-        if (self.byte_hi + pad + len - self.byte_lo + reserve_bytes > cap) {
+        if (self.byte_hi + pad + len - self.byte_lo > cap) {
             self.dropped += 1;
             return;
         }
@@ -222,9 +230,16 @@ pub const Numbered = struct {
         dst[0] = @intCast(kind.len);
         @memcpy(dst[1..][0..kind.len], kind);
         @memcpy(dst[1 + kind.len ..], fields);
-        self.entries[(self.head + self.len) % self.entries.len] = .{ .n = n, .off = off, .len = @intCast(len) };
+        self.entries[(self.head + self.len) % self.entries.len] = .{ .n = n, .off = off, .len = @intCast(len), .class = class };
         self.len += 1;
         self.byte_hi = off + len;
+        switch (class) {
+            .ordinary => {
+                self.ordinary_len += 1;
+                self.ordinary_bytes += len;
+            },
+            .kept => {},
+        }
     }
 
     /// `k` numbers taken by lines the source could not give: the recorder writes them as a gap.
@@ -247,6 +262,13 @@ pub const Numbered = struct {
         while (self.len > 0 and self.at(0).n <= upto) {
             const e = self.at(0);
             std.crypto.secureZero(u8, self.bytes[@intCast(e.off % self.bytes.len)..][0..e.len]);
+            switch (e.class) {
+                .ordinary => {
+                    self.ordinary_len -= 1;
+                    self.ordinary_bytes -= e.len;
+                },
+                .kept => {},
+            }
             self.head = (self.head + 1) % self.entries.len;
             self.len -= 1;
         }
@@ -1408,4 +1430,26 @@ test "a flood of the kernel's file reports never crowds out a process's life, an
     try testing.expectEqual(@as(usize, 256), bnd.entries.len);
     try testing.expect(bnd.dropped > 0);
     try testing.expectEqual(@as(u64, 401), bnd.at(bnd.len - 1).n);
+}
+
+test "kept lines never waste room an ordinary line could take, and ordinary lines never take the kept quarter" {
+    var n = try Numbered.init(testing.allocator, 1024, 8);
+    defer n.deinit(testing.allocator);
+    for (0..6) |_| n.putAs("process", "{}", .kept);
+    // Two slots free: both taken by ordinary lines.
+    n.put("file", "{}");
+    n.put("file", "{}");
+    try testing.expectEqual(@as(usize, 8), n.len);
+    try testing.expectEqual(@as(u64, 0), n.dropped);
+    try testing.expectEqual(@as(usize, 2), n.ordinary_len);
+    // Acknowledged, the ordinary lines' room is theirs again; never past six of the eight.
+    n.forget(8);
+    try testing.expectEqual(@as(usize, 0), n.ordinary_len);
+    try testing.expectEqual(@as(u64, 0), n.ordinary_bytes);
+    for (0..8) |_| n.put("file", "{}");
+    try testing.expectEqual(@as(usize, 6), n.len);
+    try testing.expectEqual(@as(u64, 2), n.dropped);
+    n.putAs("process", "{}", .kept);
+    n.putAs("process", "{}", .kept);
+    try testing.expectEqual(@as(usize, 8), n.len);
 }

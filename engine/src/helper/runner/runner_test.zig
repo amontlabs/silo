@@ -1465,3 +1465,42 @@ test "the authority's text reaches a reader that waits before it reads" {
     try testing.expectEqualStrings(pem, got[0..n]);
     try run.stop();
 }
+
+test "a sender that never finishes its frame is cut at the frame's time in all, and never holds up the links' stop" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    var b: sys.PathBuf = undefined;
+    const links = try sys.pathZ(&b, "{s}/signin.sock", .{w.dir()});
+    // A byte, then another before each read's time would run out: cut once the frame's time
+    // in all has passed.
+    {
+        const fd = try io.socket.connect(links);
+        defer sys.close(fd);
+        io.socket.setTimeouts(fd, 5000);
+        const start = try sys.tryAwakeNs();
+        try io.socket.sendAll(fd, "S");
+        sys.sleepMs(1500);
+        io.socket.sendAll(fd, "I") catch |err| switch (err) {
+            error.SendFailed => {},
+        };
+        var one: [1]u8 = undefined;
+        try testing.expectEqual(@as(usize, 0), try io.socket.recvFull(fd, &one));
+        const took = (try sys.tryAwakeNs()) - start;
+        try testing.expect(took < 3 * std.time.ns_per_s);
+        try testing.expectEqual(@as(u64, 1), run.r.links.timed_out);
+    }
+    // A byte and nothing more: the links stop at once all the same.
+    const fd = try io.socket.connect(links);
+    defer sys.close(fd);
+    try io.socket.sendAll(fd, "S");
+    sys.sleepMs(50);
+    const start = try sys.tryAwakeNs();
+    run.r.links.stop();
+    run.r.links_running = false;
+    try testing.expect((try sys.tryAwakeNs()) - start < 250 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(u64, 0), run.r.links.sent);
+    try run.stop();
+}

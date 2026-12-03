@@ -49,6 +49,8 @@ pub const Links = struct {
     thread: ?std.Thread = null,
     /// Frames that did not read as a link a Mac opens.
     refused: u64 = 0,
+    /// Senders that did not finish their frame in `frame_timeout_ms`.
+    timed_out: u64 = 0,
     sent: u64 = 0,
 
     pub fn start(l: *Links) error{ NoWake, ThreadFailed }!void {
@@ -88,22 +90,21 @@ pub const Links = struct {
                 };
                 const fd = next orelse break;
                 defer sys.close(fd);
-                // The frame is waited for, up to its timeout: a sender that has not written yet
-                // is not taken for one with nothing to send.
-                if (!control.blocking(fd)) {
-                    l.refused += 1;
-                    continue;
-                }
                 l.readOne(fd);
             }
         }
     }
 
-    /// Reads one frame from `fd`, and sends its link to the monitors when it reads.
+    /// Reads one frame from `fd`, and sends its link to the monitors when it reads. The frame has
+    /// `frame_timeout_ms` in all, however its bytes are spread, and a stop ends the wait for it:
+    /// a sender that writes a byte at a time never holds the links, nor their stop.
     fn readOne(l: *Links, fd: Fd) void {
         var buf: [signin.browser.frame_max]u8 = undefined;
         defer std.crypto.secureZero(u8, &buf);
-        io.socket.setTimeouts(fd, frame_timeout_ms);
+        const began = sys.tryAwakeNs() catch |err| switch (err) {
+            error.ClockFailed => return,
+        };
+        const until = began + @as(u64, frame_timeout_ms) * std.time.ns_per_ms;
         var got: usize = 0;
         while (got < buf.len) {
             if (signin.browser.decode(buf[0..got])) |d| {
@@ -117,8 +118,17 @@ pub const Links = struct {
                     return;
                 },
             }
+            switch (waitReady(fd, io.socket.poll_in, &l.wake, &l.stopping, until)) {
+                .ready => {},
+                .stopping => return,
+                .timed_out => {
+                    l.timed_out += 1;
+                    return;
+                },
+            }
+            // The socket the listener gave does not wait: what is there is read.
             const n = io.socket.recvSome(fd, buf[got..]) catch return;
-            const more = n orelse return;
+            const more = n orelse continue;
             if (more == 0) break;
             got += more;
         }
@@ -130,6 +140,31 @@ pub const Links = struct {
         }
     }
 };
+
+pub const Waited = enum { ready, stopping, timed_out };
+
+/// Waits until `fd` is ready for `events`, `stopping` is set (its `wake` signalled), or the
+/// awake time reaches `until_ns`. A clock or a wait that fails is a time run out.
+pub fn waitReady(fd: Fd, events: i16, wake: *sys.Wake, stopping: *const std.atomic.Value(bool), until_ns: u64) Waited {
+    while (true) {
+        if (stopping.load(.acquire)) return .stopping;
+        const now = sys.tryAwakeNs() catch |err| switch (err) {
+            error.ClockFailed => return .timed_out,
+        };
+        if (now >= until_ns) return .timed_out;
+        const ms: i32 = @intCast(@min((until_ns - now) / std.time.ns_per_ms + 1, 1000));
+        var fds = [_]io.socket.PollFd{
+            .{ .fd = fd, .events = events, .revents = 0 },
+            .{ .fd = wake.read_fd, .events = io.socket.poll_in, .revents = 0 },
+        };
+        _ = io.socket.pollMany(&fds, ms) catch |err| switch (err) {
+            error.PollFailed => return .timed_out,
+        };
+        // The wake is drained here; `stopping`, set before it was signalled, says why.
+        if (fds[1].revents != 0) wake.drain();
+        if (fds[0].revents != 0) return .ready;
+    }
+}
 
 /// One callback port, served on its own thread.
 pub const Port = struct {

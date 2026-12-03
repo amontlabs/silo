@@ -1558,7 +1558,8 @@ pub const Engine = struct {
             .refused => |code| return self.refuse(code),
             .ok => |pieces| pieces,
         };
-        var fold: DiffFolder = .{ .gpa = arena };
+        var fold: DiffFolder = .{ .gpa = arena, .sizes_gpa = self.gpa };
+        defer fold.deinit();
         for ([_]struct { []const Piece, bool }{ .{ before_pieces, false }, .{ span_pieces, true } }) |part| {
             var src: PieceSource = .{ .engine = self, .pieces = part[0] };
             defer src.deinit();
@@ -2362,24 +2363,41 @@ const PathFold = struct {
 /// last the facts before the span gave the path; a rename is its old path gone and its new one
 /// made. Each path is copied in: the line it came from is let go once folded.
 const DiffFolder = struct {
+    /// What the rows are made in: the request's arena.
     gpa: std.mem.Allocator,
+    /// What `sizes` and its paths are made in, each path freed when it goes: a path made and
+    /// removed again and again before the span holds memory only while it is there.
+    sizes_gpa: std.mem.Allocator,
     sizes: std.StringHashMapUnmanaged(u64) = .empty,
     folds: std.StringArrayHashMapUnmanaged(PathFold) = .empty,
+
+    fn deinit(f: *DiffFolder) void {
+        var it = f.sizes.keyIterator();
+        while (it.next()) |k| f.sizes_gpa.free(k.*);
+        f.sizes.deinit(f.sizes_gpa);
+    }
+
+    fn forgetSize(f: *DiffFolder, path: []const u8) void {
+        if (f.sizes.fetchRemove(path)) |kv| f.sizes_gpa.free(kv.key);
+    }
 
     /// A fact up to the span's first checkpoint.
     fn before(f: *DiffFolder, l: *const receipts.Line) error{OutOfMemory}!void {
         const path = receipts.strField(l.object, "path") orelse return;
         const op = receipts.strField(l.object, "op") orelse return;
-        if (std.mem.eql(u8, op, "rename")) if (receipts.strField(l.object, "old_path")) |old| {
-            _ = f.sizes.remove(old);
-        };
+        if (std.mem.eql(u8, op, "rename")) if (receipts.strField(l.object, "old_path")) |old| f.forgetSize(old);
         if (std.mem.eql(u8, op, "unlink")) {
-            _ = f.sizes.remove(path);
+            f.forgetSize(path);
             return;
         }
         const size = receipts.intField(l.object, "size") orelse return;
-        const g = try f.sizes.getOrPut(f.gpa, path);
-        if (!g.found_existing) g.key_ptr.* = try f.gpa.dupe(u8, path);
+        const g = try f.sizes.getOrPut(f.sizes_gpa, path);
+        if (!g.found_existing) {
+            g.key_ptr.* = f.sizes_gpa.dupe(u8, path) catch |err| {
+                f.sizes.removeByPtr(g.key_ptr);
+                return err;
+            };
+        }
         g.value_ptr.* = size;
     }
 
@@ -4418,4 +4436,26 @@ test "with a secret whose value the vault does not hold, the hosts seen and the 
             else => return error.TestUnexpectedResult,
         }
     }
+}
+
+test "the sizes a diff keeps before its span hold only the paths there: a path made and removed again and again holds nothing" {
+    var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var fold: DiffFolder = .{ .gpa = arena.allocator(), .sizes_gpa = counting.allocator() };
+    defer fold.deinit();
+    const made = try receipts.parseLines(arena.allocator(),
+        \\{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"create","path":"/work/a-rather-long-name-for-a-temporary-file.tmp","size":3}
+        \\{"v":1,"seq":2,"prev":"00","time":"2026-11-28T10:00:01.000000000Z","computer":"c1","source":{"outside":"disk_tap"},"is":"fact","kind":"file_change","op":"unlink","path":"/work/a-rather-long-name-for-a-temporary-file.tmp","size":0}
+        \\
+    );
+    try fold.before(&made[0]);
+    try fold.before(&made[1]);
+    const after_one = counting.allocated_bytes - counting.freed_bytes;
+    for (0..1000) |_| {
+        try fold.before(&made[0]);
+        try fold.before(&made[1]);
+    }
+    try std.testing.expectEqual(@as(u32, 0), fold.sizes.count());
+    try std.testing.expectEqual(after_one, counting.allocated_bytes - counting.freed_bytes);
 }
