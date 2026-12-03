@@ -311,6 +311,10 @@ pub const Policies = struct {
             return err;
         };
         const before = self.current;
+        // The apply holds `before` until it has wiped what `next` detached: a publish lets go
+        // of an older policy no connection holds, and with no connection open that is `before`.
+        before.acquire();
+        defer before.release();
         self.current = next;
         // Connections cut by `next` may still write lines while they end: searched with the
         // values they hold.
@@ -2589,6 +2593,23 @@ test "a secret attached after the boundary started is swapped on the connections
     const new = try after.once(request_k, &hb, &pb);
     try testing.expect(std.mem.find(u8, new.host, "x-api-key: VAL-k-0123456789abcdef") != null);
     try testing.expect(std.mem.find(u8, try h.lines(), "VAL-k") == null);
+}
+
+test "a policy applied while no connection holds the one before frees it once, after wiping what it detached" {
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"limited","read":["api.example.com"],"roots":"r","secrets":[
+    ++ secret_k ++ "]}", null);
+    defer h.destroy();
+    // No connection is open: only the policies hold the one in force.
+    try testing.expectEqual(@as(usize, 0), h.shared.policies.registry.counts().live);
+    try h.apply(
+        \\{"computer":"c1","epoch":2,"mode":"limited","read":["api.example.com"],"roots":"r"}
+    , 2000);
+    try h.apply(
+        \\{"computer":"c1","epoch":3,"mode":"closed","roots":"r"}
+    , 2000);
+    try testing.expectEqual(@as(usize, 0), h.shared.policies.lingering.items.len);
+    try testing.expectEqual(@as(u64, 3), h.shared.policies.current.cfg.epoch);
 }
 
 const model_secret =

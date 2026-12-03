@@ -195,6 +195,9 @@ pub const Handler = struct {
     /// The write end of the engine's lifeline, which the session sends and then closes, so the
     /// helper holds no copy of it; null refuses, as does a helper with no such function.
     lifeline_fn: ?*const fn (ctx: *anyopaque) ?Fd = null,
+    /// Told of each command once its reply is sent, `connect` and `lifeline` aside: what comes
+    /// after a reply, such as an event to a connection that sent `ping`, comes after it.
+    replied_fn: ?*const fn (ctx: *anyopaque, cmd: *const Command) void = null,
 };
 
 /// How a connection ended.
@@ -220,6 +223,9 @@ pub const Session = struct {
     len: usize = 0,
     scratch: Scratch align(json.scratch_align) = undefined,
     out: [frame_max]u8 = undefined,
+    /// Held across each write to the connection, when another thread writes to it too, as a
+    /// helper's events do: no line of one is ever cut by a line of the other.
+    write_lock: ?*sys.Mutex = null,
 
     /// Serves `fd` until it ends; the caller closes `fd`. Its peer must be `uid`; each read or
     /// write waits at most `timeout_ms`.
@@ -259,7 +265,7 @@ pub const Session = struct {
                 .ok => "ok\n",
                 else => "error\n",
             };
-            socket.sendAll(fd, text) catch return .failed;
+            s.send(fd, text) catch return .failed;
             return .stop;
         }
         const cmd = json.parse(Command, line, &s.scratch) catch {
@@ -274,9 +280,9 @@ pub const Session = struct {
             .connect => |k| {
                 if (h.connect_fn(h.ctx, k.port)) |conn| {
                     defer sys.close(conn);
-                    sendFd(fd, conn) catch return .failed;
+                    s.sendDescriptor(fd, conn) catch return .failed;
                 } else {
-                    socket.sendAll(fd, "x") catch return .failed;
+                    s.send(fd, "x") catch return .failed;
                 }
                 return .connected;
             },
@@ -284,9 +290,9 @@ pub const Session = struct {
                 const given = if (h.lifeline_fn) |f| f(h.ctx) else null;
                 if (given) |write_end| {
                     defer sys.close(write_end);
-                    sendFd(fd, write_end) catch return .failed;
+                    s.sendDescriptor(fd, write_end) catch return .failed;
                 } else {
-                    socket.sendAll(fd, "x") catch return .failed;
+                    s.send(fd, "x") catch return .failed;
                 }
                 return .connected;
             },
@@ -294,6 +300,7 @@ pub const Session = struct {
         }
         const r = h.command_fn(h.ctx, &cmd);
         s.reply(fd, r) catch return .failed;
+        if (h.replied_fn) |f| f(h.ctx, &cmd);
         return switch (cmd) {
             .stop => .stop,
             else => null,
@@ -303,7 +310,20 @@ pub const Session = struct {
     /// Sends `r` as one line: a reply, or an event the helper sends unasked.
     pub fn reply(s: *Session, fd: Fd, r: Reply) error{ SendFailed, TooLong }!void {
         const line = json.writeLine(&s.out, r) catch return error.TooLong;
-        socket.sendAll(fd, line) catch return error.SendFailed;
+        try s.send(fd, line);
+    }
+
+    /// Writes `bytes` whole, under the session's write lock when it has one.
+    fn send(s: *Session, fd: Fd, bytes: []const u8) error{SendFailed}!void {
+        if (s.write_lock) |m| m.lock();
+        defer if (s.write_lock) |m| m.unlock();
+        return socket.sendAll(fd, bytes);
+    }
+
+    fn sendDescriptor(s: *Session, fd: Fd, given: Fd) error{SendFailed}!void {
+        if (s.write_lock) |m| m.lock();
+        defer if (s.write_lock) |m| m.unlock();
+        return sendFd(fd, given);
     }
 
     /// Drops the frame of `n` bytes at the start of the buffer, and wipes what it held.
@@ -1469,4 +1489,59 @@ test "of starters racing over a stale socket, exactly one wins and its socket st
         const fd = try socket.connect(d.path());
         sys.close(fd);
     }
+}
+
+/// A handler that counts what it was told was replied to.
+const Replied = struct {
+    told: std.atomic.Value(u32) = .init(0),
+    pings: std.atomic.Value(u32) = .init(0),
+
+    fn command(_: *anyopaque, _: *const Command) Reply {
+        return .ok;
+    }
+    fn connect(_: *anyopaque, _: u16) ?Fd {
+        return null;
+    }
+    fn replied(ctx: *anyopaque, cmd: *const Command) void {
+        const r: *Replied = @ptrCast(@alignCast(ctx));
+        _ = r.told.fetchAdd(1, .acq_rel);
+        switch (cmd.*) {
+            .ping => _ = r.pings.fetchAdd(1, .acq_rel),
+            else => {},
+        }
+    }
+};
+
+var lock_session: Session = .{};
+
+test "a session's writes wait for its write lock, and each reply is told once it is sent" {
+    var p = try Pair.make();
+    defer p.close();
+    var lock: sys.Mutex = .{};
+    var rep: Replied = .{};
+    lock_session = .{ .write_lock = &lock };
+    const S = struct {
+        fn run(fd: Fd, r: *Replied, end: *End) void {
+            end.* = lock_session.serve(fd, sys.geteuid(), 5000, .{ .ctx = r, .command_fn = Replied.command, .connect_fn = Replied.connect, .replied_fn = Replied.replied });
+        }
+    };
+    var end: End = .failed;
+    lock.lock();
+    const t = try std.Thread.spawn(.{}, S.run, .{ p.fds[1], &rep, &end });
+    socket.setTimeouts(p.fds[0], 5000);
+    try socket.sendAll(p.fds[0], "{\"ping\":{}}\n");
+    // Another writer holds the connection: the reply waits, and nothing is told replied.
+    try testing.expect(!(try socket.pollReadable(p.fds[0], 100)));
+    try testing.expectEqual(@as(u32, 0), rep.told.load(.acquire));
+    lock.unlock();
+    var buf: [64]u8 = undefined;
+    const n = try socket.recvFull(p.fds[0], buf[0.."{\"ok\":{}}\n".len]);
+    try testing.expectEqualStrings("{\"ok\":{}}\n", buf[0..n]);
+    // A connect is answered with a descriptor or a byte, never a reply.
+    try socket.sendAll(p.fds[0], "{\"connect\":{\"port\":22}}\n");
+    try testing.expectError(error.Refused, recvFd(p.fds[0]));
+    t.join();
+    try testing.expectEqual(End.connected, end);
+    try testing.expectEqual(@as(u32, 1), rep.told.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), rep.pings.load(.acquire));
 }
