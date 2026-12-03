@@ -406,7 +406,6 @@ test "gvproxy's arguments follow the policy, and its kill spares a pid given to 
     const b = argvFor(&limited, "/gv", "/h.sock", &argv);
     try testing.expectEqualStrings("-sealed", std.mem.span(b[1].?));
     try testing.expectEqualStrings("-dns-upstream", std.mem.span(b[6].?));
-
 }
 
 test "a restart of gvproxy brings the helper's policy and connections up to the lease first" {
