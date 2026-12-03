@@ -53,9 +53,10 @@ enum HostileWire {
         header(kind: kind, size: UInt32(body.count), crc: crc32c(body), session: session, number: number) + body
     }
 
-    /// `Welcome`: version, history (u128), last event (u64).
+    /// `Welcome`: version, history (u128), last event (u64), and the 32-byte nonce every later
+    /// message of the connection echoes.
     static func welcomeBody(history: UInt64 = 0xA11CE, lastEvent: UInt64 = 0) -> [UInt8] {
-        le(UInt16(2)) + le(history) + le(UInt64(0x5EED)) + le(lastEvent)
+        le(UInt16(2)) + le(history) + le(UInt64(0x5EED)) + le(lastEvent) + [UInt8](repeating: 0x5A, count: 32)
     }
 
     /// `StateChunk`: history, event number, index, count, then the chunk's text (u16 length).
