@@ -4,6 +4,8 @@
 
 Silo runs your usual agents and tools in isolated macOS and Linux computers, sitting outside their reach as a composable base.
 
+https://github.com/user-attachments/assets/332f1f31-4163-4016-a3d4-4aacdaf499d6
+
 [Website](https://silo.amontlabs.com) · [Workshop](https://silo.amontlabs.com/workshop) · [Product overview (2:41)](https://silo.amontlabs.com/?watch=overview) · [Technical overview (4:21)](https://silo.amontlabs.com/?watch=architecture)
 
 ## Why Silo exists
@@ -44,6 +46,8 @@ Silo is open source and runs locally with no account gate. It uses standard disk
 
 ## Architecture and verification
 
+https://github.com/user-attachments/assets/418f7b13-f3b1-4def-bb93-238fc55a29d6
+
 Assume prompt injection or a hostile install script gets root inside a computer. Reading `.env` returns a placeholder instead of your key. Probing your host or local network is refused. A deploy call holds at the boundary while other work keeps going. If it wipes the project folder, you rewind to a checkpoint.
 
 Three separate processes enforce that boundary:
@@ -70,7 +74,7 @@ Verification is built alongside the code:
 | [`app/`](app/README.md) | Native Swift Mac app (`Silo.app`), tracing, and UI test scripts |
 | [`vm/`](vm/README.md) | Arm64 Linux 6.12 kernel config and patches, patched `libkrun`, patched `gvproxy`, and base image scripts |
 | [`plan/`](plan/README.md) | Public design of Silo, including the [product thesis](plan/PRODUCT.md), vocabulary, principles, properties, architectural decisions, and feature roadmap |
-| [`website/`](website/README.md) | Public site at [silo.amontlabs.com](https://silo.amontlabs.com), the two interactive walkthroughs, and [the Workshop](https://silo.amontlabs.com/workshop) |
+| [`website/`](website/README.md) | Public site at [silo.amontlabs.com](https://silo.amontlabs.com), the narrated walkthroughs, and [the Workshop](https://silo.amontlabs.com/workshop) |
 | [`tools/`](tools/) | The `plan` CLI, Workshop GitHub tooling, TLC wrapper, and repository checks |
 | [`research/`](research/README.md) | Dated engineering reports, audits, and prototypes cited by the plan |
 
