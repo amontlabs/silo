@@ -1157,7 +1157,7 @@ pub const Engine = struct {
                 .list => {
                     self.reply.* = .{ .read = .{ .computers_list = .{ .rows = .{} } } };
                     const rows = &self.reply.read.computers_list.rows;
-                    for (st.computers.constSlice()) |*row| rows.append(summaryOf(row)) catch |err| switch (err) {
+                    for (st.computers.constSlice()) |*row| rows.append(summaryOf(row, self.opts.driver)) catch |err| switch (err) {
                         // The table holds as many computers as the list.
                         error.Full => break,
                     };
@@ -1165,23 +1165,19 @@ pub const Engine = struct {
                 },
                 .get => |r| {
                     const i = indexOf(&st.computers, r.computer) orelse return self.refuse(.unknown_computer);
-                    self.reply.* = .{ .read = .{ .computers_get = summaryOf(&st.computers.items[i]) } };
+                    self.reply.* = .{ .read = .{ .computers_get = summaryOf(&st.computers.items[i], self.opts.driver) } };
                     return .reply;
                 },
                 .ssh_info => |r| {
-                    if (indexOf(&st.computers, r.computer) == null) return self.refuse(.unknown_computer);
-                    // The helper that runs the computer and its SSH lands with a later feature.
-                    return self.refuse(.not_supported_in_mvp);
+                    const i = indexOf(&st.computers, r.computer) orelse return self.refuse(.unknown_computer);
+                    // A driver with no SSH, or a computer whose name is no alias ssh takes.
+                    const info = sshInfoOf(&st.computers.items[i], self.opts.driver) orelse return self.refuse(.not_supported_in_mvp);
+                    self.reply.* = .{ .read = .{ .computers_ssh_info = info } };
+                    return .reply;
                 },
             },
             .network => |n| switch (n) {
-                .list_hosts => |r| {
-                    const i = indexOf(&st.computers, r.computer) orelse return self.refuse(.unknown_computer);
-                    // Hosts seen and denied are the network boundary's, which lands with a later
-                    // feature: until then a computer reaches no host, and none is seen or denied.
-                    self.reply.* = .{ .read = .{ .network_list_hosts = .{ .allowed = st.computers.items[i].hosts, .seen = .{}, .denied = .{} } } };
-                    return .reply;
-                },
+                .list_hosts => |r| return self.listHosts(r.computer),
             },
             .secrets => |s| switch (s) {
                 .list => |q| {
@@ -1215,8 +1211,10 @@ pub const Engine = struct {
                     for ([_]api.CheckpointId{ d.from, d.to }) |id| {
                         if (core.ids.raw(id) == 0 or core.ids.raw(id) >= next) return self.refuse(.unknown_checkpoint);
                     }
-                    // Diffs come from the checkpoint driver, which lands with a later feature.
-                    return self.refuse(.not_supported_in_mvp);
+                    // Without the disk tap's file changes in the record, there is nothing to
+                    // compare checkpoints by.
+                    if (!self.opts.driver.supports_diff) return self.refuse(.not_supported_in_mvp);
+                    return self.checkpointDiff(&d);
                 },
             },
             .links => |l| switch (l) {
@@ -1494,6 +1492,89 @@ pub const Engine = struct {
                     // before it, which is its parent unless the computer went back since.
                     .not_written => if (i == 0) null else @fromBackingInt(taken[i - 1].checkpoint),
                 },
+            }) catch |err| switch (err) {
+                error.Full => break,
+            };
+        }
+        return .reply;
+    }
+
+    /// The hosts a computer may reach, and those its record shows it reached and was refused.
+    fn listHosts(self: *Engine, computer: api.ComputerId) error{OutOfMemory}!Answered {
+        const st = self.rt.store.state;
+        const i = indexOf(&st.computers, computer) orelse return self.refuse(.unknown_computer);
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const p = switch (try self.indexed(arena.allocator(), computer)) {
+            .refused => |code| return self.refuse(code),
+            .ok => |p| p,
+        };
+        self.reply.* = .{ .read = .{ .network_list_hosts = .{ .allowed = st.computers.items[i].hosts, .seen = .{}, .denied = .{} } } };
+        const out = &self.reply.read.network_list_hosts;
+        for ([_]struct { *const receipt_index.Hosts, *api.List(api.Host, 64) }{ .{ &p.index.seen, &out.seen }, .{ &p.index.denied, &out.denied } }) |pair| {
+            for (pair[0].items.items) |host| {
+                // A host recorded before a secret whose value it holds was added: refused, as a
+                // page of the record that holds it is.
+                if (vaultHolds(&self.rt.vault, host)) return self.refuse(.not_allowed);
+                // A name the boundary saw that is no host the API names is left out.
+                const h = api.Host.init(host) catch continue;
+                pair[1].append(h) catch |err| switch (err) {
+                    error.Full => break,
+                };
+            }
+        }
+        return .reply;
+    }
+
+    /// The files that changed from checkpoint `d.from` to `d.to`, as the disk tap's
+    /// `file_change` facts between them say, a page from row `d.after` on. The engine reads no
+    /// disk: it folds the facts of the record.
+    fn checkpointDiff(self: *Engine, d: *const api.Diff) error{OutOfMemory}!Answered {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var loaded: Loaded = .{};
+        defer loaded.deinit(self.gpa);
+        const p = switch (try self.indexed(arena, d.computer)) {
+            .refused => |code| return self.refuse(code),
+            .ok => |p| p,
+        };
+        const taken = p.taken();
+        const from = taken[p.index.takenOf(@backingInt(d.from)) orelse return self.refuse(.unknown_checkpoint)];
+        const to = taken[p.index.takenOf(@backingInt(d.to)) orelse return self.refuse(.unknown_checkpoint)];
+        const span_pieces = switch (try self.causalPieces(arena, &p, from, to)) {
+            .refused => |code| return self.refuse(code),
+            .ok => |pieces| pieces,
+        };
+        const span = switch (try self.linesOf(arena, &loaded, span_pieces)) {
+            .refused => |code| return self.refuse(code),
+            .ok => |lines| lines,
+        };
+        const before_pieces = switch (try self.causalPieces(arena, &p, null, from)) {
+            .refused => |code| return self.refuse(code),
+            .ok => |pieces| pieces,
+        };
+        const before = switch (try self.linesOf(arena, &loaded, before_pieces)) {
+            .refused => |code| return self.refuse(code),
+            .ok => |lines| lines,
+        };
+        if (self.linesLeak(span)) return self.refuse(.not_allowed);
+        const rows = try diffRows(arena, before, span);
+        self.reply.* = .{ .read = .{ .checkpoints_diff = .{ .rows = .{}, .next = null } } };
+        const out = &self.reply.read.checkpoints_diff;
+        const first: usize = if (d.after) |a| @as(usize, a) else 0;
+        var at = first;
+        while (at < rows.len) : (at += 1) {
+            if (out.rows.isFull()) {
+                out.next = std.math.cast(u32, at) orelse return self.refuse(.invalid_input);
+                break;
+            }
+            const row = rows[at];
+            out.rows.append(.{
+                .path = api.Path.init(row.path) catch continue,
+                .kind = row.kind,
+                .size_before = row.size_before,
+                .size_after = row.size_after,
             }) catch |err| switch (err) {
                 error.Full => break,
             };
@@ -2223,19 +2304,121 @@ fn removeStaging(ops: *const sys.Sys, dir: [:0]const u8) void {
 
 const chunk_size = @FieldType(api.StateChunk, "bytes").capacity;
 
-fn summaryOf(row: *const api.ComputerRow) api.ComputerSummary {
+fn summaryOf(row: *const api.ComputerRow, driver: drivers.Driver) api.ComputerSummary {
     return .{
         .id = row.id,
         .name = row.name,
         .state = row.state,
         .network_mode = row.network_mode,
-        // SSH lands with the helper: until then a computer has no alias.
-        .ssh_alias = .{},
+        // A driver with no SSH gives no alias.
+        .ssh_alias = if (sshInfoOf(row, driver)) |info| info.ssh_alias else .{},
         .last_checkpoint = row.last_checkpoint,
         .parent_computer = row.parent_computer,
         .parent_checkpoint = row.parent_checkpoint,
         .op = row.op,
     };
+}
+
+/// How a Mac reaches the computer of `row` over SSH, as `driver` says; null with no SSH.
+fn sshInfoOf(row: *const api.ComputerRow, driver: drivers.Driver) ?api.SshInfo {
+    const f = driver.ssh_info_fn orelse return null;
+    return f(driver.ctx, row.id, row.name.slice());
+}
+
+/// One file changed between two checkpoints, before it is a row of the answer.
+const DiffFold = struct {
+    path: []const u8,
+    kind: api.DiffKind,
+    size_before: ?u64,
+    size_after: ?u64,
+};
+
+/// What a path did across the span: whether it was made there, whether it is gone at its end,
+/// and its size at its end.
+const PathFold = struct {
+    made: bool = false,
+    gone: bool = false,
+    size: ?u64 = null,
+};
+
+/// Folds the `file_change` facts of `span` into one row a path, sorted by path: `added` for a
+/// path made in the span, `removed` for one gone at its end, `changed` for any other; a path
+/// made and gone in the span has none. The size before is the last a fact of `before` gave the
+/// path; a rename is its old path gone and its new one made.
+fn diffRows(arena: std.mem.Allocator, before: []const receipts.Line, span: []const receipts.Line) error{OutOfMemory}![]const DiffFold {
+    var sizes: std.StringHashMapUnmanaged(u64) = .empty;
+    for (before) |*l| {
+        if (!isFileChange(l)) continue;
+        const path = receipts.strField(l.object, "path") orelse continue;
+        const op = receipts.strField(l.object, "op") orelse continue;
+        if (std.mem.eql(u8, op, "unlink")) {
+            _ = sizes.remove(path);
+        } else if (receipts.intField(l.object, "size")) |size| try sizes.put(arena, path, size);
+        if (std.mem.eql(u8, op, "rename")) if (receipts.strField(l.object, "old_path")) |old| {
+            _ = sizes.remove(old);
+        };
+    }
+    var folds: std.StringArrayHashMapUnmanaged(PathFold) = .empty;
+    for (span) |*l| {
+        if (!isFileChange(l)) continue;
+        if (l.object.get("metadata")) |m| switch (m) {
+            .bool => |b| if (b and receipts.strField(l.object, "path") == null) continue,
+            .null, .integer, .float, .number_string, .string, .array, .object => {},
+        };
+        const path = receipts.strField(l.object, "path") orelse continue;
+        const op = receipts.strField(l.object, "op") orelse continue;
+        if (std.mem.eql(u8, op, "unowned")) continue;
+        if (std.mem.eql(u8, op, "rename")) if (receipts.strField(l.object, "old_path")) |old| {
+            const g = try folds.getOrPut(arena, old);
+            if (!g.found_existing) g.value_ptr.* = .{};
+            g.value_ptr.gone = true;
+            g.value_ptr.size = null;
+        };
+        const g = try folds.getOrPut(arena, path);
+        if (!g.found_existing) g.value_ptr.* = .{ .made = std.mem.eql(u8, op, "create") or std.mem.eql(u8, op, "rename") };
+        if (std.mem.eql(u8, op, "unlink")) {
+            g.value_ptr.gone = true;
+            g.value_ptr.size = null;
+        } else {
+            if (g.value_ptr.gone) {
+                // Made again after it was gone in the span.
+                g.value_ptr.gone = false;
+                if (!sizes.contains(path)) g.value_ptr.made = true;
+            }
+            if (receipts.intField(l.object, "size")) |size| g.value_ptr.size = size;
+        }
+    }
+    var rows: std.ArrayList(DiffFold) = .empty;
+    var it = folds.iterator();
+    while (it.next()) |kv| {
+        const f = kv.value_ptr.*;
+        const path = kv.key_ptr.*;
+        const was = sizes.get(path);
+        if (f.made and f.gone) continue;
+        const kind: api.DiffKind = if (f.made and was == null) .added else if (f.gone) .removed else .changed;
+        try rows.append(arena, .{
+            .path = path,
+            .kind = kind,
+            .size_before = switch (kind) {
+                .added => null,
+                .removed, .changed => was,
+            },
+            .size_after = switch (kind) {
+                .removed => null,
+                .added, .changed => f.size orelse was,
+            },
+        });
+    }
+    std.mem.sort(DiffFold, rows.items, {}, struct {
+        fn lessThan(_: void, a: DiffFold, b: DiffFold) bool {
+            return std.mem.lessThan(u8, a.path, b.path);
+        }
+    }.lessThan);
+    return rows.items;
+}
+
+fn isFileChange(l: *const receipts.Line) bool {
+    return l.is_fact and std.mem.eql(u8, l.kind, "file_change");
 }
 
 fn summaryOfReceipt(r: *const receipts.Receipt, computer: api.ComputerId) api.ReceiptSummary {
@@ -2569,6 +2752,10 @@ test "a parent that is there and does not read is damage, never a line written b
 
 /// What the runtime hands out to a test that calls it without a socket: the answer to the last
 /// call.
+/// The driver of an engine a test builds by hand: one that issues nothing, with no SSH and no
+/// diffs, as the reads it answers ask of its driver.
+var test_mock: drivers.MockDriver = .{};
+
 const TestSink = struct {
     answered: ?runtime.Answer = null,
 
@@ -2643,7 +2830,7 @@ fn openForReads(e: *Engine, gpa: std.mem.Allocator, ops: *const sys.Sys) !HostCa
     e.now_ns = 0;
     e.accept_paused_until = null;
     e.indexes = .empty;
-    e.opts = .{ .data = "/data", .driver = undefined, .ops = ops };
+    e.opts = .{ .data = "/data", .driver = test_mock.driver(), .ops = ops };
     e.reply = try setup_gpa.create(api.ReplyBody);
     errdefer setup_gpa.destroy(e.reply);
     try e.rt.open(setup_gpa, ops, .{ .data = "/data", .segment_size_max = 700 });
@@ -2850,7 +3037,7 @@ test "a follower that takes its events is active, and one that stopped reading i
     const e = try gpa.create(Engine);
     defer gpa.destroy(e);
     e.gpa = gpa;
-    e.opts = .{ .data = "/data", .driver = undefined };
+    e.opts = .{ .data = "/data", .driver = test_mock.driver() };
     e.stats = .{};
     e.conns = @splat(.{});
     e.accept_paused_until = null;
@@ -2896,7 +3083,7 @@ test "a full engine refuses a newcomer with engine_unreachable, and never closes
     defer gpa.destroy(e);
     e.gpa = gpa;
     e.ops = &ops;
-    e.opts = .{ .data = "/data", .driver = undefined, .ops = &ops };
+    e.opts = .{ .data = "/data", .driver = test_mock.driver(), .ops = &ops };
     e.stats = .{};
     e.conns = @splat(.{});
     e.accept_paused_until = null;
@@ -4009,7 +4196,7 @@ test "a half-close during a frame drains replies owed for earlier requests" {
     defer gpa.destroy(e);
     e.gpa = gpa;
     e.ops = &ops;
-    e.opts = .{ .data = "/data", .driver = undefined, .ops = &ops };
+    e.opts = .{ .data = "/data", .driver = test_mock.driver(), .ops = &ops };
     e.stats = .{};
     e.now_ns = 0;
     e.accept_paused_until = null;

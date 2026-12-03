@@ -10,6 +10,7 @@ const engine = @import("engine");
 const io = @import("io");
 
 const core = engine.core;
+const api = engine.api;
 const sys = io.sys;
 
 pub const EffectRow = core.EffectRow;
@@ -253,6 +254,12 @@ pub const Driver = struct {
     /// Gives the driver the engine's view once it is attached, and takes it back, with null,
     /// before the engine stops. A driver that reads nothing of the engine has none.
     view_fn: ?*const fn (ctx: *anyopaque, view: ?EngineView) void = null,
+    /// How a Mac reaches computer `computer`, named `name`, over SSH: null when its name is no
+    /// alias ssh takes. A driver with no SSH has none, and the engine says it is not supported.
+    ssh_info_fn: ?*const fn (ctx: *anyopaque, computer: core.ids.ComputerId, name: []const u8) ?api.SshInfo = null,
+    /// Whether the record of a computer this driver runs holds the file changes its checkpoints
+    /// are compared by: the disk tap's `file_change` facts.
+    supports_diff: bool = false,
 
     pub fn issue(self: Driver, row: *const EffectRow, sink: *Sink) void {
         self.issue_fn(self.ctx, row, sink);

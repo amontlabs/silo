@@ -233,6 +233,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var local: drivers.LocalDriver = .{};
     const gpa = std.heap.c_allocator;
     var silo_buf: sys.PathBuf = undefined;
+    // The user's own SSH settings, read to tell whether they include Silo's entries.
+    var user_ssh_buf: sys.PathBuf = undefined;
+    const user_ssh: ?[]const u8 = if (default_data.Env.process.get("HOME")) |home| sys.pathZ(&user_ssh_buf, "{s}/.ssh/config", .{home}) catch |err| switch (err) {
+        error.NameTooLong => null,
+    } else null;
     const helper: ?*drivers.HelperDriver = switch (run.driver) {
         .local => null,
         .helper => drivers.HelperDriver.init(gpa, .{
@@ -244,6 +249,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             .kernel_path = run.kernel orelse "",
             .launch_mode = if (run.launchd) .launchd else .direct,
             .silo_bin = siloBeside(&silo_buf, argv0) orelse "/usr/local/bin/silo",
+            .user_ssh_config = user_ssh,
         }) catch |err| switch (err) {
             error.OutOfMemory => {
                 say("silo-engine: out_of_memory", .{});

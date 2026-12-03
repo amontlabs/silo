@@ -34,10 +34,11 @@ const Bench = struct {
     reads: ?*client.ReadClient = null,
     calls: ?*client.Client = null,
 
-    fn start(self: *Bench, name: []const u8) !void {
+    /// Starts the engine with the mock driver, or with `driver`.
+    fn start(self: *Bench, name: []const u8, driver: ?drivers.Driver) !void {
         self.kc_iface = self.kc.keychain();
         self.tmp = try support.TmpDir.make(name);
-        self.running = try support.Running.start(gpa, .{ .data = self.tmp.path(), .driver = self.mock.driver(), .clock_interval_ms = 3_600_000, .keychain = &self.kc_iface });
+        self.running = try support.Running.start(gpa, .{ .data = self.tmp.path(), .driver = driver orelse self.mock.driver(), .clock_interval_ms = 3_600_000, .keychain = &self.kc_iface });
         self.reads = try client.ReadClient.open(gpa, self.tmp.path(), .{});
         self.calls = try client.Client.open(gpa, self.tmp.path(), .{});
     }
@@ -147,7 +148,7 @@ const all_streams = [_]rec.Stream{ .boundary, .disk_tap, .kernel_ring };
 
 test "a helper's lines reach the record over record.sock: facts, reports, gaps, a secret's value replaced, cutoffs, receipts and hosts" {
     var b: Bench = .{ .tmp = undefined };
-    try b.start("record-stream");
+    try b.start("record-stream", null);
     defer b.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -236,12 +237,46 @@ test "a helper's lines reach the record over record.sock: facts, reports, gaps, 
     try testing.expect(std.mem.indexOf(u8, exported, "pypi.org\"") == null);
     try testing.expect(std.mem.indexOf(u8, exported, secret_value) == null);
 
+    // The hosts the boundary saw the computer reach, and refused it.
+    const hr = try b.reads.?.readReply(&.{ .network = .{ .list_hosts = .{ .computer = @fromBackingInt(main) } } });
+    defer gpa.destroy(hr);
+    const lists = switch (client.replyAs(.network_list_hosts, hr)) {
+        .answer => |x| x,
+        .refused, .other => return error.TestUnexpectedResult,
+    };
+    try expectHosts(&.{ "pypi.org", "files.pythonhosted.org" }, lists.seen.constSlice());
+    try expectHosts(&.{"evil.example"}, lists.denied.constSlice());
+    try expectHosts(&.{}, lists.allowed.constSlice());
+    // With the mock driver: no SSH, and no file changes to compare checkpoints by.
+    try expectRefused(&b, .{ .computers = .{ .ssh_info = .{ .computer = @fromBackingInt(main) } } }, .not_supported_in_mvp);
+    try expectRefused(&b, .{ .checkpoints = .{ .diff = .{ .computer = @fromBackingInt(main), .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = null } } }, .not_supported_in_mvp);
+    const got_main = try b.reads.?.readReply(&.{ .computers = .{ .get = .{ .computer = @fromBackingInt(main) } } });
+    defer gpa.destroy(got_main);
+    switch (client.replyAs(.computers_get, got_main)) {
+        .answer => |row| try testing.expectEqual(@as(usize, 0), row.ssh_alias.slice().len),
+        .refused, .other => return error.TestUnexpectedResult,
+    }
+
     // The link stops: each count ends with its final number.
     link.destroy();
     link_alive = false;
     const ended = try b.record(arena, main);
     try testing.expectEqual(@as(usize, 3), linesWith(ended, &.{"\"mark\":\"count_end\""}));
     try testing.expectEqual(@as(usize, 0), linesWith(ended, &.{"\"cause\":\"source_died\""}));
+}
+
+fn expectHosts(want: []const []const u8, got: []const api.Host) !void {
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try testing.expectEqualStrings(w, g.slice());
+}
+
+fn expectRefused(b: *Bench, call: api.ReadCall, code: api.ErrorCode) !void {
+    const r = try b.reads.?.readReply(&call);
+    defer gpa.destroy(r);
+    switch (r.*) {
+        .refused => |c| try testing.expectEqual(code, c),
+        else => return error.TestUnexpectedResult,
+    }
 }
 
 /// One frame to the recorder: its envelope and a frame of `recorder.counts`.
@@ -276,7 +311,7 @@ fn hello(buf: *[21]u8, process: u64) []const u8 {
 
 test "a source whose process ends without its final number leaves a gap of unknown size; a frame of no computer, or as the recorder, is refused" {
     var b: Bench = .{ .tmp = undefined };
-    try b.start("record-died");
+    try b.start("record-died", null);
     defer b.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -331,4 +366,89 @@ test "a source whose process ends without its final number leaves a gap of unkno
     }
     // Only the probe's count was ever opened.
     try testing.expectEqual(@as(usize, 1), linesWith(try b.record(arena, main), &.{"\"mark\":\"count_open\""}));
+}
+
+/// A driver's SSH for the test: every name an alias, through Silo's entries file.
+fn testSshInfo(_: *anyopaque, _: engine.core.ids.ComputerId, name: []const u8) ?api.SshInfo {
+    var cmd: [64]u8 = undefined;
+    return .{
+        .ssh_alias = api.SshAlias.init(name) catch return null,
+        .user = api.SshUser.init("silo") catch return null,
+        .config_installed = false,
+        .ssh_command = api.SshCommand.init(std.fmt.bufPrint(&cmd, "ssh -F entries {s}", .{name}) catch return null) catch return null,
+    };
+}
+
+fn diskFact(op: @import("matcher").types.FileOp, ino: u64, size: u64) storage.observer.Event {
+    return .{ .fact = .{ .commit = 7, .fact = .{ .op = op, .file = .{ .dev = 1, .ino = ino, .gen = 1 }, .size = size }, .checksum_unchecked = false } };
+}
+
+test "a driver with SSH and the disk tap: ssh_info, the alias, and checkpoints compared by the file changes between them" {
+    var b: Bench = .{ .tmp = undefined };
+    var d = b.mock.driver();
+    d.ssh_info_fn = testSshInfo;
+    d.supports_diff = true;
+    try b.start("record-diff", d);
+    defer b.deinit();
+    const main = try b.setupMain();
+
+    const r = try b.reads.?.readReply(&.{ .computers = .{ .ssh_info = .{ .computer = @fromBackingInt(main) } } });
+    defer gpa.destroy(r);
+    switch (client.replyAs(.computers_ssh_info, r)) {
+        .answer => |info| {
+            try testing.expectEqualStrings("main", info.ssh_alias.slice());
+            try testing.expectEqualStrings("ssh -F entries main", info.ssh_command.slice());
+        },
+        .refused, .other => return error.TestUnexpectedResult,
+    }
+    const l = try b.reads.?.readReply(&.{ .computers = .{ .list = {} } });
+    defer gpa.destroy(l);
+    switch (client.replyAs(.computers_list, l)) {
+        .answer => |list| try testing.expectEqualStrings("main", list.rows.constSlice()[0].ssh_alias.slice()),
+        .refused, .other => return error.TestUnexpectedResult,
+    }
+
+    const link = try rec.Link.create(gpa, b.tmp.path(), main, .{ .retry_ms = 20, .heartbeat_ms = 200 });
+    defer link.destroy();
+    try link.start();
+    link.diskEvent(diskFact(.create, 12, 5), null);
+    link.diskEvent(diskFact(.create, 13, 1), null);
+    try waitHeld(link, &.{.disk_tap});
+    try b.call(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(main), .label = null } } });
+    link.diskEvent(diskFact(.write, 12, 9), null);
+    link.diskEvent(diskFact(.unlink, 13, 0), null);
+    link.diskEvent(diskFact(.create, 15, 4), null);
+    // Made and gone between the two: no row.
+    link.diskEvent(diskFact(.create, 16, 2), null);
+    link.diskEvent(diskFact(.unlink, 16, 0), null);
+    try waitHeld(link, &.{.disk_tap});
+    try b.call(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(main), .label = null } } });
+    // After the second: no row either.
+    link.diskEvent(diskFact(.create, 17, 2), null);
+    try waitHeld(link, &.{.disk_tap});
+    try b.call(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(main), .label = null } } });
+
+    const Want = struct { path: []const u8, kind: api.DiffKind, before: ?u64, after: ?u64 };
+    const want = [_]Want{
+        .{ .path = "<inode 12>", .kind = .changed, .before = 5, .after = 9 },
+        .{ .path = "<inode 13>", .kind = .removed, .before = 1, .after = null },
+        .{ .path = "<inode 15>", .kind = .added, .before = null, .after = 4 },
+    };
+    for ([_]?u32{ null, 1 }) |after| {
+        const dr = try b.reads.?.readReply(&.{ .checkpoints = .{ .diff = .{ .computer = @fromBackingInt(main), .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = after } } });
+        defer gpa.destroy(dr);
+        const rows = switch (client.replyAs(.checkpoints_diff, dr)) {
+            .answer => |x| x.rows.constSlice(),
+            .refused, .other => return error.TestUnexpectedResult,
+        };
+        const from: usize = if (after) |a| a else 0;
+        try testing.expectEqual(want.len - from, rows.len);
+        for (want[from..], rows) |w, row| {
+            try testing.expectEqualStrings(w.path, row.path.slice());
+            try testing.expectEqual(w.kind, row.kind);
+            try testing.expectEqual(w.before, row.size_before);
+            try testing.expectEqual(w.after, row.size_after);
+        }
+    }
+    try expectRefused(&b, .{ .checkpoints = .{ .diff = .{ .computer = @fromBackingInt(main), .from = @fromBackingInt(1), .to = @fromBackingInt(9), .after = null } } }, .unknown_checkpoint);
 }

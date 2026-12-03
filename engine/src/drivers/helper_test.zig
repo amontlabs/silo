@@ -1473,3 +1473,48 @@ test "a helper adopted after a restart that refuses its lifeline while gvproxy s
     try testing.expect(f.asked(.lifeline) >= 3);
     try testing.expectEqual(@as(usize, 0), f.linesEnded(1, 50));
 }
+
+test "a computer's SSH: its alias, its user, and a command that names Silo's entries until the user's settings include them first" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    // The user's settings are a file of the test, never the Mac's own `~/.ssh/config`.
+    var user_buf: sys.PathBuf = undefined;
+    const user = try b.tmp.sub(&user_buf, "user-ssh-config");
+    b.driver.config.user_ssh_config = user;
+    const d = b.driver.driver();
+    try testing.expect(d.supports_diff);
+    const info_fn = d.ssh_info_fn orelse return error.TestUnexpectedResult;
+    var entries_buf: sys.PathBuf = undefined;
+    const entries = try sys.pathZ(&entries_buf, "{s}/ssh/config", .{b.tmp.path()});
+    var want_buf: [512]u8 = undefined;
+
+    // No settings file: not installed.
+    var info = info_fn(d.ctx, cid(7), "main") orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("main", info.ssh_alias.slice());
+    try testing.expectEqualStrings("silo", info.user.slice());
+    try testing.expect(!info.config_installed);
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&want_buf, "ssh -F \"{s}\" main", .{entries}), info.ssh_command.slice());
+
+    // Included, but after a host: it does not apply to every host.
+    var text_buf: [1024]u8 = undefined;
+    try writeUserConfig(user, try std.fmt.bufPrint(&text_buf, "Host other\n  User x\nInclude \"{s}\"\n", .{entries}));
+    info = info_fn(d.ctx, cid(7), "main") orelse return error.TestUnexpectedResult;
+    try testing.expect(!info.config_installed);
+
+    // Included first: `ssh main` reaches it.
+    try writeUserConfig(user, try std.fmt.bufPrint(&text_buf, "# mine\nInclude \"{s}\"\nHost other\n", .{entries}));
+    info = info_fn(d.ctx, cid(7), "main") orelse return error.TestUnexpectedResult;
+    try testing.expect(info.config_installed);
+    try testing.expectEqualStrings("ssh main", info.ssh_command.slice());
+
+    // A name ssh cannot take as a host has no entry.
+    try testing.expect(info_fn(d.ctx, cid(7), "has space") == null);
+    try testing.expect(info_fn(d.ctx, cid(7), "-oProxyCommand=x") == null);
+}
+
+fn writeUserConfig(path: [:0]const u8, text: []const u8) !void {
+    const fd = try sys.open(path, .write_create);
+    defer sys.close(fd);
+    try sys.pwriteAll(fd, text, 0);
+}
