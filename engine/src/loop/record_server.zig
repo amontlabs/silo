@@ -38,8 +38,9 @@ const Source = recorder.Source;
 pub const Fd = sys.Fd;
 pub const Counts = counts.Counts(counts.ScopeLog);
 
-/// The helpers connected at once: one for each computer that runs, and room for a reconnect.
-pub const conns_max = 16;
+/// The helpers connected at once: one for each computer that runs, and room for reconnects, as
+/// many as the callers' connections.
+pub const conns_max = 64;
 /// A frame's length, computer and origin.
 pub const envelope_size = 4 + 8 + 2;
 /// An answer's bytes after its length.
@@ -75,6 +76,8 @@ const Conn = struct {
     in_len: usize = 0,
     /// When the frame being read began to arrive, or null between frames.
     frame_started_ns: ?u64 = null,
+    /// When a frame last came in, or the peer last took an answer.
+    last_active_ns: u64 = 0,
     out: [out_max]u8 = undefined,
     out_len: usize = 0,
     out_pos: usize = 0,
@@ -151,6 +154,8 @@ pub const Stats = struct {
     closed_refused: u64 = 0,
     /// Counts ended because their source died.
     died: u64 = 0,
+    /// Peers closed for sending nothing past the idle timeout.
+    closed_idle: u64 = 0,
 };
 
 pub const Server = struct {
@@ -164,12 +169,14 @@ pub const Server = struct {
     polled_len: usize = 0,
     /// How long one frame may take to arrive, from its first byte.
     io_timeout_ns: u64,
+    /// How long a peer that sends nothing is kept: a live source says its last number long before.
+    idle_timeout_ns: u64,
     stats: Stats = .{},
 
     pub const OpenError = error{ ListenFailed, SocketPathTooLong };
 
     /// Listens on `path`, which only its owner may use.
-    pub fn open(gpa: std.mem.Allocator, path: [:0]const u8, target: Target, io_timeout_ms: u32) OpenError!Server {
+    pub fn open(gpa: std.mem.Allocator, path: [:0]const u8, target: Target, io_timeout_ms: u32, idle_timeout_ms: u32) OpenError!Server {
         const fd = socket.listen(path) catch |err| switch (err) {
             error.SocketPathTooLong => return error.SocketPathTooLong,
             error.ListenFailed => return error.ListenFailed,
@@ -178,7 +185,13 @@ pub const Server = struct {
         socket.setNonBlocking(fd) catch |err| switch (err) {
             error.NonBlockingFailed => return error.ListenFailed,
         };
-        return .{ .gpa = gpa, .target = target, .listen_fd = fd, .io_timeout_ns = @as(u64, io_timeout_ms) * std.time.ns_per_ms };
+        return .{
+            .gpa = gpa,
+            .target = target,
+            .listen_fd = fd,
+            .io_timeout_ns = @as(u64, io_timeout_ms) * std.time.ns_per_ms,
+            .idle_timeout_ns = @as(u64, idle_timeout_ms) * std.time.ns_per_ms,
+        };
     }
 
     /// Closes every peer and the listening socket, as the engine stops. The counts stay open: the
@@ -206,12 +219,18 @@ pub const Server = struct {
         return n;
     }
 
-    /// When the next frame begun is due, or null when none is.
+    /// When `c` is due to be closed: a frame begun and not finished, or a peer idle too long.
+    fn deadlineOf(self: *const Server, c: *const Conn) u64 {
+        if (c.frame_started_ns) |t| return t + self.io_timeout_ns;
+        return c.last_active_ns + self.idle_timeout_ns;
+    }
+
+    /// When the next peer is due to be closed, or null when none is connected.
     pub fn deadline(self: *const Server) ?u64 {
         var d: ?u64 = null;
         for (&self.conns) |*c| {
-            const t = c.frame_started_ns orelse continue;
-            const due = t + self.io_timeout_ns;
+            if (!c.live()) continue;
+            const due = self.deadlineOf(c);
             d = if (d) |x| @min(x, due) else due;
         }
         return d;
@@ -234,13 +253,19 @@ pub const Server = struct {
         self.polled_len = 0;
     }
 
-    /// Closes every peer whose frame took too long, as a source that broke the protocol.
+    /// Closes every peer whose frame took too long, as a source that broke the protocol, and
+    /// every peer idle too long. An idle peer's counts stay open: their silences are written, and
+    /// a source still alive takes them up again.
     pub fn expire(self: *Server, now_ns: u64) void {
         for (&self.conns) |*c| {
-            const t = c.frame_started_ns orelse continue;
-            if (now_ns < t + self.io_timeout_ns) continue;
-            self.stats.closed_bad += 1;
-            self.closeConn(c, .died, now_ns);
+            if (!c.live() or now_ns < self.deadlineOf(c)) continue;
+            if (c.frame_started_ns != null) {
+                self.stats.closed_bad += 1;
+                self.closeConn(c, .died, now_ns);
+            } else {
+                self.stats.closed_idle += 1;
+                self.closeConn(c, .refused, now_ns);
+            }
         }
     }
 
@@ -272,7 +297,6 @@ pub const Server = struct {
     }
 
     fn acceptOne(self: *Server, fd: Fd, now_ns: u64) void {
-        _ = now_ns;
         // The peer is checked before anything is read from it.
         if (!self.target.allows_fn(self.target.ctx, fd)) {
             self.stats.refused_peers += 1;
@@ -297,7 +321,7 @@ pub const Server = struct {
                 return;
             },
         };
-        slot.* = .{ .fd = fd, .in = in };
+        slot.* = .{ .fd = fd, .in = in, .last_active_ns = now_ns };
     }
 
     const How = enum { died, refused };
@@ -358,6 +382,7 @@ pub const Server = struct {
             };
             if (n == 0) return;
             c.out_pos += n;
+            c.last_active_ns = now_ns;
         }
     }
 
@@ -376,6 +401,7 @@ pub const Server = struct {
             if (n == 0) return self.closeConn(c, .died, now_ns);
             if (c.in_len == 0) c.frame_started_ns = now_ns;
             c.in_len += n;
+            c.last_active_ns = now_ns;
             if (c.in_len == 4) {
                 const len = std.mem.readInt(u32, c.in[0..4], .little);
                 if (len < 8 + 2 + 1 or len > body_max) {

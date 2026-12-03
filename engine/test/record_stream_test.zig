@@ -36,9 +36,14 @@ const Bench = struct {
 
     /// Starts the engine with the mock driver, or with `driver`.
     fn start(self: *Bench, name: []const u8, driver: ?drivers.Driver) !void {
+        return self.startIdle(name, driver, 10 * 60 * 1000);
+    }
+
+    /// As `start`, a peer that sends nothing for `idle_ms` closed.
+    fn startIdle(self: *Bench, name: []const u8, driver: ?drivers.Driver, idle_ms: u32) !void {
         self.kc_iface = self.kc.keychain();
         self.tmp = try support.TmpDir.make(name);
-        self.running = try support.Running.start(gpa, .{ .data = self.tmp.path(), .driver = driver orelse self.mock.driver(), .clock_interval_ms = 3_600_000, .keychain = &self.kc_iface });
+        self.running = try support.Running.start(gpa, .{ .data = self.tmp.path(), .driver = driver orelse self.mock.driver(), .clock_interval_ms = 3_600_000, .keychain = &self.kc_iface, .idle_timeout_ms = idle_ms });
         self.reads = try client.ReadClient.open(gpa, self.tmp.path(), .{});
         self.calls = try client.Client.open(gpa, self.tmp.path(), .{});
     }
@@ -379,6 +384,10 @@ fn testSshInfo(_: *anyopaque, _: engine.core.ids.ComputerId, name: []const u8) ?
     };
 }
 
+fn testSshAlias(_: *anyopaque, _: engine.core.ids.ComputerId, name: []const u8) ?api.SshAlias {
+    return api.SshAlias.init(name) catch null;
+}
+
 fn diskFact(op: @import("matcher").types.FileOp, ino: u64, size: u64) storage.observer.Event {
     return .{ .fact = .{ .commit = 7, .fact = .{ .op = op, .file = .{ .dev = 1, .ino = ino, .gen = 1 }, .size = size }, .checksum_unchecked = false } };
 }
@@ -387,6 +396,7 @@ test "a driver with SSH and the disk tap: ssh_info, the alias, and checkpoints c
     var b: Bench = .{ .tmp = undefined };
     var d = b.mock.driver();
     d.ssh_info_fn = testSshInfo;
+    d.ssh_alias_fn = testSshAlias;
     d.supports_diff = true;
     try b.start("record-diff", d);
     defer b.deinit();
@@ -421,6 +431,8 @@ test "a driver with SSH and the disk tap: ssh_info, the alias, and checkpoints c
     // Made and gone between the two: no row.
     link.diskEvent(diskFact(.create, 16, 2), null);
     link.diskEvent(diskFact(.unlink, 16, 0), null);
+    // A name linked to a file is a path made.
+    link.diskEvent(diskFact(.link, 18, 6), null);
     try waitHeld(link, &.{.disk_tap});
     try b.call(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(main), .label = null } } });
     // After the second: no row either.
@@ -433,6 +445,7 @@ test "a driver with SSH and the disk tap: ssh_info, the alias, and checkpoints c
         .{ .path = "<inode 12>", .kind = .changed, .before = 5, .after = 9 },
         .{ .path = "<inode 13>", .kind = .removed, .before = 1, .after = null },
         .{ .path = "<inode 15>", .kind = .added, .before = null, .after = 4 },
+        .{ .path = "<inode 18>", .kind = .added, .before = null, .after = 6 },
     };
     for ([_]?u32{ null, 1 }) |after| {
         const dr = try b.reads.?.readReply(&.{ .checkpoints = .{ .diff = .{ .computer = @fromBackingInt(main), .from = @fromBackingInt(1), .to = @fromBackingInt(2), .after = after } } });
@@ -451,4 +464,42 @@ test "a driver with SSH and the disk tap: ssh_info, the alias, and checkpoints c
         }
     }
     try expectRefused(&b, .{ .checkpoints = .{ .diff = .{ .computer = @fromBackingInt(main), .from = @fromBackingInt(1), .to = @fromBackingInt(9), .after = null } } }, .unknown_checkpoint);
+}
+
+test "an engine whose record socket cannot be made does not start, and leaves no socket of its callers behind" {
+    var tmp = try support.TmpDir.make("record-sock-fails");
+    defer tmp.remove();
+    var b1: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try tmp.sub(&b1, "run"));
+    // A directory where the record's socket goes: it cannot be removed to make the socket.
+    var b2: sys.PathBuf = undefined;
+    try sys.mkdirPrivate(try tmp.sub(&b2, "run/record.sock"));
+    var mock: drivers.MockDriver = .{};
+    try testing.expectError(error.ListenFailed, loop.Engine.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .keychain = null }));
+    var b3: sys.PathBuf = undefined;
+    try testing.expectError(error.NotFound, sys.stat(try tmp.sub(&b3, "run/engine.sock")));
+}
+
+test "a source that sends nothing past the idle time is closed, its count left open to take up again" {
+    var b: Bench = .{ .tmp = undefined };
+    try b.startIdle("record-idle", null, 300);
+    defer b.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const main = try b.setupMain();
+    var path_buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&path_buf, "{s}/run/record.sock", .{b.tmp.path()});
+    const probe = [2]u8{ 1, 1 };
+    const fd = try socket.connect(path);
+    defer sys.close(fd);
+    socket.setTimeouts(fd, 5000);
+    var h: [21]u8 = undefined;
+    try sendFrame(fd, main, probe, hello(&h, 77));
+    try testing.expectEqual(@as(u8, 1), (try readAnswer(fd, main, probe)).what);
+    // Nothing more is sent: the engine closes the peer.
+    var more: [1]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), try socket.recvFull(fd, &more));
+    const text = try b.record(arena_state.allocator(), main);
+    try testing.expectEqual(@as(usize, 1), linesWith(text, &.{"\"mark\":\"count_open\""}));
+    try testing.expectEqual(@as(usize, 0), linesWith(text, &.{"\"cause\":\"source_died\""}));
 }

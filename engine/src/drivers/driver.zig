@@ -257,6 +257,9 @@ pub const Driver = struct {
     /// How a Mac reaches computer `computer`, named `name`, over SSH: null when its name is no
     /// alias ssh takes. A driver with no SSH has none, and the engine says it is not supported.
     ssh_info_fn: ?*const fn (ctx: *anyopaque, computer: core.ids.ComputerId, name: []const u8) ?api.SshInfo = null,
+    /// The alias alone, as `ssh_info_fn` gives it, read from nothing but the name: what every
+    /// computer's summary holds.
+    ssh_alias_fn: ?*const fn (ctx: *anyopaque, computer: core.ids.ComputerId, name: []const u8) ?api.SshAlias = null,
     /// Whether the record of a computer this driver runs holds the file changes its checkpoints
     /// are compared by: the disk tap's `file_change` facts.
     supports_diff: bool = false,

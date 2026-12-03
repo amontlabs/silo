@@ -489,8 +489,11 @@ const Running = struct {
     ended: managed.Ended = .failed,
     /// A socket where libkrun would listen for the guest's SSH.
     ssh: control.Listener,
+    /// Torn down, by `finish` or `end`.
+    done: bool = false,
 
     fn start(self: *Running, w: *const World, generation: u64) !void {
+        self.done = true;
         Fake.reset();
         self.lib = krun.Lib.fromTable(Fake.table);
         self.r = try managed.Runner.create(gpa, &self.lib, options(w, generation));
@@ -499,7 +502,9 @@ const Running = struct {
         try self.r.start();
         var b: sys.PathBuf = undefined;
         self.ssh = try control.Listener.open(try sys.pathZ(&b, "{s}/ssh.sock", .{w.dir()}));
+        errdefer self.ssh.close();
         self.thread = try std.Thread.spawn(.{}, runIt, .{self});
+        self.done = false;
     }
 
     fn runIt(self: *Running) void {
@@ -516,13 +521,32 @@ const Running = struct {
     }
 
     fn finish(self: *Running) !void {
+        self.done = true;
         self.thread.join();
-        try testing.expectEqual(managed.Ended.stopped, self.ended);
         self.ssh.close();
         self.r.deinit();
-        try self.lib.close();
+        const closed = self.lib.close();
+        try testing.expectEqual(managed.Ended.stopped, self.ended);
+        try closed;
         try testing.expectEqual(@as(usize, 0), Fake.live());
         try testing.expectEqual(@as(u32, 0), Fake.bad_frees);
+    }
+
+    /// Deferred by every test that starts a runner: when the test failed before it stopped the
+    /// computer, the computer is stopped and the runner torn down, so no thread of it outlives
+    /// the test and reaches the next one.
+    fn end(self: *Running) void {
+        if (self.done) return;
+        self.done = true;
+        Fake.shutdown_fails = false;
+        _ = self.r.requestStop();
+        self.thread.join();
+        self.ssh.close();
+        self.r.deinit();
+        self.lib.close() catch |err| switch (err) {
+            // A machine object the failed test left open: the next `Fake.reset` forgets it.
+            error.StillInUse => {},
+        };
     }
 };
 
@@ -606,6 +630,7 @@ test "a managed helper boots its machine as the engine starts it, answers status
     defer w.remove();
     var run: Running = undefined;
     try run.start(&w, 1);
+    defer run.end();
 
     // The machine libkrun was given.
     try testing.expectEqual(@as(u8, 2), Fake.vcpus);
@@ -663,6 +688,7 @@ test "connect hands silo proxy a connection to the guest's SSH, and refuses ever
     defer w.remove();
     var run: Running = undefined;
     try run.start(&w, 1);
+    defer run.end();
     const fd = try control.connectSsh(run.r.socketPath(), sys.geteuid(), 5000);
     defer sys.close(fd);
     // The connection reached the socket libkrun listens on for the guest's port 22.
@@ -686,6 +712,7 @@ test "a policy is applied only when newer, cuts what it no longer allows, and st
     defer w.remove();
     var run: Running = undefined;
     try run.start(&w, 1);
+    defer run.end();
     const first_gv = if (run.r.net.supervisor) |sup| sup.pid else null;
     try expectOk(try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .open } }));
     try testing.expectEqual(@as(u64, 2), (try status(run.r)).policy_epoch);
@@ -717,6 +744,7 @@ test "gvproxy that ends by itself is started again with the lease's newer policy
     defer w.remove();
     var run: Running = undefined;
     try run.start(&w, 1);
+    defer run.end();
     const first = run.r.net.supervisor.?.pid.?;
     // The engine narrows the lease, then gvproxy dies before the helper heard of it.
     try w.setLease(1, .{ .epoch = 5, .mode = .closed });
@@ -742,6 +770,7 @@ test "a secret attached reaches the boundary with its placeholder, and is wiped 
     defer w.remove();
     var run: Running = undefined;
     try run.start(&w, 1);
+    defer run.end();
     const value = "sk-ant-api03-not-a-real-key";
     try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = value, .name = "anthropic" } }));
     try testing.expect(run.r.vault.holds(5));
@@ -783,6 +812,7 @@ test "pause and resume wait for the machine, and a repeat changes nothing" {
     defer w.remove();
     var run: Running = undefined;
     try run.start(&w, 1);
+    defer run.end();
     try expectOk(try ask(run.r, .pause));
     try testing.expectEqual(control.Phase.paused, (try status(run.r)).phase);
     try expectOk(try ask(run.r, .pause));
@@ -799,6 +829,7 @@ test "a checkpoint keeps the disk as it was, and a fork of it gets that disk, sc
     defer w.remove();
     var run: Running = undefined;
     try run.start(&w, 1);
+    defer run.end();
     const block: u64 = 300;
     var disk_buf: sys.PathBuf = undefined;
     const disk = try Fake.diskPath(&disk_buf);
@@ -849,6 +880,7 @@ test "a fork's token puts silo.fork on its kernel line" {
     try sys.writeFileAtomic(w.dir(), "fork.token", "00ff00ff00ff00ff\n");
     var run: Running = undefined;
     try run.start(&w, 1);
+    defer run.end();
     try testing.expectEqualStrings(krun.default_cmdline ++ " silo.fork=00ff00ff00ff00ff", Fake.cmdline_buf[0..Fake.cmdline_len]);
     try run.stop();
 }
@@ -858,6 +890,7 @@ test "a link the guest's BROWSER sends reaches every monitor, and a link the Mac
     defer w.remove();
     var run: Running = undefined;
     try run.start(&w, 1);
+    defer run.end();
     const mon = try monitor(run.r);
     defer closeClient(mon);
     var b: sys.PathBuf = undefined;
@@ -888,6 +921,7 @@ test "a callback port opens on the link's port, and its end reaches the monitors
     defer w.remove();
     var run: Running = undefined;
     try run.start(&w, 1);
+    defer run.end();
     const mon = try monitor(run.r);
     defer closeClient(mon);
     var rnd: [2]u8 = undefined;
@@ -917,6 +951,7 @@ test "a stop libkrun cannot pass on is answered failed, and the plain line shutd
     defer w.remove();
     var run: Running = undefined;
     try run.start(&w, 1);
+    defer run.end();
     Fake.shutdown_fails = true;
     try expectErr(.failed, try ask(run.r, .stop));
     try testing.expectEqual(control.Phase.booted, (try status(run.r)).phase);
@@ -1056,6 +1091,7 @@ test "a detach the boundary failed is no detach: its retry applies again, and on
     defer w.remove();
     var run: Running = undefined;
     try run.start(&w, 1);
+    defer run.end();
     try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = "value-five-0123456789" } }));
     for ([_]managed.Net.ApplyError{ error.Failed, error.TimedOut }) |fault| {
         run.r.net.test_fault = fault;
@@ -1085,6 +1121,7 @@ test "a policy whose apply timed out is not applied: its retry applies again, an
     defer w.remove();
     var run: Running = undefined;
     try run.start(&w, 1);
+    defer run.end();
     run.r.net.test_fault = error.TimedOut;
     run.r.net.test_faults = 2;
     try expectErr(.failed, try ask(run.r, .{ .apply_policy = .{ .epoch = 2, .mode = .closed } }));
@@ -1102,6 +1139,7 @@ test "a new value for a secret the boundary refused leaves the old one held, at 
     defer w.remove();
     var run: Running = undefined;
     try run.start(&w, 1);
+    defer run.end();
     try expectOk(try ask(run.r, .{ .attach_secret = .{ .id = 5, .hosts = &.{"api.anthropic.com"}, .value = "first-value-0123456789" } }));
     run.r.net.test_fault = error.Failed;
     run.r.net.test_faults = 1;
@@ -1148,6 +1186,7 @@ test "each gvproxy started after its lifeline ended gets a fresh one, which the 
     defer w.remove();
     var run: Running = undefined;
     try run.start(&w, 1);
+    defer run.end();
     const first = gvproxyOtherThan(run.r, null) orelse return error.TestUnexpectedResult;
     // The engine takes lifeline 1 over the control socket; the helper keeps no copy.
     const line1 = try control.takeLifeline(run.r.socketPath(), sys.geteuid(), 5000);
@@ -1203,6 +1242,7 @@ test "a secret whose attach timed out is held at the boundary, and a detach of i
     defer w.remove();
     var run: Running = undefined;
     try run.start(&w, 1);
+    defer run.end();
     run.r.net.test_fault = error.TimedOut;
     run.r.net.test_faults = 1;
     try expectErr(.failed, try ask(run.r, .{ .attach_secret = .{ .id = 8, .hosts = &.{"api.anthropic.com"}, .value = "value-eight-0123456789" } }));
@@ -1311,6 +1351,7 @@ test "the boundary's authority is written as PEM with no key, and ca.sock serves
     defer w.remove();
     var run: Running = undefined;
     try run.start(&w, 1);
+    defer run.end();
     // The guest connects out to read it: libkrun connects to the helper's socket.
     try testing.expect(std.mem.endsWith(u8, Fake.portPath(2203).?, "/ca.sock"));
     try testing.expect(!Fake.portListens(2203).?);
@@ -1366,6 +1407,7 @@ test "the matcher's opinions are kept in the computer's folder, outside the reco
     defer w.remove();
     var run: Running = undefined;
     try run.start(&w, 1);
+    defer run.end();
     var pb: sys.PathBuf = undefined;
     const opinions = try sys.pathZ(&pb, "{s}/opinions.jsonl", .{w.dir()});
     const info = try sys.stat(opinions);
@@ -1377,5 +1419,49 @@ test "the matcher's opinions are kept in the computer's folder, outside the reco
     try testing.expectEqual(@as(u64, 0), link.connects);
     var rb: sys.PathBuf = undefined;
     try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&rb, "{s}/record", .{w.data()})));
+    try run.stop();
+}
+
+test "a link whose sender waits before it writes still reaches the monitors" {
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    const mon = try monitor(run.r);
+    defer closeClient(mon);
+    var b: sys.PathBuf = undefined;
+    const links = try sys.pathZ(&b, "{s}/signin.sock", .{w.dir()});
+    const link = "https://example.com/late";
+    {
+        var frame: [signin.browser.frame_max]u8 = undefined;
+        const fd = try io.socket.connect(links);
+        defer sys.close(fd);
+        // The guest's BROWSER connects, then takes a moment to write its frame.
+        sys.sleepMs(100);
+        try io.socket.sendAll(fd, try signin.browser.encode(&frame, link));
+    }
+    switch (try mon.next()) {
+        .link_requested => |l| try testing.expectEqualStrings(link, l.url),
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expectEqual(@as(u64, 0), run.r.links.refused);
+    try run.stop();
+}
+
+test "the authority's text reaches a reader that waits before it reads" {
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    var sb: sys.PathBuf = undefined;
+    const fd = try io.socket.connect(try sys.pathZ(&sb, "{s}/ca.sock", .{w.dir()}));
+    defer sys.close(fd);
+    sys.sleepMs(100);
+    var got: [8192]u8 = undefined;
+    const n = try io.socket.recvFull(fd, &got);
+    const pem = run.r.net.authority_pem orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(pem, got[0..n]);
     try run.stop();
 }

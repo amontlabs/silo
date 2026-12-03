@@ -418,7 +418,8 @@ pub const CaServer = struct {
                 const fd = next orelse break;
                 defer sys.close(fd);
                 // A reader that does not take the text in time is dropped: the next one waits
-                // no longer than this.
+                // no longer than this. The timeout holds only on a socket that waits.
+                if (!daemon.control.blocking(fd)) continue;
                 io.socket.setTimeouts(fd, ca_send_timeout_ms);
                 io.socket.sendAll(fd, s.pem) catch |err| switch (err) {
                     error.SendFailed => continue,

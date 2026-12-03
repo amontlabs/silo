@@ -341,8 +341,9 @@ pub const Session = struct {
     }
 };
 
-/// Clears O_NONBLOCK on `fd`; false when it cannot.
-fn blocking(fd: Fd) bool {
+/// Clears O_NONBLOCK on `fd`; false when it cannot. macOS gives an accepted socket the
+/// listener's O_NONBLOCK, and its send and receive timeouts hold only once it is cleared.
+pub fn blocking(fd: Fd) bool {
     const flags = c.fcntl(fd, c.F.GETFL);
     if (flags < 0) return false;
     const nonblock: c_int = @bitCast(c.O{ .NONBLOCK = true });

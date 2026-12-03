@@ -274,16 +274,23 @@ pub const HelperDriver = struct {
     }
 
     pub fn driver(self: *HelperDriver) driver_mod.Driver {
-        return .{ .ctx = self, .issue_fn = issue, .name = "helper", .attach_fn = attach, .view_fn = setView, .ssh_info_fn = sshInfo, .supports_diff = true };
+        return .{ .ctx = self, .issue_fn = issue, .name = "helper", .attach_fn = attach, .view_fn = setView, .ssh_info_fn = sshInfo, .ssh_alias_fn = sshAlias, .supports_diff = true };
+    }
+
+    /// The alias of the computer named `name`, its name when ssh takes it as a host: a
+    /// computer whose name ssh cannot take has no entry (`writeSsh`).
+    fn sshAlias(ctx: *anyopaque, computer: core.ids.ComputerId, name: []const u8) ?api.SshAlias {
+        _ = ctx;
+        _ = computer;
+        if (!ssh.names.validAlias(name)) return null;
+        return api.SshAlias.init(name) catch null;
     }
 
     /// How a Mac reaches the computer named `name`: its alias, its user, and the command, which
     /// names Silo's entries file unless the user's settings include it first.
     fn sshInfo(ctx: *anyopaque, computer: core.ids.ComputerId, name: []const u8) ?api.SshInfo {
-        _ = computer;
         const self: *HelperDriver = @ptrCast(@alignCast(ctx));
-        // A computer whose name ssh cannot take as a host has no entry (`writeSsh`).
-        if (!ssh.names.validAlias(name)) return null;
+        const alias = sshAlias(ctx, computer, name) orelse return null;
         var entries_buf: sys.PathBuf = undefined;
         const entries = sys.pathZ(&entries_buf, "{s}/ssh/{s}", .{ self.config.data_dir, self.config.ssh_config_name }) catch |err| switch (err) {
             error.NameTooLong => return null,
@@ -297,7 +304,7 @@ pub const HelperDriver = struct {
             error.NoSpaceLeft => return null,
         };
         return .{
-            .ssh_alias = api.SshAlias.init(name) catch return null,
+            .ssh_alias = alias,
             .user = api.SshUser.init(self.config.ssh_user) catch return null,
             .config_installed = installed,
             .ssh_command = api.SshCommand.init(cmd) catch return null,

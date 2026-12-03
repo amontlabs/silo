@@ -1508,6 +1508,10 @@ test "a computer's SSH: its alias, its user, and a command that names Silo's ent
     try testing.expect(info.config_installed);
     try testing.expectEqualStrings("ssh main", info.ssh_command.slice());
 
+    // The alias alone, read from the name.
+    const alias_fn = d.ssh_alias_fn orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("main", (alias_fn(d.ctx, cid(7), "main") orelse return error.TestUnexpectedResult).slice());
+    try testing.expect(alias_fn(d.ctx, cid(7), "has space") == null);
     // A name ssh cannot take as a host has no entry.
     try testing.expect(info_fn(d.ctx, cid(7), "has space") == null);
     try testing.expect(info_fn(d.ctx, cid(7), "-oProxyCommand=x") == null);

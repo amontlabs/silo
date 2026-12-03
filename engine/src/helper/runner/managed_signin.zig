@@ -88,6 +88,12 @@ pub const Links = struct {
                 };
                 const fd = next orelse break;
                 defer sys.close(fd);
+                // The frame is waited for, up to its timeout: a sender that has not written yet
+                // is not taken for one with nothing to send.
+                if (!control.blocking(fd)) {
+                    l.refused += 1;
+                    continue;
+                }
                 l.readOne(fd);
             }
         }

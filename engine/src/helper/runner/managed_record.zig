@@ -16,7 +16,10 @@
 //! A source never waits for the engine. Each keeps the lines not yet acknowledged in a bounded
 //! ring (`Numbered`). A line that finds the ring full is dropped and keeps its number, so the
 //! recorder writes an exact gap for it (`record-under-a-flood`): no line is lost unsaid, and none
-//! already kept is pushed out for a newer one.
+//! already kept is pushed out for a newer one. A quarter of each ring is kept for the lines a
+//! flood of others must not crowd out (`Class.kept`): the boundary's decisions and model traffic,
+//! the disk tap's gaps, and the kernel's process lifecycle, which the runs are built from. The
+//! boundary, whose decisions they are, has the largest ring.
 //!
 //! The link (`Link`) runs on a thread of its own. It says hello for each source, sends the lines
 //! from the number after the last the recorder holds, forgets what it acknowledges, sends the last
@@ -172,6 +175,8 @@ pub const Numbered = struct {
     dropped: u64 = 0,
 
     pub const Entry = struct { n: u64, off: u64, len: u32 };
+    /// Whether a line may take the room kept: `ordinary` lines leave a quarter of the ring free.
+    pub const Class = enum { ordinary, kept };
 
     pub fn init(gpa: std.mem.Allocator, bytes_max: usize, entries_max: usize) error{OutOfMemory}!Numbered {
         const bytes = try gpa.alloc(u8, bytes_max);
@@ -188,10 +193,19 @@ pub const Numbered = struct {
     /// Gives the next number to the line `kind` and `fields`, and keeps it; dropped, its number
     /// still taken, when it does not fit.
     pub fn put(self: *Numbered, kind: []const u8, fields: []const u8) void {
+        self.putAs(kind, fields, .ordinary);
+    }
+
+    /// As `put`; a line `kept` may also take the room kept for such lines.
+    pub fn putAs(self: *Numbered, kind: []const u8, fields: []const u8, class: Class) void {
         const n = self.next_n;
         self.next_n += 1;
         self.numbered += 1;
-        if (kind.len == 0 or kind.len > 64 or 1 + kind.len + fields.len > line_max or self.len == self.entries.len) {
+        const reserve_entries: usize, const reserve_bytes: u64 = switch (class) {
+            .ordinary => .{ self.entries.len / 4, self.bytes.len / 4 },
+            .kept => .{ 0, 0 },
+        };
+        if (kind.len == 0 or kind.len > 64 or 1 + kind.len + fields.len > line_max or self.len + reserve_entries >= self.entries.len) {
             self.dropped += 1;
             return;
         }
@@ -199,7 +213,7 @@ pub const Numbered = struct {
         const cap: u64 = self.bytes.len;
         const pos = self.byte_hi % cap;
         const pad: u64 = if (pos + len > cap) cap - pos else 0;
-        if (self.byte_hi + pad + len - self.byte_lo > cap) {
+        if (self.byte_hi + pad + len - self.byte_lo + reserve_bytes > cap) {
             self.dropped += 1;
             return;
         }
@@ -342,9 +356,11 @@ const Out = struct {
 // ---------------------------------------------------------------------------------------------
 
 pub const Options = struct {
-    /// The bytes and lines each source keeps until the recorder holds them.
+    /// The bytes and lines each source keeps until the recorder holds them; the boundary's
+    /// decisions have room of their own, four times as large.
     bytes_max: usize = 1 << 20,
     entries_max: usize = 4096,
+    boundary_scale: usize = 4,
     /// How long a source with nothing new waits before it says its last number again.
     heartbeat_ms: u32 = 10_000,
     /// How long the link waits before it tries the recorder again.
@@ -400,8 +416,12 @@ pub const Link = struct {
         l.path_len = p.len;
         var made: usize = 0;
         errdefer for (l.streams[0..made]) |*s| s.deinit(gpa);
-        for (&l.streams) |*s| {
-            s.* = try Numbered.init(gpa, opts.bytes_max, opts.entries_max);
+        for (&l.streams, 0..) |*s, i| {
+            const scale: usize = switch (streamAt(i)) {
+                .boundary => opts.boundary_scale,
+                .disk_tap, .kernel_ring => 1,
+            };
+            s.* = try Numbered.init(gpa, scale * opts.bytes_max, scale * opts.entries_max);
             made += 1;
         }
         l.out = .{ .buf = try gpa.alloc(u8, 4 * frame_max) };
@@ -491,7 +511,7 @@ pub const Link = struct {
             s.skip(1);
             return true;
         };
-        s.put(m.kind, m.fields);
+        s.putAs(m.kind, m.fields, boundaryClass(m.kind));
         return true;
     }
 
@@ -514,7 +534,7 @@ pub const Link = struct {
                         s.skip(1);
                         return;
                     };
-                    s.put("disk_gap", fields);
+                    s.putAs("disk_gap", fields, .kept);
                 },
                 // A commit applied changes no line of its own.
                 .commit => return,
@@ -539,7 +559,12 @@ pub const Link = struct {
             // A record reserved before a restore or a fork belongs to the count before it.
             if (r.stale) return;
             const m = kernelLine(l.fields_buf, r) orelse return;
-            s.put(m.kind, m.fields);
+            // A process's life keeps room a flood of file and network reports cannot take.
+            const class: Numbered.Class = switch (r.ring) {
+                .proc => .kept,
+                .file => .ordinary,
+            };
+            s.putAs(m.kind, m.fields, class);
         }
         l.wake.signal();
     }
@@ -772,6 +797,15 @@ pub const LineHook = @import("boundary").record.LineHook;
 // ---------------------------------------------------------------------------------------------
 
 pub const Mapped = struct { kind: []const u8, fields: []const u8 };
+
+/// The boundary's lines that keep room of their own: its decisions on connections and the model
+/// traffic it read.
+fn boundaryClass(kind: []const u8) Numbered.Class {
+    for ([_][]const u8{ "host_reached", "model_call", "tool_call" }) |k| {
+        if (std.mem.eql(u8, k, kind)) return .kept;
+    }
+    return .ordinary;
+}
 
 /// The fields every line of the record carries, which a source's line never names, and the
 /// boundary's own time and computer, which the record's line carries in its own way.
@@ -1327,4 +1361,51 @@ test "an opinion is one line naming the matcher, the fact and what it decided" {
         "{\"classifier\":\"matcher\",\"version\":1,\"process\":7,\"fact_index\":0,\"fact_line\":1,\"opinion\":\"unverified_touched\"}\n",
         opinionLine(&buf, 7, 0, 1, .unverified_touched) orelse return error.TestUnexpectedResult,
     );
+}
+
+test "a flood of ordinary lines leaves the room kept for the lines that must not be crowded out" {
+    var n = try Numbered.init(testing.allocator, 1024, 8);
+    defer n.deinit(testing.allocator);
+    // Ordinary lines take three quarters of the entries, then are dropped with their numbers.
+    for (0..10) |_| n.put("file", "{}");
+    try testing.expectEqual(@as(usize, 6), n.len);
+    try testing.expectEqual(@as(u64, 4), n.dropped);
+    // A kept line still finds room, in order after them.
+    n.putAs("process", "{\"op\":\"exec\"}", .kept);
+    n.putAs("process", "{\"op\":\"exit\"}", .kept);
+    try testing.expectEqual(@as(usize, 8), n.len);
+    try testing.expectEqual(@as(u64, 12), n.at(7).n);
+    try testing.expectEqualStrings("\x07process{\"op\":\"exit\"}", n.body(n.at(7)));
+    // The bytes too: lines too large for the free part of the ring but its kept quarter.
+    var b = try Numbered.init(testing.allocator, 500, 64);
+    defer b.deinit(testing.allocator);
+    const big: [90]u8 = @splat('a');
+    const fields = "{\"x\":\"" ++ big ++ "\"}";
+    for (0..4) |_| b.put("file", fields);
+    try testing.expectEqual(@as(usize, 3), b.len);
+    b.putAs("host_reached", fields, .kept);
+    try testing.expectEqual(@as(usize, 4), b.len);
+}
+
+test "a flood of the kernel's file reports never crowds out a process's life, and the boundary's decisions keep their room" {
+    const link = try Link.create(testing.allocator, "/nowhere-silo-test", 7, .{ .bytes_max = 64 * 1024, .entries_max = 64 });
+    defer link.destroy();
+    const tap = link.kernelTap();
+    var r: ring_drain.Record = .{ .ring = .file, .seq = 0, .kind = .write, .flags = 0, .gap_before = 0, .gap_more = false, .generation = 0, .stale = false, .ts = 0, .pid = 9, .pser = 12, .ino = 5, .gen = 1, .tid = 3, .dev = 1, .aux32 = 0, .aux = 0, .text = "", .text_whole = true, .passed_over_before = 0 };
+    for (0..500) |_| tap.record(tap.ctx, &r);
+    r.ring = .proc;
+    r.kind = .exit;
+    tap.record(tap.ctx, &r);
+    const k = link.snapshot(.kernel_ring);
+    try testing.expectEqual(@as(u64, 501), k.next_n - 1);
+    try testing.expectEqual(@as(u64, 501), k.at(k.len - 1).n);
+    try testing.expect(std.mem.indexOf(u8, k.body(k.at(k.len - 1)), "\"op\":\"exit\"") != null);
+    // The boundary: four times the room, and a decision after a flood of other lines is kept.
+    const hook = link.boundaryHook();
+    for (0..400) |_| hook.line_fn(hook.ctx, "{\"t\":1,\"computer\":\"x\",\"kind\":\"lookup\",\"name\":\"a.example\",\"type\":1,\"answer\":\"allowed\"}");
+    hook.line_fn(hook.ctx, "{\"t\":1,\"computer\":\"x\",\"kind\":\"connection\",\"id\":1,\"host\":\"a.example\",\"way\":\"refused\",\"why\":\"not-allowed\"}");
+    const bnd = link.snapshot(.boundary);
+    try testing.expectEqual(@as(usize, 256), bnd.entries.len);
+    try testing.expect(bnd.dropped > 0);
+    try testing.expectEqual(@as(u64, 401), bnd.at(bnd.len - 1).n);
 }
