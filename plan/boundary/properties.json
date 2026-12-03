@@ -34,8 +34,7 @@
       "engine/src/helper/boundary/test/track5_ported_test.zig",
       "engine/src/helper/boundary/test/wave3d_test.zig",
       "engine/src/helper/boundary/test/wave5f_test.zig",
-      "engine/src/helper/boundary/redact.zig",
-      "engine/src/helper/runner/runner_test.zig"
+      "engine/src/helper/boundary/redact.zig"
     ]
   },
   {
