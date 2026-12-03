@@ -788,7 +788,6 @@ const af_inet6 = 10;
 const sock_stream = 1;
 const sock_dgram = 2;
 
-
 /// An IPv4 address the kernel copied in network order into a 32-bit field, IPv4 mapped.
 pub fn v4Of(raw: u32) u128 {
     var bytes: [4]u8 = undefined;

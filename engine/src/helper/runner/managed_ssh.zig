@@ -66,19 +66,23 @@ pub fn ensureKnownHosts(dir: [:0]const u8, computer: u64, sock: [:0]const u8) vo
     }
     var key: Key = undefined;
     peekHostKey(sock, peek_timeout_ms, &key) catch return;
-    var line: [96]u8 = undefined;
-    const text = knownHostsLine(&line, computer, &key);
+    var line: [line_max_len]u8 = undefined;
+    const text = knownHostsLine(&line, computer, &key) orelse return;
     var ssh_buf: sys.PathBuf = undefined;
     const ssh_dir = sys.pathZ(&ssh_buf, "{s}/ssh", .{dir}) catch return;
     sys.mkdirPrivate(ssh_dir) catch return;
     sys.writeFileAtomic(ssh_dir, "known_hosts", text) catch return;
 }
 
-/// `silo-<computer> ssh-ed25519 <base64 of key>` and its end of line.
-pub fn knownHostsLine(out: *[96]u8, computer: u64, key: *const Key) []const u8 {
-    var b64: [std.base64.standard.Encoder.calcSize(key_len)]u8 = undefined;
+const b64_len = std.base64.standard.Encoder.calcSize(key_len);
+/// The longest line `knownHostsLine` writes: the largest computer number, 20 digits.
+pub const line_max_len = "silo-".len + 20 + " ssh-ed25519 ".len + b64_len + 1;
+
+/// `silo-<computer> ssh-ed25519 <base64 of key>` and its end of line; null when `out` is short.
+pub fn knownHostsLine(out: []u8, computer: u64, key: *const Key) ?[]const u8 {
+    var b64: [b64_len]u8 = undefined;
     const enc = std.base64.standard.Encoder.encode(&b64, key);
-    return std.fmt.bufPrint(out, "silo-{d} ssh-ed25519 {s}\n", .{ computer, enc }) catch unreachable;
+    return std.fmt.bufPrint(out, "silo-{d} ssh-ed25519 {s}\n", .{ computer, enc }) catch null;
 }
 
 /// Connects to the SSH server at `sock` and reads its `ssh-ed25519` host key into `out`, within
@@ -306,6 +310,8 @@ const Server = struct {
     listener: Fd = -1,
     script: Script,
     thread: std.Thread = undefined,
+    /// How the server's one connection ended: a client that gives up ends it early.
+    ended: anyerror!void = {},
 
     fn start(s: *Server, dir: []const u8) !void {
         s.path = try sys.pathZ(&s.path_buf, "{s}/ssh.sock", .{dir});
@@ -319,7 +325,7 @@ const Server = struct {
     }
 
     fn serve(s: *Server) void {
-        s.serveOne() catch {};
+        s.ended = s.serveOne();
     }
 
     fn serveOne(s: *Server) !void {
@@ -385,8 +391,20 @@ const Dir = struct {
 
     fn remove(d: *Dir) void {
         var b: sys.PathBuf = undefined;
-        for ([_][]const u8{ "ssh/known_hosts", "ssh.sock" }) |n| sys.unlink(sys.pathZ(&b, "{s}/{s}", .{ d.path, n }) catch continue) catch {};
-        sys.rmdir(sys.pathZ(&b, "{s}/ssh", .{d.path}) catch return) catch {};
+        for ([_][]const u8{ "ssh/known_hosts", "ssh.sock" }) |n| {
+            const p = sys.pathZ(&b, "{s}/{s}", .{ d.path, n }) catch continue;
+            sys.unlink(p) catch |err| switch (err) {
+                // Left behind: the next test's folder has a name of its own.
+                error.WriteFailed => {},
+            };
+        }
+        if (sys.pathZ(&b, "{s}/ssh", .{d.path})) |p| {
+            sys.rmdir(p) catch |err| switch (err) {
+                error.WriteFailed => {},
+            };
+        } else |err| switch (err) {
+            error.NameTooLong => {},
+        }
         d.root.remove();
     }
 
@@ -429,8 +447,10 @@ test "the host key of the guest's SSH is pinned for silo-<computer>, private to 
     var r: Pinned = undefined;
     try pinWith(&r, .{});
     defer r.dir.remove();
-    var want: [96]u8 = undefined;
-    try testing.expectEqualStrings(knownHostsLine(&want, 42, &test_key), r.text() orelse return error.TestUnexpectedResult);
+    var want: [line_max_len]u8 = undefined;
+    try testing.expectEqualStrings(knownHostsLine(&want, 42, &test_key).?, r.text() orelse return error.TestUnexpectedResult);
+    var widest: [line_max_len]u8 = undefined;
+    try testing.expect(knownHostsLine(&widest, std.math.maxInt(u64), &test_key) != null);
     try testing.expect(std.mem.startsWith(u8, r.text().?, "silo-42 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI"));
 }
 

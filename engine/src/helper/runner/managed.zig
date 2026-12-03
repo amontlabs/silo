@@ -174,6 +174,9 @@ pub const Runner = struct {
     /// Held while the guest's SSH host key is pinned: one pin at a time, and never `mutex`, so a
     /// pause or a stop never waits on the guest's SSH.
     ssh_pin_mutex: sys.Mutex = .{},
+    /// Times the matcher refused to decide or finish, its tables full or a count unknown: the
+    /// facts it held then get no opinion in `opinions.jsonl`.
+    undecided: u64 = 0,
     hook: block_hook.Hook = undefined,
     hook_ready: bool = false,
     block: krun.BlockHook = undefined,
@@ -348,7 +351,9 @@ pub const Runner = struct {
     fn noteOpinions(r: *Runner) void {
         const o = if (r.opinions) |*x| x else return;
         const m = r.matcher orelse return;
-        _ = m.decide() catch {};
+        _ = m.decide() catch {
+            r.undecided += 1;
+        };
         o.catchUp(m);
     }
 
@@ -535,8 +540,12 @@ pub const Runner = struct {
         if (r.opinions) |*o| {
             // The computer stopped for good: every fact that can be is decided, and written.
             if (r.matcher) |m| {
-                m.finish() catch {};
-                _ = m.decide() catch {};
+                m.finish() catch {
+                    r.undecided += 1;
+                };
+                _ = m.decide() catch {
+                    r.undecided += 1;
+                };
                 o.catchUp(m);
             }
             o.close();
