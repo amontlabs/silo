@@ -76,8 +76,10 @@ pub const Store = struct {
     dropped_torn_tail: bool = false,
 
     /// Caller-owned `state` and `state_buf` (`state_buf.len == codec.state_size_max`), for
-    /// simulators and tests that reopen the store thousands of times without repeatedly allocating
-    /// and poisoning multi-megabyte buffers.
+    /// simulators and tests that reopen the store thousands of times without repeatedly mapping
+    /// and unmapping multi-megabyte buffers. Reused `state` and `state_buf` are poisoned with
+    /// `0xAA` on open so un-decoded fields still fail recovery checks as they would on fresh
+    /// safe-mode memory.
     pub const Buffers = struct {
         state: *core.State,
         state_buf: []u8,
@@ -94,6 +96,10 @@ pub const Store = struct {
         const state_buf = if (buffers) |b| b.state_buf else try gpa.alloc(u8, codec.state_size_max);
         errdefer if (owns_buffers) gpa.free(state_buf);
         std.debug.assert(state_buf.len == codec.state_size_max);
+        if (!owns_buffers) {
+            @memset(std.mem.asBytes(state), 0xAA);
+            @memset(state_buf, 0xAA);
+        }
         const slot_buf = try gpa.create([slot_size]u8);
         errdefer gpa.destroy(slot_buf);
 
@@ -412,6 +418,7 @@ fn register(alloc: std.mem.Allocator, state: *core.State) !core.input.Body {
 
 /// The state a history reaches after its first `inputs` registers.
 fn expectedDigestInto(alloc: std.mem.Allocator, state: *core.State, history: engine.api.HistoryId, inputs: u64) ![32]u8 {
+    @memset(std.mem.asBytes(state), 0xAA);
     state.init(history);
     while (state.last_input < inputs) _ = try register(alloc, state);
     return engine.api.digest(core.State, state);
@@ -562,17 +569,13 @@ test "a failure or a crash at any call never bricks the store, nor loses a commi
     var next_task: std.atomic.Value(usize) = .init(0);
     var failed: std.atomic.Value(bool) = .init(false);
     const Worker = struct {
+        dbg: std.heap.DebugAllocator(.{}) = .init,
         runs: u64 = 0,
         struck: u64 = 0,
         err: ?anyerror = null,
 
         fn run(self: *@This(), calls_n: usize, tot: usize, next: *std.atomic.Value(usize), fail_flag: *std.atomic.Value(bool)) void {
-            var dbg: std.heap.DebugAllocator(.{}) = .init;
-            defer if (dbg.deinit() == .leak and self.err == null) {
-                self.err = error.MemoryLeak;
-                fail_flag.store(true, .release);
-            };
-            const alloc = dbg.allocator();
+            const alloc = self.dbg.allocator();
             const st = alloc.create(core.State) catch |err| {
                 self.err = err;
                 fail_flag.store(true, .release);
@@ -616,12 +619,19 @@ test "a failure or a crash at any call never bricks the store, nor loses a commi
     }
     states[0].run(calls_total, total_tasks, &next_task, &failed);
     for (threads) |maybe_t| if (maybe_t) |t| t.join();
+    // Deinit each worker's DebugAllocator serially after join so leak reporting cannot race on
+    // Zig's test runner log counter.
+    var leaked = false;
+    for (states[0..n_workers]) |*s| {
+        if (s.dbg.deinit() == .leak) leaked = true;
+    }
     var found: Sweep = .{};
-    for (states[0..n_workers]) |s| {
+    for (states[0..n_workers]) |*s| {
         if (s.err) |err| return err;
         found.runs += s.runs;
         found.struck += s.struck;
     }
+    if (leaked) return error.MemoryLeak;
     try testing.expectEqual(found.runs, found.struck);
 }
 
@@ -692,16 +702,12 @@ test "a start after a failed call makes what it finds durable before it commits 
     var next_task: std.atomic.Value(usize) = .init(0);
     var failed: std.atomic.Value(bool) = .init(false);
     const Worker = struct {
+        dbg: std.heap.DebugAllocator(.{}) = .init,
         runs: u64 = 0,
         err: ?anyerror = null,
 
         fn run(self: *@This(), tot: usize, next: *std.atomic.Value(usize), fail_flag: *std.atomic.Value(bool)) void {
-            var dbg: std.heap.DebugAllocator(.{}) = .init;
-            defer if (dbg.deinit() == .leak and self.err == null) {
-                self.err = error.MemoryLeak;
-                fail_flag.store(true, .release);
-            };
-            const alloc = dbg.allocator();
+            const alloc = self.dbg.allocator();
             const st = alloc.create(core.State) catch |err| {
                 self.err = err;
                 fail_flag.store(true, .release);
@@ -746,11 +752,16 @@ test "a start after a failed call makes what it finds durable before it commits 
     }
     states[0].run(total_tasks, &next_task, &failed);
     for (threads) |maybe_t| if (maybe_t) |t| t.join();
+    var leaked = false;
+    for (states[0..n_workers]) |*s| {
+        if (s.dbg.deinit() == .leak) leaked = true;
+    }
     var runs: u64 = 0;
-    for (states[0..n_workers]) |s| {
+    for (states[0..n_workers]) |*s| {
         if (s.err) |err| return err;
         runs += s.runs;
     }
+    if (leaked) return error.MemoryLeak;
     try testing.expectEqual(total * 3 * crashes.len * 3, runs);
 }
 

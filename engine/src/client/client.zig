@@ -1267,6 +1267,8 @@ test "every failure caught and every case read in this file is named" {
     }
 }
 
+/// Base directory for test sockets: `$ATELIER_TMP` when short enough to keep Unix domain socket
+/// paths well under macOS's 104-byte `sun_path` limit (matching `test/support.zig`), else `/tmp`.
 fn testTmpBase() []const u8 {
     if (sys.getenv("ATELIER_TMP")) |t| {
         const trimmed = std.mem.trimEnd(u8, t, "/");

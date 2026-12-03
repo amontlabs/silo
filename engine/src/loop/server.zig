@@ -2932,41 +2932,17 @@ const HostCalls = struct {
     }
 };
 
-fn answerOneRead(gpa: std.mem.Allocator, e: *Engine, read_call: *const api.ReadCall) !void {
-    const prev_gpa = e.gpa;
-    e.gpa = gpa;
-    defer {
-        e.dropIndexes();
-        e.gpa = prev_gpa;
-    }
-    switch (try e.answer(read_call)) {
-        .reply, .snapshot => {},
-        .text_chunks => |text| gpa.free(text),
-    }
-    switch (e.reply.*) {
-        .read => |r| switch (r) {
-            .refused => |code| {
-                std.debug.print("{t} refused: {t}\n", .{ std.meta.activeTag(read_call.*), code });
-                return error.TestUnexpectedResult;
-            },
-            else => {},
-        },
-        .call => return error.TestUnexpectedResult,
-    }
-}
-
-test "the answers to every read and to an export, every allocation failed" {
-    const setup_gpa = std.testing.allocator;
-    var sim: io.sim_sys.SimSys = .init(setup_gpa, .{});
+fn readsLife(gpa: std.mem.Allocator) !void {
+    var sim: io.sim_sys.SimSys = .init(std.testing.allocator, .{});
     defer sim.deinit();
     const ops = sim.ops();
-    const e = try setup_gpa.create(Engine);
-    defer setup_gpa.destroy(e);
-    try readyForReads(e, setup_gpa, &ops);
+    const e = try std.testing.allocator.create(Engine);
+    defer std.testing.allocator.destroy(e);
+    try readyForReads(e, gpa, &ops);
     defer {
         e.dropIndexes();
         e.rt.close(.crash);
-        setup_gpa.destroy(e.reply);
+        std.testing.allocator.destroy(e.reply);
     }
     // A driver whose computers' records hold file changes: `checkpoints.diff` reads them.
     e.opts.driver.supports_diff = true;
@@ -3010,8 +2986,25 @@ test "the answers to every read and to an export, every allocation failed" {
         .{ .receipts = .{ .@"export" = .{ .target = across, .format = .bundle, .include_record = true, .include_diffs = false, .dest_path = try api.Path.init("/out") } } },
     };
     for (&reads) |*read_call| {
-        try std.testing.checkAllAllocationFailures(setup_gpa, answerOneRead, .{ e, read_call });
+        switch (try e.answer(read_call)) {
+            .reply, .snapshot => {},
+            .text_chunks => |text| gpa.free(text),
+        }
+        switch (e.reply.*) {
+            .read => |r| switch (r) {
+                .refused => |code| {
+                    std.debug.print("{t} refused: {t}\n", .{ std.meta.activeTag(read_call.*), code });
+                    return error.TestUnexpectedResult;
+                },
+                else => {},
+            },
+            .call => return error.TestUnexpectedResult,
+        }
     }
+}
+
+test "the answers to every read and to an export, every allocation failed" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, readsLife, .{});
 }
 
 test "a read the engine has no memory to answer closes its connection, and the engine goes on" {
@@ -3515,14 +3508,24 @@ fn writeRecord(e: *Engine, computer: u64, added: ?[]const struct { []const u8, s
     try scope.commit();
 }
 
-/// Sets up `e` on `ops` with the lineage records the lineage tests read.
-fn setupLineageEngine(e: *Engine, gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
-    try readyForReads(e, gpa, ops);
-    errdefer {
+/// Reads of lineages whose records the test wrote, `gpa` what the reads allocate with.
+fn lineageReads(gpa: std.mem.Allocator) !void {
+    var sim: io.sim_sys.SimSys = .init(std.testing.allocator, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try std.testing.allocator.create(Engine);
+    defer std.testing.allocator.destroy(e);
+    try readyForReads(e, gpa, &ops);
+    defer {
         e.dropIndexes();
         e.rt.close(.crash);
         std.testing.allocator.destroy(e.reply);
     }
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var loaded: Engine.Loaded = .{};
+    defer loaded.deinit(gpa);
     const int = struct {
         fn of(n: i64) std.json.Value {
             return .{ .integer = n };
@@ -3561,133 +3564,35 @@ fn setupLineageEngine(e: *Engine, gpa: std.mem.Allocator, ops: *const sys.Sys) !
     try writeRecord(e, 62, &.{ .{ "parent_computer", int(2) }, .{ "parent_checkpoint", int(6) } }, 112);
     // Set up, not forked: no earlier checkpoint is in its past.
     try writeRecord(e, 61, &.{ .{ "parent_computer", .null }, .{ "parent_checkpoint", .null } }, 111);
-}
 
-const LineageCase = union(enum) {
-    refusal: struct { computer: u64, from: u64, to: u64, code: api.ErrorCode },
-    legacy,
-    through,
-    past_damage,
-    held,
-};
-
-fn runLineageCase(gpa: std.mem.Allocator, e: *Engine, case: LineageCase) !void {
-    const prev_gpa = e.gpa;
-    e.gpa = gpa;
-    defer {
-        e.dropIndexes();
-        e.gpa = prev_gpa;
+    for ([_]u64{ 50, 52, 53, 54, 57, 58, 56 }) |computer| {
+        std.testing.expectEqual(api.ErrorCode.log_damaged, try refusalFor(e, arena, &loaded, spanOf(computer, 1, computer + 50))) catch |err| {
+            std.debug.print("computer {d}\n", .{computer});
+            return err;
+        };
     }
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var loaded: Engine.Loaded = .{};
-    defer loaded.deinit(gpa);
-    switch (case) {
-        .refusal => |r| {
-            std.testing.expectEqual(r.code, try refusalFor(e, arena, &loaded, spanOf(r.computer, r.from, r.to))) catch |err| {
-                std.debug.print("computer {d}\n", .{r.computer});
-                return err;
-            };
-        },
-        .legacy => {
-            const legacy = try receiptFor(e, arena, &loaded, spanOf(55, 1, 105));
-            try expectSameLines(&.{ try recordSpan(e, arena, &loaded, 1, 1, 2), try recordSpan(e, arena, &loaded, 55, null, 105) }, legacy.lines);
-        },
-        .through => {
-            const through = try receiptFor(e, arena, &loaded, spanOf(59, 1, 109));
-            try expectSameLines(&.{try recordSpan(e, arena, &loaded, 59, null, 109)}, through.lines);
-        },
-        .past_damage => {
-            const past_damage = try receiptFor(e, arena, &loaded, spanOf(65, 114, 115));
-            try expectSameLines(&.{try recordSpan(e, arena, &loaded, 65, null, 115)}, past_damage.lines);
-        },
-        .held => {
-            const held = try receiptFor(e, arena, &loaded, spanOf(60, 1, 110));
-            try expectSameLines(&.{try recordSpan(e, arena, &loaded, 60, null, 110)}, held.lines);
-        },
-    }
-}
+    try std.testing.expectEqual(api.ErrorCode.unknown_checkpoint, try refusalFor(e, arena, &loaded, spanOf(62, 1, 112)));
+    try std.testing.expectEqual(api.ErrorCode.unknown_checkpoint, try refusalFor(e, arena, &loaded, spanOf(60, 3, 110)));
+    try std.testing.expectEqual(api.ErrorCode.unknown_checkpoint, try refusalFor(e, arena, &loaded, spanOf(61, 1, 111)));
+    try std.testing.expectEqual(api.ErrorCode.unknown_checkpoint, try refusalFor(e, arena, &loaded, spanOf(59, 7, 109)));
 
-const lineage_cases = [_]LineageCase{
-    .{ .refusal = .{ .computer = 50, .from = 1, .to = 100, .code = .log_damaged } },
-    .{ .refusal = .{ .computer = 52, .from = 1, .to = 102, .code = .log_damaged } },
-    .{ .refusal = .{ .computer = 53, .from = 1, .to = 103, .code = .log_damaged } },
-    .{ .refusal = .{ .computer = 54, .from = 1, .to = 104, .code = .log_damaged } },
-    .{ .refusal = .{ .computer = 57, .from = 1, .to = 107, .code = .log_damaged } },
-    .{ .refusal = .{ .computer = 58, .from = 1, .to = 108, .code = .log_damaged } },
-    .{ .refusal = .{ .computer = 56, .from = 1, .to = 106, .code = .log_damaged } },
-    .{ .refusal = .{ .computer = 62, .from = 1, .to = 112, .code = .unknown_checkpoint } },
-    .{ .refusal = .{ .computer = 60, .from = 3, .to = 110, .code = .unknown_checkpoint } },
-    .{ .refusal = .{ .computer = 61, .from = 1, .to = 111, .code = .unknown_checkpoint } },
-    .{ .refusal = .{ .computer = 59, .from = 7, .to = 109, .code = .unknown_checkpoint } },
-    .legacy,
-    .through,
-    .past_damage,
-    .{ .refusal = .{ .computer = 63, .from = 1, .to = 113, .code = .log_damaged } },
-    .held,
-};
+    const legacy = try receiptFor(e, arena, &loaded, spanOf(55, 1, 105));
+    try expectSameLines(&.{ try recordSpan(e, arena, &loaded, 1, 1, 2), try recordSpan(e, arena, &loaded, 55, null, 105) }, legacy.lines);
+    const through = try receiptFor(e, arena, &loaded, spanOf(59, 1, 109));
+    try expectSameLines(&.{try recordSpan(e, arena, &loaded, 59, null, 109)}, through.lines);
+    const past_damage = try receiptFor(e, arena, &loaded, spanOf(65, 114, 115));
+    try expectSameLines(&.{try recordSpan(e, arena, &loaded, 65, null, 115)}, past_damage.lines);
+    try std.testing.expectEqual(api.ErrorCode.log_damaged, try refusalFor(e, arena, &loaded, spanOf(63, 1, 113)));
+    const held = try receiptFor(e, arena, &loaded, spanOf(60, 1, 110));
+    try expectSameLines(&.{try recordSpan(e, arena, &loaded, 60, null, 110)}, held.lines);
+}
 
 test "a lineage whose records do not agree is damage, and one written before parents were named is followed" {
-    const gpa = std.testing.allocator;
-    var sim: io.sim_sys.SimSys = .init(gpa, .{});
-    defer sim.deinit();
-    const ops = sim.ops();
-    const e = try gpa.create(Engine);
-    defer gpa.destroy(e);
-    try setupLineageEngine(e, gpa, &ops);
-    defer {
-        e.dropIndexes();
-        e.rt.close(.crash);
-        gpa.destroy(e.reply);
-    }
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var loaded: Engine.Loaded = .{};
-    defer loaded.deinit(gpa);
-    for (lineage_cases) |case| switch (case) {
-        .refusal => |r| {
-            std.testing.expectEqual(r.code, try refusalFor(e, arena, &loaded, spanOf(r.computer, r.from, r.to))) catch |err| {
-                std.debug.print("computer {d}\n", .{r.computer});
-                return err;
-            };
-        },
-        .legacy => {
-            const legacy = try receiptFor(e, arena, &loaded, spanOf(55, 1, 105));
-            try expectSameLines(&.{ try recordSpan(e, arena, &loaded, 1, 1, 2), try recordSpan(e, arena, &loaded, 55, null, 105) }, legacy.lines);
-        },
-        .through => {
-            const through = try receiptFor(e, arena, &loaded, spanOf(59, 1, 109));
-            try expectSameLines(&.{try recordSpan(e, arena, &loaded, 59, null, 109)}, through.lines);
-        },
-        .past_damage => {
-            const past_damage = try receiptFor(e, arena, &loaded, spanOf(65, 114, 115));
-            try expectSameLines(&.{try recordSpan(e, arena, &loaded, 65, null, 115)}, past_damage.lines);
-        },
-        .held => {
-            const held = try receiptFor(e, arena, &loaded, spanOf(60, 1, 110));
-            try expectSameLines(&.{try recordSpan(e, arena, &loaded, 60, null, 110)}, held.lines);
-        },
-    };
+    try lineageReads(std.testing.allocator);
 }
 
 test "lineages read across records the test wrote, every allocation failed" {
-    const setup_gpa = std.testing.allocator;
-    var sim: io.sim_sys.SimSys = .init(setup_gpa, .{});
-    defer sim.deinit();
-    const ops = sim.ops();
-    const e = try setup_gpa.create(Engine);
-    defer setup_gpa.destroy(e);
-    try setupLineageEngine(e, setup_gpa, &ops);
-    defer {
-        e.dropIndexes();
-        e.rt.close(.crash);
-        setup_gpa.destroy(e.reply);
-    }
-    for (lineage_cases) |case| {
-        try std.testing.checkAllAllocationFailures(setup_gpa, runLineageCase, .{ e, case });
-    }
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, lineageReads, .{});
 }
 
 /// Fails unless `dir` holds exactly `want`, by name in order.

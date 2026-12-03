@@ -989,7 +989,6 @@ fn sweep(gpa: std.mem.Allocator, planted: Fault, seed: u64, stride: u64) !Sweep 
     var next_task: std.atomic.Value(usize) = .init(0);
     var stop_at: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
     const Ctx = struct {
-        gpa: std.mem.Allocator,
         planted: Fault,
         seed: u64,
         stride: u64,
@@ -998,12 +997,13 @@ fn sweep(gpa: std.mem.Allocator, planted: Fault, seed: u64, stride: u64) !Sweep 
         stop_at: *std.atomic.Value(usize),
     };
     const Worker = struct {
+        dbg: std.heap.DebugAllocator(.{}) = .init,
         local: Sweep = .{},
         fail_idx: usize = std.math.maxInt(usize),
         err: ?anyerror = null,
 
         fn run(self: *@This(), ctx: *const Ctx) void {
-            var arena = std.heap.ArenaAllocator.init(ctx.gpa);
+            var arena = std.heap.ArenaAllocator.init(self.dbg.allocator());
             defer arena.deinit();
             while (true) {
                 const idx = ctx.next_task.fetchAdd(1, .monotonic);
@@ -1013,6 +1013,7 @@ fn sweep(gpa: std.mem.Allocator, planted: Fault, seed: u64, stride: u64) !Sweep 
                 _ = arena.reset(.retain_capacity);
                 const o = runScript(arena.allocator(), ctx.planted, ctx.seed, f) catch |err| {
                     self.err = err;
+                    self.fail_idx = idx;
                     _ = ctx.stop_at.fetchMin(idx, .acq_rel);
                     return;
                 };
@@ -1034,7 +1035,6 @@ fn sweep(gpa: std.mem.Allocator, planted: Fault, seed: u64, stride: u64) !Sweep 
         }
     };
     const ctx: Ctx = .{
-        .gpa = gpa,
         .planted = planted,
         .seed = seed,
         .stride = stride,
@@ -1051,9 +1051,13 @@ fn sweep(gpa: std.mem.Allocator, planted: Fault, seed: u64, stride: u64) !Sweep 
     for (threads) |maybe_t| {
         if (maybe_t) |t| t.join();
     }
+    var leaked = false;
+    for (states[0..n_workers]) |*s| {
+        if (s.dbg.deinit() == .leak) leaked = true;
+    }
     var best_idx: usize = std.math.maxInt(usize);
     var first_err: ?anyerror = null;
-    for (states[0..n_workers]) |s| {
+    for (states[0..n_workers]) |*s| {
         out.runs += s.local.runs;
         out.crashes += s.local.crashes;
         out.full += s.local.full;
@@ -1068,6 +1072,7 @@ fn sweep(gpa: std.mem.Allocator, planted: Fault, seed: u64, stride: u64) !Sweep 
         }
     }
     if (first_err) |err| return err;
+    if (leaked) return error.MemoryLeak;
     return out;
 }
 
@@ -1088,7 +1093,7 @@ pub fn main(init: std.process.Init) !void {
     const seeds = number(args, 2, 32);
     const steps = number(args, 3, 300);
     if (seeds == 0 or steps == 0) usage();
-    const gpa = std.heap.smp_allocator;
+    const gpa = init.gpa;
 
     const swept = try sweep(gpa, .none, first, 1);
     if (swept.v) |v| {
@@ -1105,7 +1110,6 @@ pub fn main(init: std.process.Init) !void {
         var next_seed: std.atomic.Value(u64) = .init(0);
         var stop_at: std.atomic.Value(u64) = .init(std.math.maxInt(u64));
         const RCtx = struct {
-            gpa: std.mem.Allocator,
             first: u64,
             seeds: u64,
             steps: u64,
@@ -1113,12 +1117,13 @@ pub fn main(init: std.process.Init) !void {
             stop_at: *std.atomic.Value(u64),
         };
         const RWorker = struct {
+            dbg: std.heap.DebugAllocator(.{}) = .init,
             fail_seed: u64 = std.math.maxInt(u64),
             v: ?Violation = null,
             err: ?anyerror = null,
 
             fn run(self: *@This(), ctx: *const RCtx) void {
-                var arena = std.heap.ArenaAllocator.init(ctx.gpa);
+                var arena = std.heap.ArenaAllocator.init(self.dbg.allocator());
                 defer arena.deinit();
                 while (true) {
                     const offset = ctx.next_seed.fetchAdd(1, .monotonic);
@@ -1140,7 +1145,6 @@ pub fn main(init: std.process.Init) !void {
             }
         };
         const rctx: RCtx = .{
-            .gpa = gpa,
             .first = first,
             .seeds = seeds,
             .steps = steps,
@@ -1156,15 +1160,20 @@ pub fn main(init: std.process.Init) !void {
         for (rthreads) |maybe_t| {
             if (maybe_t) |t| t.join();
         }
+        var leaked = false;
+        for (rstates[0..n_workers]) |*s| {
+            if (s.dbg.deinit() == .leak) leaked = true;
+        }
         var best_seed: u64 = std.math.maxInt(u64);
         var best_v: ?Violation = null;
-        for (rstates[0..n_workers]) |s| {
+        for (rstates[0..n_workers]) |*s| {
             if (s.err) |err| return err;
             if (s.v != null and s.fail_seed < best_seed) {
                 best_seed = s.fail_seed;
                 best_v = s.v;
             }
         }
+        if (leaked) return error.MemoryLeak;
         if (best_v) |v| {
             std.debug.print("storage-sim: seed {d}: {t} broken at step {d}: {s}\n", .{ best_seed, v.law, v.step, v.text() });
             std.process.exit(1);

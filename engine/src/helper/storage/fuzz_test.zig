@@ -363,16 +363,10 @@ test "every change lands only after its copies, across batches, discards and mom
     var next_seed: std.atomic.Value(usize) = .init(1);
     var failed: std.atomic.Value(bool) = .init(false);
     const Worker = struct {
+        dbg: std.heap.DebugAllocator(.{}) = .init,
         err: ?anyerror = null,
         fn run(self: *@This(), next: *std.atomic.Value(usize), fail_flag: *std.atomic.Value(bool)) void {
-            var dbg: std.heap.DebugAllocator(.{}) = .init;
-            defer {
-                if (dbg.deinit() == .leak and self.err == null) {
-                    self.err = error.MemoryLeak;
-                    fail_flag.store(true, .release);
-                }
-            }
-            const alloc = dbg.allocator();
+            const alloc = self.dbg.allocator();
             while (!fail_flag.load(.acquire)) {
                 const seed = next.fetchAdd(1, .monotonic);
                 if (seed >= seeds_end) return;
@@ -393,7 +387,12 @@ test "every change lands only after its copies, across batches, discards and mom
     for (threads) |maybe_t| {
         if (maybe_t) |t| t.join();
     }
-    for (states[0..n_workers]) |s| {
+    var leaked = false;
+    for (states[0..n_workers]) |*s| {
+        if (s.dbg.deinit() == .leak) leaked = true;
+    }
+    for (states[0..n_workers]) |*s| {
         if (s.err) |err| return err;
     }
+    if (leaked) return error.MemoryLeak;
 }

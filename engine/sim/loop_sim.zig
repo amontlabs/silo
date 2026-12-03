@@ -43,7 +43,6 @@
 //! ```
 
 const std = @import("std");
-const builtin = @import("builtin");
 const engine = @import("engine");
 const io = @import("io");
 const recorder = @import("recorder");
@@ -1806,7 +1805,6 @@ pub fn sweep(gpa: Allocator, opts: Options, stride: u64, stats: *Stats) !?Violat
     var stop_at: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
 
     const Ctx = struct {
-        gpa: Allocator,
         opts: Options,
         stride: u64,
         total: u64,
@@ -1815,6 +1813,7 @@ pub fn sweep(gpa: Allocator, opts: Options, stride: u64, stats: *Stats) !?Violat
         stop_at: *std.atomic.Value(usize),
     };
     const Worker = struct {
+        dbg: std.heap.DebugAllocator(.{}) = .init,
         local: Stats = .{},
         fail_idx: usize = std.math.maxInt(usize),
         fail_k: u64 = 0,
@@ -1824,16 +1823,10 @@ pub fn sweep(gpa: Allocator, opts: Options, stride: u64, stats: *Stats) !?Violat
         err: ?anyerror = null,
 
         fn run(self: *@This(), ctx: *const Ctx) void {
-            var dbg: std.heap.DebugAllocator(.{}) = .init;
-            defer if (builtin.is_test) {
-                if (dbg.deinit() == .leak and self.err == null) {
-                    self.err = error.MemoryLeak;
-                    _ = ctx.stop_at.fetchMin(0, .acq_rel);
-                }
-            };
-            const alloc = if (builtin.is_test) dbg.allocator() else ctx.gpa;
+            const alloc = self.dbg.allocator();
             const buffers = loop.runtime.Buffers.init(alloc) catch |err| {
                 self.err = err;
+                self.fail_idx = 0;
                 _ = ctx.stop_at.fetchMin(0, .acq_rel);
                 return;
             };
@@ -1868,7 +1861,6 @@ pub fn sweep(gpa: Allocator, opts: Options, stride: u64, stats: *Stats) !?Violat
         }
     };
     const ctx: Ctx = .{
-        .gpa = gpa,
         .opts = opts,
         .stride = stride,
         .total = total,
@@ -1885,6 +1877,12 @@ pub fn sweep(gpa: Allocator, opts: Options, stride: u64, stats: *Stats) !?Violat
     for (threads) |maybe_t| {
         if (maybe_t) |t| t.join();
     }
+    // Deinit each worker's DebugAllocator serially after join so leak logging never races on the
+    // test runner's error counter.
+    var leaked = false;
+    for (states[0..n_workers]) |*s| {
+        if (s.dbg.deinit() == .leak) leaked = true;
+    }
     var best_idx: usize = std.math.maxInt(usize);
     var best_worker: ?usize = null;
     for (states[0..n_workers], 0..) |*s, i| {
@@ -1897,7 +1895,7 @@ pub fn sweep(gpa: Allocator, opts: Options, stride: u64, stats: *Stats) !?Violat
     if (best_worker) |bi| {
         const s = &states[bi];
         if (s.err) |err| {
-            std.debug.print("call {d} of {d}, {t}: {t}\n", .{ s.fail_k, total, s.fail_effect, err });
+            if (s.fail_k != 0) std.debug.print("call {d} of {d}, {t}: {t}\n", .{ s.fail_k, total, s.fail_effect, err });
             return err;
         }
         if (s.v) |v| {
@@ -1905,6 +1903,10 @@ pub fn sweep(gpa: Allocator, opts: Options, stride: u64, stats: *Stats) !?Violat
             return v;
         }
     }
+    for (states[0..n_workers]) |*s| {
+        if (s.err) |err| return err;
+    }
+    if (leaked) return error.MemoryLeak;
     return null;
 }
 
@@ -2437,7 +2439,7 @@ pub fn main(init: std.process.Init) !void {
     const steps = number(args, 3, 2000);
     const stride = number(args, 4, 1);
     if (seeds == 0 or steps == 0 or stride == 0) usage();
-    const gpa = std.heap.smp_allocator;
+    const gpa = init.gpa;
     var stats: Stats = .{};
     var failed = false;
     if (try sweep(gpa, .{ .seed = first }, stride, &stats)) |_| failed = true;
@@ -2466,36 +2468,38 @@ pub fn main(init: std.process.Init) !void {
         var next_task: std.atomic.Value(usize) = .init(0);
         var stop_at: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
         const TCtx = struct {
-            gpa: Allocator,
             steps: u64,
             tasks: []const Task,
             next_task: *std.atomic.Value(usize),
             stop_at: *std.atomic.Value(usize),
         };
         const TWorker = struct {
+            dbg: std.heap.DebugAllocator(.{}) = .init,
             local: Stats = .{},
             fail_idx: usize = std.math.maxInt(usize),
             v: ?Violation = null,
             err: ?anyerror = null,
 
             fn run(self: *@This(), ctx: *const TCtx) void {
-                const buffers = loop.runtime.Buffers.init(ctx.gpa) catch |err| {
+                const alloc = self.dbg.allocator();
+                const buffers = loop.runtime.Buffers.init(alloc) catch |err| {
                     self.err = err;
+                    self.fail_idx = 0;
                     _ = ctx.stop_at.fetchMin(0, .acq_rel);
                     return;
                 };
-                defer buffers.deinit(ctx.gpa);
+                defer buffers.deinit(alloc);
                 while (true) {
                     const idx = ctx.next_task.fetchAdd(1, .monotonic);
                     if (idx >= ctx.tasks.len or idx >= ctx.stop_at.load(.acquire)) return;
                     const t = ctx.tasks[idx];
                     const res: anyerror!?Violation = switch (t.kind) {
-                        .random => runRandom(ctx.gpa, .{ .seed = t.seed, .buffers = buffers }, ctx.steps, &self.local),
-                        .diff_random => differentialWithBuffers(ctx.gpa, t.seed, ctx.steps / 4, .none, buffers, &self.local),
-                        .stops_random => stopsDifferentialWithBuffers(ctx.gpa, t.seed, ctx.steps / 4, .none, buffers, &self.local),
-                        .diff_script => differentialWithBuffers(ctx.gpa, t.seed, null, .none, buffers, &self.local),
-                        .stops_script => stopsDifferentialWithBuffers(ctx.gpa, t.seed, null, .none, buffers, &self.local),
-                        .rebuild => runActions(ctx.gpa, .{ .seed = t.seed, .buffers = buffers }, &rebuild_scenario, null, .lose_all, &self.local),
+                        .random => runRandom(alloc, .{ .seed = t.seed, .buffers = buffers }, ctx.steps, &self.local),
+                        .diff_random => differentialWithBuffers(alloc, t.seed, ctx.steps / 4, .none, buffers, &self.local),
+                        .stops_random => stopsDifferentialWithBuffers(alloc, t.seed, ctx.steps / 4, .none, buffers, &self.local),
+                        .diff_script => differentialWithBuffers(alloc, t.seed, null, .none, buffers, &self.local),
+                        .stops_script => stopsDifferentialWithBuffers(alloc, t.seed, null, .none, buffers, &self.local),
+                        .rebuild => runActions(alloc, .{ .seed = t.seed, .buffers = buffers }, &rebuild_scenario, null, .lose_all, &self.local),
                     };
                     const maybe_v = res catch |err| {
                         self.err = err;
@@ -2513,7 +2517,6 @@ pub fn main(init: std.process.Init) !void {
             }
         };
         const tctx: TCtx = .{
-            .gpa = gpa,
             .steps = steps,
             .tasks = tasks,
             .next_task = &next_task,
@@ -2527,6 +2530,10 @@ pub fn main(init: std.process.Init) !void {
         tstates[0].run(&tctx);
         for (tthreads) |maybe_t| {
             if (maybe_t) |t| t.join();
+        }
+        var leaked = false;
+        for (tstates[0..n_workers]) |*s| {
+            if (s.dbg.deinit() == .leak) leaked = true;
         }
         var best_idx: usize = std.math.maxInt(usize);
         var best_worker: ?usize = null;
@@ -2552,7 +2559,12 @@ pub fn main(init: std.process.Init) !void {
                 }
                 failed = true;
             }
+        } else {
+            for (tstates[0..n_workers]) |*s| {
+                if (s.err) |err| return err;
+            }
         }
+        if (leaked) return error.MemoryLeak;
     }
     std.debug.print("loop-sim: {d} values refilled, {d} acknowledged lines checked, {d} receipts compared, {d} engine/ lost and {d} put back\n", .{ stats.values_refilled, stats.acked_lines_checked, stats.receipts_compared, stats.engines_lost, stats.engines_put_back });
     std.debug.print("loop-sim: {d} runs, {d} faults struck, {d} actions, {d} inputs acknowledged, {d} starts, {d} stops by a fault, {d} crashes, {d} warm restarts, {d} saves, {d} segments rotated, {d} scopes verified, {d} calls refused, {d} values redacted, {d} wall jumps, {d} record files compared, {d} bytes scanned for secrets, {d} stops before lines ({d} of registers, {d} of programs' words, {d} of ticks that expired a link), {d} lines compared after them\n", .{

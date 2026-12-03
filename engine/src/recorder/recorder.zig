@@ -16,7 +16,6 @@
 //! The root of the `recorder` module.
 
 const std = @import("std");
-const engine = @import("engine");
 const io = @import("io");
 
 pub const segment = @import("segment.zig");
@@ -1411,6 +1410,7 @@ test "a failure or a crash at any call of the recorder never loses a committed l
     var stop_at: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
 
     const Worker = struct {
+        dbg: std.heap.DebugAllocator(.{}) = .init,
         local_runs: u64 = 0,
         fail_idx: usize = std.math.maxInt(usize),
         fail_k: u64 = 0,
@@ -1420,12 +1420,7 @@ test "a failure or a crash at any call of the recorder never loses a committed l
         err: ?anyerror = null,
 
         fn run(self: *@This(), calls_n: u64, task_count: usize, next: *std.atomic.Value(usize), stop: *std.atomic.Value(usize)) void {
-            var dbg: std.heap.DebugAllocator(.{}) = .init;
-            defer if (dbg.deinit() == .leak and self.err == null) {
-                self.err = error.MemoryLeak;
-                _ = stop.fetchMin(0, .acq_rel);
-            };
-            const alloc = dbg.allocator();
+            const alloc = self.dbg.allocator();
             while (true) {
                 const idx = next.fetchAdd(1, .monotonic);
                 if (idx >= task_count or idx >= stop.load(.acquire)) return;
@@ -1510,6 +1505,10 @@ test "a failure or a crash at any call of the recorder never loses a committed l
     }
     states[0].run(total, total_tasks, &next_task, &stop_at);
     for (threads) |maybe_t| if (maybe_t) |t| t.join();
+    var leaked = false;
+    for (states[0..n_workers]) |*s| {
+        if (s.dbg.deinit() == .leak) leaked = true;
+    }
     var runs: u64 = 0;
     var best_idx: usize = std.math.maxInt(usize);
     var best_worker: ?usize = null;
@@ -1529,6 +1528,10 @@ test "a failure or a crash at any call of the recorder never loses a committed l
         }
         return s.err.?;
     }
+    for (states[0..n_workers]) |*s| {
+        if (s.err) |err| return err;
+    }
+    if (leaked) return error.MemoryLeak;
     try testing.expectEqual(total * 2 * std.enums.values(io.sim_sys.Effect).len, runs);
 }
 
@@ -1639,6 +1642,7 @@ test "a start after a failed call makes what it finds durable before it commits 
     var stop_at: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
 
     const Worker = struct {
+        dbg: std.heap.DebugAllocator(.{}) = .init,
         local_runs: u64 = 0,
         fail_idx: usize = std.math.maxInt(usize),
         fail_k: u64 = 0,
@@ -1650,12 +1654,7 @@ test "a start after a failed call makes what it finds durable before it commits 
         err: ?anyerror = null,
 
         fn run(self: *@This(), task_count: usize, next: *std.atomic.Value(usize), stop_flag: *std.atomic.Value(usize)) void {
-            var dbg: std.heap.DebugAllocator(.{}) = .init;
-            defer if (dbg.deinit() == .leak and self.err == null) {
-                self.err = error.MemoryLeak;
-                _ = stop_flag.fetchMin(0, .acq_rel);
-            };
-            const alloc = dbg.allocator();
+            const alloc = self.dbg.allocator();
             while (true) {
                 const idx = next.fetchAdd(1, .monotonic);
                 if (idx >= task_count or idx >= stop_flag.load(.acquire)) return;
@@ -1747,6 +1746,10 @@ test "a start after a failed call makes what it finds durable before it commits 
     }
     states[0].run(total_tasks, &next_task, &stop_at);
     for (threads) |maybe_t| if (maybe_t) |t| t.join();
+    var leaked = false;
+    for (states[0..n_workers]) |*s| {
+        if (s.dbg.deinit() == .leak) leaked = true;
+    }
     var runs: u64 = 0;
     var best_idx: usize = std.math.maxInt(usize);
     var best_worker: ?usize = null;
@@ -1766,6 +1769,10 @@ test "a start after a failed call makes what it finds durable before it commits 
         }
         return s.err.?;
     }
+    for (states[0..n_workers]) |*s| {
+        if (s.err) |err| return err;
+    }
+    if (leaked) return error.MemoryLeak;
     try testing.expectEqual(total * 3 * std.enums.values(io.sim_sys.Crash).len * 3, runs);
 }
 
@@ -2195,6 +2202,7 @@ test "after a failure or a crash at any call, the blocks a start makes, and the 
     var stop_at: std.atomic.Value(usize) = .init(std.math.maxInt(usize));
 
     const Worker = struct {
+        dbg: std.heap.DebugAllocator(.{}) = .init,
         local_runs: u64 = 0,
         fail_idx: usize = std.math.maxInt(usize),
         fail_k: u64 = 0,
@@ -2203,18 +2211,15 @@ test "after a failure or a crash at any call, the blocks a start makes, and the 
         err: ?anyerror = null,
 
         fn run(self: *@This(), task_count: usize, next: *std.atomic.Value(usize), stop_flag: *std.atomic.Value(usize)) void {
-            var dbg: std.heap.DebugAllocator(.{}) = .init;
-            defer if (dbg.deinit() == .leak and self.err == null) {
-                self.err = error.MemoryLeak;
-                _ = stop_flag.fetchMin(0, .acq_rel);
-            };
-            const gpa = dbg.allocator();
+            const gpa = self.dbg.allocator();
             while (true) {
                 const idx = next.fetchAdd(1, .monotonic);
                 if (idx >= task_count or idx >= stop_flag.load(.acquire)) return;
                 const k: u64 = @intCast(idx / effects.len + 1);
                 const effect = effects[idx % effects.len];
-                var prng: std.Random.DefaultPrng = .init(17 ^ (k *% 0x9e3779b97f4a7c15) ^ @as(u64, @backingInt(effect)));
+                // Independent deterministic per-case seed (idx 0 starts at 17) so parallel workers
+                // never share PRNG state while each `(k, effect)` stays reproducible.
+                var prng: std.Random.DefaultPrng = .init(17 +% @as(u64, @intCast(idx)) *% 0x9e3779b97f4a7c15);
                 const r = prng.random();
                 var sim: SimSys = .init(gpa, .{ .seed = 3 *% 104_729 +% k });
                 defer sim.deinit();
@@ -2305,6 +2310,10 @@ test "after a failure or a crash at any call, the blocks a start makes, and the 
     }
     states[0].run(total_tasks, &next_task, &stop_at);
     for (threads) |maybe_t| if (maybe_t) |t| t.join();
+    var leaked = false;
+    for (states[0..n_workers]) |*s| {
+        if (s.dbg.deinit() == .leak) leaked = true;
+    }
     var runs: u64 = 0;
     var best_idx: usize = std.math.maxInt(usize);
     var best_worker: ?usize = null;
@@ -2324,6 +2333,10 @@ test "after a failure or a crash at any call, the blocks a start makes, and the 
         }
         return s.err.?;
     }
+    for (states[0..n_workers]) |*s| {
+        if (s.err) |err| return err;
+    }
+    if (leaked) return error.MemoryLeak;
     try testing.expectEqual(total * std.enums.values(io.sim_sys.Effect).len, runs);
 }
 

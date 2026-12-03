@@ -4,7 +4,8 @@
 
 const std = @import("std");
 
-/// Slicing-by-8 CRC32C tables (Castagnoli, reflected polynomial `0x82F6_3B78`).
+/// Slicing-by-8 CRC32C tables (Castagnoli, reflected polynomial `0x82F6_3B78`). Kept local here
+/// because `storage` intentionally does not import `engine`/`protocol`.
 const tables: [8][256]u32 = blk: {
     @setEvalBranchQuota(50_000);
     const poly: u32 = 0x82F6_3B78;

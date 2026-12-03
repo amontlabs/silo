@@ -103,7 +103,9 @@ pub fn frameVerdict(err: FrameError) FrameVerdict {
     };
 }
 
-/// Slicing-by-8 CRC32C tables (Castagnoli, reflected polynomial `0x82F6_3B78`).
+/// Slicing-by-8 CRC32C tables (Castagnoli, reflected polynomial `0x82F6_3B78`). Kept local here
+/// because `protocol` has no dependency on `helper/storage`, which keeps its own table for the
+/// same reason.
 const crc32c_tables: [8][256]u32 = blk: {
     @setEvalBranchQuota(50_000);
     const poly: u32 = 0x82F6_3B78;

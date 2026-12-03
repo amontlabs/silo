@@ -30,8 +30,10 @@ const input = core.input;
 const sys = io.sys;
 const keychain = io.keychain;
 
-/// Caller-owned reusable buffers for `Runtime.open`, avoiding repeated multi-MB allocations and
-/// safety-poisoning across thousands of simulated restarts.
+/// Caller-owned reusable buffers for `Runtime.open`, avoiding repeated multi-MB `mmap`/`munmap`
+/// cycles across thousands of simulated restarts. `Store.openWithBuffers` and `Runtime.open`
+/// poison reused `state`, `outputs`, `body_buf` and `request` with `0xAA` on open so un-decoded
+/// or uninitialized fields still fail recovery checks as on fresh safe-mode allocations.
 pub const Buffers = struct {
     store: store_mod.Store.Buffers,
     vault_base: []secret_vault.Entry,
@@ -230,6 +232,9 @@ pub const Runtime = struct {
         rt.awake_at_start = try ops.awakeNs();
         if (opts.buffers) |b| {
             rt.owns_buffers = false;
+            @memset(std.mem.asBytes(b.outputs), 0xAA);
+            @memset(b.body_buf, 0xAA);
+            @memset(std.mem.asBytes(b.request), 0xAA);
             rt.outputs = b.outputs;
             rt.body_buf = b.body_buf;
             rt.request = b.request;
