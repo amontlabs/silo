@@ -22,6 +22,7 @@ pub const recording = @import("recording.zig");
 pub const inputs = @import("inputs.zig");
 pub const runtime = @import("runtime.zig");
 pub const receipt_index = @import("receipt_index.zig");
+pub const record_server = @import("record_server.zig");
 
 const api = engine.api;
 const core = engine.core;
@@ -197,6 +198,9 @@ pub const Engine = struct {
     wake: sys.Wake,
     listen_fd: sys.Fd,
     conns: [conns_max]Conn = @splat(.{}),
+    /// `{data}/run/record.sock`, where the helpers send their computers' lines, which never
+    /// reach the core.
+    records: record_server.Server,
     stop_requested: std.atomic.Value(bool) = .init(false),
     stats: Stats = .{},
     next_clock_ns: u64,
@@ -270,6 +274,14 @@ pub const Engine = struct {
             // A listening socket that waits would hold up the loop on every caller.
             error.NonBlockingFailed => return error.ListenFailed,
         };
+        var record_buf: sys.PathBuf = undefined;
+        const record_sock = self.rt.dir.recordSocketPath(&record_buf) catch |err| switch (err) {
+            error.NameTooLong => return error.SocketPathTooLong,
+        };
+        self.records = record_server.Server.open(gpa, record_sock, self.recordTarget(), opts.io_timeout_ms) catch |err| switch (err) {
+            error.SocketPathTooLong => return error.SocketPathTooLong,
+            error.ListenFailed => return error.ListenFailed,
+        };
         return self;
     }
 
@@ -294,6 +306,18 @@ pub const Engine = struct {
             error.DataDirectoryGone, error.ReadFailed => {},
         };
         socket.close(self.listen_fd);
+        self.records.close();
+        var record_buf: sys.PathBuf = undefined;
+        const record_sock = self.rt.dir.recordSocketPath(&record_buf) catch |err| switch (err) {
+            error.NameTooLong => @as(?[:0]const u8, null),
+        };
+        if (record_sock) |p| if (self.rt.dir.checkInPlace()) |_| {
+            socket.removeSocketFile(p) catch |err| switch (err) {
+                error.WriteFailed => {},
+            };
+        } else |err| switch (err) {
+            error.DataDirectoryGone, error.ReadFailed => {},
+        };
         std.crypto.secureZero(u8, self.out_buf);
         std.crypto.secureZero(u8, std.mem.asBytes(self.read_request));
         std.crypto.secureZero(u8, std.mem.asBytes(self.reply));
@@ -311,6 +335,42 @@ pub const Engine = struct {
         }
         const gpa = self.gpa;
         gpa.destroy(self);
+    }
+
+    /// What the record's server is given of the engine: each computer's counts, and the check
+    /// of its peers.
+    fn recordTarget(self: *Engine) record_server.Target {
+        return .{ .ctx = self, .counts_fn = recordCounts, .allows_fn = recordAllows };
+    }
+
+    /// The counts of `computer`'s sources, for a computer the engine holds.
+    fn recordCounts(ctx: *anyopaque, computer: u64) ?*record_server.Counts {
+        const self: *Engine = @ptrCast(@alignCast(ctx));
+        const id: api.ComputerId = @fromBackingInt(computer);
+        _ = indexOf(&self.rt.store.state.computers, id) orelse return null;
+        const sc = self.rt.recording.countsFor(computer) catch |err| switch (err) {
+            // Its record cannot be opened or read now: the source is closed, and comes again.
+            else => return null,
+        };
+        return &sc.counts;
+    }
+
+    fn recordAllows(ctx: *anyopaque, fd: sys.Fd) bool {
+        const self: *Engine = @ptrCast(@alignCast(ctx));
+        return self.opts.peer_auth.allows(self.ops, fd);
+    }
+
+    /// The awake time `now` passed for every count open: a source silent past its interval gets
+    /// a silence. What it wrote is made durable and answered.
+    fn tickCounts(self: *Engine, now: u64) void {
+        var it = self.rt.recording.counts.iterator();
+        while (it.next()) |kv| {
+            kv.value_ptr.*.counts.tick(now) catch |err| switch (err) {
+                // The silence is written at the next tick.
+                else => continue,
+            };
+            self.records.flushCounts(kv.key_ptr.*, now);
+        }
     }
 
     /// What a driver may read of the engine while it is handed an effect, on this thread.
@@ -372,7 +432,7 @@ pub const Engine = struct {
         self.tellSinkLive();
         for (self.rt.store.state.operations.constSlice()) |*op| self.issue(&op.effectRow());
         self.next_clock_ns = (try self.awake()) + ms(self.opts.clock_interval_ms);
-        var fds: [conns_max + 2]socket.PollFd = undefined;
+        var fds: [conns_max + 2 + record_server.conns_max + 1]socket.PollFd = undefined;
         var owners: [conns_max + 2]?usize = undefined;
         while (!self.stop_requested.load(.acquire)) {
             self.stats.add(.turns, 1);
@@ -380,6 +440,7 @@ pub const Engine = struct {
             try self.tickClock();
             const now = try self.awake();
             self.expireConns(now);
+            self.records.expire(now);
             if (self.accept_paused_until) |until| {
                 if (now >= until) self.accept_paused_until = null;
             }
@@ -402,6 +463,10 @@ pub const Engine = struct {
                 n += 1;
                 wait_ns = @min(wait_ns, self.deadlineOf(c) -| now);
             }
+            // The helpers' sockets come after the callers'.
+            const callers_end = n;
+            n += self.records.fillPoll(fds[n..]);
+            if (self.records.deadline()) |d| wait_ns = @min(wait_ns, d -| now);
             const timeout: i32 = @intCast(@min(wait_ns / std.time.ns_per_ms + 1, 60_000));
             // A wait that fails would fail again at once, for ever: the loop stops with its name
             // instead of turning without waiting. One a signal cut short finds nothing ready.
@@ -413,7 +478,8 @@ pub const Engine = struct {
             _ = try self.awake();
             if (fds[0].revents != 0) self.wake.drain();
             if (fds[1].revents & socket.poll_in != 0) try self.acceptAll();
-            for (fds[2..n], owners[2..n]) |pfd, owner| {
+            self.records.onPoll(fds[callers_end..n], self.now_ns);
+            for (fds[2..callers_end], owners[2..callers_end]) |pfd, owner| {
                 if (pfd.revents == 0) continue;
                 const c = &self.conns[owner.?];
                 if (!c.live()) continue;
@@ -880,6 +946,7 @@ pub const Engine = struct {
         if (now < self.next_clock_ns) return;
         self.next_clock_ns = now + ms(self.opts.clock_interval_ms);
         try self.rt.tick(now, DriverSink{ .engine = self });
+        self.tickCounts(now);
     }
 
     // -----------------------------------------------------------------------------------------

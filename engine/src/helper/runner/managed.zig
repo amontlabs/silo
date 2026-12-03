@@ -14,9 +14,13 @@
 //! 4. **Machine.** The kernel and its command line (` silo.fork=<token>` when the folder holds a
 //!    fork's token, so a fork makes its own SSH host keys), the root disk with the write hook,
 //!    the report ring, the network link, vsock (SSH on 22, the `BROWSER` links on 2201, the
-//!    callbacks on 2202), hvc0 on a pty read into `console.log`, a balloon, a random number
-//!    device and the stop device.
+//!    callbacks on 2202, the boundary's authority on 2203), hvc0 on a pty read into
+//!    `console.log`, a balloon, a random number device and the stop device.
 //! 5. **Control.** `{data}/h/<hex16>.sock`, served to every connection at once (`serve.zig`).
+//!
+//! From the start, the lines of the boundary, the disk tap and Silo's kernel go to the engine's
+//! recorder on `{data}/run/record.sock`, and the matcher's opinions to
+//! `{computer}/opinions.jsonl` (`managed_record.zig`).
 //!
 //! The machine then runs on the calling thread. When the guest powers off, libkrun ends the
 //! process, and the lock goes with it. A stand-in for libkrun returns instead, and `deinit` tears
@@ -35,6 +39,7 @@ const serve = @import("serve.zig");
 const process = @import("process.zig");
 const net_mod = @import("managed_net.zig");
 const signin_mod = @import("managed_signin.zig");
+const record_mod = @import("managed_record.zig");
 
 const c = std.c;
 const sys = io.sys;
@@ -80,6 +85,8 @@ pub const Options = struct {
     lock_poll_ms: u32 = 100,
     /// How often the supervisor looks at gvproxy and the store.
     tick_ms: u32 = 250,
+    /// The link of the computer's lines to the engine's recorder.
+    record: record_mod.Options = .{},
 };
 
 pub const Claimed = enum {
@@ -164,6 +171,10 @@ pub const Runner = struct {
     hook: block_hook.Hook = undefined,
     hook_ready: bool = false,
     block: krun.BlockHook = undefined,
+
+    // The record.
+    link: ?*record_mod.Link = null,
+    opinions: ?record_mod.Opinions = null,
 
     // Network.
     net: net_mod.Net,
@@ -256,6 +267,7 @@ pub const Runner = struct {
     /// Opens the storage, the network and the machine, and publishes the control socket.
     pub fn start(r: *Runner) !void {
         r.wake = try sys.Wake.init();
+        try r.startRecord();
         try r.startStorage();
         r.net_started = true;
         try r.net.start(r.dir(), &r.helper.applied, &.{}, r.opts.gvproxy, r.opts.lifeline, &r.helper.leased.policy, &r.helper.applied);
@@ -270,6 +282,16 @@ pub const Runner = struct {
         r.threads[0] = try std.Thread.spawn(.{}, tickLoop, .{r});
         if (r.region != null) r.threads[1] = try std.Thread.spawn(.{}, ringLoop, .{r});
         if (r.pty != null) r.threads[2] = try std.Thread.spawn(.{}, consoleLoop, .{r});
+    }
+
+    /// The link to the engine's recorder, which waits for the engine when it is not there, and
+    /// the file of the matcher's opinions.
+    fn startRecord(r: *Runner) !void {
+        const l = try record_mod.Link.create(r.gpa, r.opts.data, r.opts.computer, r.opts.record);
+        r.link = l;
+        try l.start();
+        r.net.lines = l.boundaryHook();
+        r.opinions = try record_mod.Opinions.open(r.dir(), l.process);
     }
 
     fn startStorage(r: *Runner) !void {
@@ -291,6 +313,7 @@ pub const Runner = struct {
         r.matcher = m;
         try m.init(root_devs[0], 0);
         r.bridge = try ring_matcher.Bridge.init(m, 1, .{ .devs = &root_devs, .bytes = r.disk_bytes });
+        if (r.link) |l| r.bridge.tap = l.kernelTap();
         r.bridge_ready = true;
         // The observer reads ext4's journal; a disk it cannot read leaves the file facts out.
         const obs = try r.gpa.create(observer.Observer);
@@ -309,7 +332,16 @@ pub const Runner = struct {
         const r: *Runner = @ptrCast(@alignCast(ctx));
         r.bridge_mutex.lock();
         defer r.bridge_mutex.unlock();
+        if (r.link) |l| l.diskEvent(ev, r.obs);
         r.bridge.onDiskEvent(ev);
+        r.noteOpinions();
+    }
+
+    /// Appends the opinions the matcher decided since the last time; under `bridge_mutex`.
+    fn noteOpinions(r: *Runner) void {
+        const o = if (r.opinions) |*x| x else return;
+        const m = r.matcher orelse return;
+        o.catchUp(m);
     }
 
     /// The command line: Silo's, with the fork's token when the folder holds one.
@@ -345,11 +377,14 @@ pub const Runner = struct {
         var ssh_buf: sys.PathBuf = undefined;
         var links_buf: sys.PathBuf = undefined;
         var cb_buf: sys.PathBuf = undefined;
+        var ca_buf: sys.PathBuf = undefined;
         const ports = [_]krun.VsockPort{
             .{ .port = 22, .path = try r.pathIn(&ssh_buf, "ssh.sock"), .listen = true },
             // The guest connects out: libkrun connects to the helper's socket.
             .{ .port = signin_mod.browser_port, .path = try r.pathIn(&links_buf, "signin.sock"), .listen = false },
             .{ .port = signin_mod.callback_port, .path = try r.pathIn(&cb_buf, "callback.sock"), .listen = true },
+            // The guest reads the boundary's authority: libkrun connects to the helper's socket.
+            .{ .port = net_mod.ca_port, .path = try r.pathIn(&ca_buf, "ca.sock"), .listen = false },
         };
         var console: krun.Console = .log;
         if (r.opts.pty) {
@@ -486,6 +521,14 @@ pub const Runner = struct {
         r.obs = null;
         if (r.hook_ready) r.hook.deinit();
         r.hook_ready = false;
+        // Every source has stopped: each count ends with its final number.
+        if (r.link) |l| l.destroy();
+        r.link = null;
+        if (r.opinions) |*o| {
+            if (r.matcher) |m| o.catchUp(m);
+            o.close();
+        }
+        r.opinions = null;
         if (r.store) |*s| s.deinit();
         r.store = null;
         if (r.sio) |*s| s.deinit();
@@ -585,6 +628,7 @@ pub const Runner = struct {
         const reader = if (r.reader) |*x| x else return;
         _ = r.bridge.drainRings(reader, region, 1024);
         r.bridge.flushFacts();
+        r.noteOpinions();
     }
 
     /// hvc0's bytes, escaped and budgeted, into `console.log`.
@@ -1038,4 +1082,5 @@ test "a computer's MAC address is locally administered, unicast, and its own" {
 test {
     _ = net_mod;
     _ = signin_mod;
+    _ = record_mod;
 }

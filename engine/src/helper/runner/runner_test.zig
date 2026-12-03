@@ -1305,3 +1305,77 @@ test "a callback port opened after the ports closed is refused, and holds nothin
     var addr: c.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, port), .addr = std.mem.nativeToBig(u32, 0x7f000001) };
     try testing.expectEqual(@as(c_int, 0), c.bind(fd, @ptrCast(&addr), @sizeOf(c.sockaddr.in)));
 }
+
+test "the boundary's authority is written as PEM with no key, and ca.sock serves exactly that text and closes" {
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    // The guest connects out to read it: libkrun connects to the helper's socket.
+    try testing.expect(std.mem.endsWith(u8, Fake.portPath(2203).?, "/ca.sock"));
+    try testing.expect(!Fake.portListens(2203).?);
+
+    var pb: sys.PathBuf = undefined;
+    const pem_path = try sys.pathZ(&pb, "{s}/authority.pem", .{w.dir()});
+    var file: [8192]u8 = undefined;
+    const fd = try sys.open(pem_path, .read);
+    const n = try sys.readFull(fd, &file);
+    sys.close(fd);
+    const pem = file[0..n];
+    try testing.expect(std.mem.startsWith(u8, pem, "-----BEGIN CERTIFICATE-----\n"));
+    try testing.expect(std.mem.endsWith(u8, pem, "-----END CERTIFICATE-----\n"));
+    try testing.expect(std.mem.indexOf(u8, pem, "PRIVATE") == null);
+    // Its base64 is the authority's certificate, and only it.
+    const shared = run.r.net.shared orelse return error.TestUnexpectedResult;
+    const body = pem["-----BEGIN CERTIFICATE-----\n".len .. pem.len - "-----END CERTIFICATE-----\n".len];
+    var joined: [8192]u8 = undefined;
+    var jn: usize = 0;
+    var lines = std.mem.splitScalar(u8, body, '\n');
+    while (lines.next()) |line| {
+        try testing.expect(line.len <= 64);
+        @memcpy(joined[jn..][0..line.len], line);
+        jn += line.len;
+    }
+    var der: [8192]u8 = undefined;
+    const der_len = try std.base64.standard.Decoder.calcSizeForSlice(joined[0..jn]);
+    try std.base64.standard.Decoder.decode(der[0..der_len], joined[0..jn]);
+    try testing.expectEqualSlices(u8, shared.authority.cert, der[0..der_len]);
+    const seed_fd = try sys.open(try sys.pathZ(&pb, "{s}/authority.seed", .{w.dir()}), .read);
+    var seed: [32]u8 = undefined;
+    try testing.expectEqual(@as(usize, 32), try sys.readFull(seed_fd, &seed));
+    sys.close(seed_fd);
+    try testing.expect(std.mem.indexOf(u8, pem, &seed) == null);
+
+    // Each connection gets the whole text, then its end, with nothing sent first.
+    var sb: sys.PathBuf = undefined;
+    const sock = try sys.pathZ(&sb, "{s}/ca.sock", .{w.dir()});
+    for (0..2) |_| {
+        const conn = try io.socket.connect(sock);
+        defer sys.close(conn);
+        var got: [8192]u8 = undefined;
+        const m = try io.socket.recvFull(conn, &got);
+        try testing.expectEqualStrings(pem, got[0..m]);
+    }
+    try run.stop();
+    // The socket is gone with the helper.
+    try testing.expectError(error.NotFound, sys.stat(sock));
+}
+
+test "the matcher's opinions are kept in the computer's folder, outside the record, and a helper with no engine runs" {
+    var w = try World.make(1, try limited(1, &.{"example.com"}));
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    var pb: sys.PathBuf = undefined;
+    const opinions = try sys.pathZ(&pb, "{s}/opinions.jsonl", .{w.dir()});
+    const info = try sys.stat(opinions);
+    try testing.expect(!info.sharedWithOthers());
+    try testing.expect(std.mem.startsWith(u8, opinions, w.data()));
+    try testing.expect(std.mem.indexOf(u8, opinions[w.data().len..], "/record/") == null);
+    // No engine listens on record.sock: the link waits, and keeps what it is given.
+    const link = run.r.link orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 0), link.connects);
+    var rb: sys.PathBuf = undefined;
+    try testing.expectError(error.NotFound, sys.stat(try sys.pathZ(&rb, "{s}/record", .{w.data()})));
+    try run.stop();
+}

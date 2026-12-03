@@ -43,7 +43,7 @@ const modules = [_]Mod{
     .{ .name = "drivers", .root = "src/drivers/driver.zig", .imports = &.{ "engine", "io", "helper_daemon", "storage", "ssh", "signin" }, .step = "test-drivers", .about = "The drivers: the sink, the local and mock drivers, and the helper driver against fake helpers" },
     .{ .name = "recorder", .root = "src/recorder/recorder.zig", .imports = &.{ "engine", "io" } },
     .{ .name = "receipts", .root = "src/receipts/export.zig", .imports = &.{"io"} },
-    .{ .name = "loop", .root = "src/loop/server.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "receipts" } },
+    .{ .name = "loop", .root = "src/loop/server.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "receipts" }, .step = "test-loop", .about = "The engine's loop: its server, the store, the record and its server, the vault, and its reads" },
     .{ .name = "client", .root = "src/client/client.zig", .imports = &.{ "engine", "io" } },
     .{ .name = "silo_client", .root = "src/client/c.zig", .imports = &.{ "engine", "io", "client" } },
     .{ .name = "main_engine", .root = "src/main_engine.zig", .imports = &.{ "io", "loop", "drivers" } },
@@ -82,6 +82,7 @@ const modules = [_]Mod{
     .{ .name = "test_fuzz", .root = "test/fuzz_test.zig", .imports = &suite_imports, .step = "test-fuzz", .about = "Every parser on its corpus, its limits and its round trips; with --fuzz, fuzzed" },
     .{ .name = "test_command", .root = "test/command_test.zig", .imports = &suite_imports, .silo_bin = true, .step = "test-command", .about = "The silo command against a live engine: every group, its JSON lines, its exit codes and its secrets" },
     .{ .name = "test_persistence", .root = "test/persistence_test.zig", .imports = &suite_imports, .step = "test-persistence", .about = "Secrets, the record and the data directory in the cases the simulators do not generate" },
+    .{ .name = "test_record_stream", .root = "test/record_stream_test.zig", .imports = &(suite_imports ++ [_][]const u8{ "helper_runner", "helper_daemon", "storage" }), .step = "test-record-stream", .about = "A helper's lines sent over record.sock to a live engine, and read back through its reads" },
     .{ .name = "e2e_engine", .root = "test/e2e_engine.zig", .imports = &.{ "engine", "io", "drivers", "recorder", "loop", "client", "support" }, .step = "test-e2e-engine", .about = "The test-only E2E engine harness: its command line, its commands and its lifecycle" },
     // What reads of a large record cost the engine: a program that measures, and holds no test.
     .{ .name = "bench", .root = "test/read_bench.zig", .imports = &suite_imports, .tested = false },

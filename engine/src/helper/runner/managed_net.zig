@@ -2,6 +2,13 @@
 //! passes connections through, and gvproxy itself under its guard (`open-limited-or-closed`,
 //! `secrets-held-outside`).
 //!
+//! The boundary ends every encrypted connection with a certificate its own authority signs
+//! (`ending-the-encrypted-connection-v2`), so the computer trusts that authority. Its public
+//! certificate, and only it, is written to `{computer}/authority.pem` and served to the guest on
+//! the Mac's vsock port `ca_port`, which libkrun connects to `{computer}/ca.sock`: each connection
+//! gets the PEM text and is closed, and nothing is read from it. The authority's key never leaves
+//! the boundary's memory, and its seed stays in `authority.seed`.
+//!
 //! The boundary is told the computer's policy and its attached secrets as one configuration, a
 //! number of its own each time either changes: the engine's policy epoch says which network
 //! setting is in force, and the boundary's own count only grows, as it requires. Each value of a
@@ -30,6 +37,11 @@ pub const model_hosts = [_][]const u8{ "api.anthropic.com", "api.openai.com", "c
 /// Where a secret's placeholder is swapped for its value: the places the providers' own
 /// programs put a key.
 pub const secret_places = [_][]const u8{ "authorization:Bearer", "header:x-api-key", "header:x-goog-api-key", "header:api-key", "basic-password", "query:key" };
+
+/// The vsock port the guest reads the boundary's authority from, on the Mac.
+pub const ca_port: u32 = 2203;
+/// What the guest has to read the authority's PEM text.
+const ca_send_timeout_ms = 2_000;
 
 /// The connections gvproxy's supervisor tracks at once.
 pub const conns_cap = 256;
@@ -60,7 +72,7 @@ pub const Gvproxy = struct {
     computers: u32 = 1,
 };
 
-pub const StartError = error{ OutOfMemory, BadPath, RecordFailed, BoundaryFailed, ResolverFailed, HandoffFailed, LinkFailed, LifelineFailed, GvproxyFailed };
+pub const StartError = error{ OutOfMemory, BadPath, RecordFailed, BoundaryFailed, AuthorityFailed, ResolverFailed, HandoffFailed, LinkFailed, LifelineFailed, GvproxyFailed };
 
 pub const Net = struct {
     gpa: std.mem.Allocator,
@@ -68,6 +80,8 @@ pub const Net = struct {
     roots: []const u8,
     record: boundary.record.Record = undefined,
     record_open: bool = false,
+    /// Where each line of the boundary goes besides `boundary.log`: the computer's record.
+    lines: ?boundary.record.LineHook = null,
     decoders: adapters.decoders_adapter.Adapter = undefined,
     shared: ?*relay.Shared = null,
     resolver: boundary.dns.Resolver = undefined,
@@ -75,6 +89,11 @@ pub const Net = struct {
     dns_running: bool = false,
     handoff: relay.HandoffListener = undefined,
     handoff_running: bool = false,
+    /// The authority's public certificate as PEM text: what `authority.pem` holds and `ca.sock`
+    /// serves.
+    authority_pem: ?[]u8 = null,
+    ca: CaServer = undefined,
+    ca_running: bool = false,
     /// The boundary's own count of configurations: only grows.
     epoch: u64 = 0,
     /// The policy in force at the boundary: the helper's, or a newer one whose apply timed out
@@ -109,6 +128,7 @@ pub const Net = struct {
         var record_path: sys.PathBuf = undefined;
         const rp = sys.pathZ(&record_path, "{s}/boundary.log", .{dir}) catch return error.BadPath;
         n.record = boundary.record.Record.open(n.gpa, rp, &n.computer_text) catch return error.RecordFailed;
+        n.record.on_line = n.lines;
         n.record_open = true;
         n.epoch += 1;
         n.in_force = policy.*;
@@ -124,6 +144,7 @@ pub const Net = struct {
             error.TlsSetupFailed, error.BadSecrets, error.KeyFailed, error.TooLong, error.BadHost => return error.BoundaryFailed,
         };
         const shared = n.shared orelse return error.BoundaryFailed;
+        try n.publishAuthority(dir, shared.authority.cert);
         n.decoders = adapters.decoders_adapter.Adapter.init(n.gpa);
         shared.decoders = n.decoders.decoders();
         n.resolver = shared.resolver();
@@ -159,6 +180,24 @@ pub const Net = struct {
         });
         const sup = &(n.supervisor orelse return error.GvproxyFailed);
         _ = sup.start(applied, leased) catch return error.GvproxyFailed;
+    }
+
+    /// Writes the authority's public certificate `der` as `{dir}/authority.pem` and serves it on
+    /// `{dir}/ca.sock`.
+    fn publishAuthority(n: *Net, dir: []const u8, der: []const u8) StartError!void {
+        const pem = try pemOf(n.gpa, der);
+        n.authority_pem = pem;
+        var dir_buf: sys.PathBuf = undefined;
+        const d = sys.pathZ(&dir_buf, "{s}", .{dir}) catch return error.BadPath;
+        sys.writeFileAtomic(d, "authority.pem", pem) catch return error.AuthorityFailed;
+        var sock_buf: sys.PathBuf = undefined;
+        const sp = sys.pathZ(&sock_buf, "{s}/ca.sock", .{dir}) catch return error.BadPath;
+        n.ca = .{ .pem = pem, .listener = daemon.control.Listener.open(sp) catch return error.AuthorityFailed };
+        n.ca.start() catch {
+            n.ca.listener.close();
+            return error.AuthorityFailed;
+        };
+        n.ca_running = true;
     }
 
     /// The computer's end of the link, for libkrun; null without gvproxy. libkrun owns it once
@@ -306,6 +345,10 @@ pub const Net = struct {
 
     /// Stops gvproxy, the hand-off socket, the resolver and the boundary, and frees them.
     pub fn stop(n: *Net) void {
+        if (n.ca_running) n.ca.stop();
+        n.ca_running = false;
+        if (n.authority_pem) |p| n.gpa.free(p);
+        n.authority_pem = null;
         n.killGvproxy();
         n.supervisor = null;
         if (n.handoff_running) n.handoff.stop();
@@ -324,6 +367,92 @@ pub const Net = struct {
         n.lifeline_write = null;
     }
 };
+
+/// Serves the authority's PEM text on `{computer}/ca.sock`, on a thread of its own: each
+/// connection gets the whole text and is closed. Nothing is read from a connection, so nothing
+/// the guest sends reaches the helper this way.
+pub const CaServer = struct {
+    pem: []const u8,
+    listener: daemon.control.Listener,
+    wake: sys.Wake = undefined,
+    stopping: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+    /// Connections given the whole text.
+    served: u64 = 0,
+
+    pub fn start(s: *CaServer) error{ NoWake, ThreadFailed }!void {
+        s.wake = sys.Wake.init() catch return error.NoWake;
+        s.thread = std.Thread.spawn(.{}, loop, .{s}) catch {
+            s.wake.deinit();
+            return error.ThreadFailed;
+        };
+    }
+
+    pub fn stop(s: *CaServer) void {
+        s.stopping.store(true, .release);
+        s.wake.signal();
+        if (s.thread) |t| t.join();
+        s.thread = null;
+        s.listener.close();
+        s.wake.deinit();
+    }
+
+    fn loop(s: *CaServer) void {
+        var fds = [_]io.socket.PollFd{
+            .{ .fd = s.listener.fd, .events = io.socket.poll_in, .revents = 0 },
+            .{ .fd = s.wake.read_fd, .events = io.socket.poll_in, .revents = 0 },
+        };
+        while (!s.stopping.load(.acquire)) {
+            const ready = io.socket.pollMany(&fds, 1000) catch |err| switch (err) {
+                error.PollFailed => {
+                    sys.sleepMs(100);
+                    continue;
+                },
+            };
+            if (fds[1].revents != 0) s.wake.drain();
+            if (ready == 0 or fds[0].revents == 0) continue;
+            while (true) {
+                const next = s.listener.accept() catch |err| switch (err) {
+                    error.TooManyOpen, error.AcceptFailed => break,
+                };
+                const fd = next orelse break;
+                defer sys.close(fd);
+                // A reader that does not take the text in time is dropped: the next one waits
+                // no longer than this.
+                io.socket.setTimeouts(fd, ca_send_timeout_ms);
+                io.socket.sendAll(fd, s.pem) catch |err| switch (err) {
+                    error.SendFailed => continue,
+                };
+                s.served += 1;
+            }
+        }
+    }
+};
+
+/// `der`, a certificate, as PEM text: its base64 in lines of 64 characters between the
+/// certificate's two markers.
+pub fn pemOf(gpa: std.mem.Allocator, der: []const u8) error{OutOfMemory}![]u8 {
+    const begin = "-----BEGIN CERTIFICATE-----\n";
+    const end = "-----END CERTIFICATE-----\n";
+    const enc = std.base64.standard.Encoder;
+    const b64_len = enc.calcSize(der.len);
+    const lines = (b64_len + 63) / 64;
+    const out = try gpa.alloc(u8, begin.len + b64_len + lines + end.len);
+    @memcpy(out[0..begin.len], begin);
+    var at: usize = begin.len;
+    var line: [64]u8 = undefined;
+    var i: usize = 0;
+    // 48 bytes of DER are 64 characters of base64: one line each.
+    while (i < der.len) : (i += 48) {
+        const text = enc.encode(&line, der[i..@min(i + 48, der.len)]);
+        @memcpy(out[at..][0..text.len], text);
+        at += text.len;
+        out[at] = '\n';
+        at += 1;
+    }
+    @memcpy(out[at..][0..end.len], end);
+    return out;
+}
 
 /// Frees what `relay.Shared.init` made, once no connection is served: the policies, the
 /// authority, every certificate made for a host, and the two TLS contexts.
@@ -510,4 +639,19 @@ test "the authority's seed is made once and read back on every later start" {
     const info = try sys.stat(p);
     try testing.expect(!info.sharedWithOthers());
     try sys.unlink(p);
+}
+
+test "a certificate as PEM: its base64 in lines of 64 between the two markers" {
+    var der: [100]u8 = undefined;
+    for (&der, 0..) |*b, i| b.* = @intCast(i);
+    const pem = try pemOf(testing.allocator, &der);
+    defer testing.allocator.free(pem);
+    var want_b64: [200]u8 = undefined;
+    const b64 = std.base64.standard.Encoder.encode(&want_b64, &der);
+    var want: [400]u8 = undefined;
+    const w = try std.fmt.bufPrint(&want, "-----BEGIN CERTIFICATE-----\n{s}\n{s}\n{s}\n-----END CERTIFICATE-----\n", .{ b64[0..64], b64[64..128], b64[128..] });
+    try testing.expectEqualStrings(w, pem);
+    const empty = try pemOf(testing.allocator, "");
+    defer testing.allocator.free(empty);
+    try testing.expectEqualStrings("-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n", empty);
 }

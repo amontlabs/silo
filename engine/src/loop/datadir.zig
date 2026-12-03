@@ -10,6 +10,7 @@
 //! <data>/record/h<history>/engine/  the record of the engine, in one history
 //! <data>/record/h<history>/c<id>/   the record of one computer, in one history
 //! <data>/run/engine.sock   the socket the app and the command call
+//! <data>/run/record.sock   the socket the helpers send their computers' lines to
 //! ```
 //!
 //! Directories are 0700 and files 0600. A directory owned by another user, or open to the group
@@ -67,6 +68,11 @@ pub const DataDir = struct {
 
     pub fn socketPath(self: *const DataDir, buf: *sys.PathBuf) error{NameTooLong}![:0]const u8 {
         return self.sub(buf, "run/engine.sock");
+    }
+
+    /// The socket the helpers send their computers' lines to (`record_server.zig`).
+    pub fn recordSocketPath(self: *const DataDir, buf: *sys.PathBuf) error{NameTooLong}![:0]const u8 {
+        return self.sub(buf, "run/record.sock");
     }
 
     pub fn rootZ(self: *const DataDir) [:0]const u8 {
@@ -166,10 +172,12 @@ pub fn openWithSys(ops: *const sys.Sys, root: []const u8) StartError!DataDir {
     const rz = try sys.pathZ(&dir.root, "{s}", .{std.mem.trimEnd(u8, root, "/")});
     dir.root_len = rz.len;
 
-    // The socket's path is checked first: an engine nobody can reach is no use.
+    // The sockets' paths are checked first: an engine nobody can reach is no use.
     var sock_buf: sys.PathBuf = undefined;
     const sock = try dir.socketPath(&sock_buf);
     if (sock.len > io.socket.path_len_max) return error.SocketPathTooLong;
+    const record_sock = try dir.recordSocketPath(&sock_buf);
+    if (record_sock.len > io.socket.path_len_max) return error.SocketPathTooLong;
 
     try ensurePrivateDir(ops, rz);
     // The lock is the data directory itself, taken before anything in it is made or read. The

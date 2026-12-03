@@ -1,0 +1,334 @@
+//! The lines of a computer's sources, sent by the helper's link (`managed_record.zig`) to a live
+//! engine over `{data}/run/record.sock` (`record_server.zig`), and read back through the engine's
+//! reads: the record, its checkpoints' cutoffs, receipts, their export and the hosts of a
+//! computer (`lines-bypass-the-core`, `sources-number-their-lines-v2`).
+
+const std = @import("std");
+const engine = @import("engine");
+const io = @import("io");
+const drivers = @import("drivers");
+const loop = @import("loop");
+const client = @import("client");
+const support = @import("support");
+const runner = @import("helper_runner");
+const daemon = @import("helper_daemon");
+const storage = @import("storage");
+
+const api = engine.api;
+const sys = io.sys;
+const socket = io.socket;
+const rec = runner.managed_record;
+const ring_drain = daemon.ring_drain;
+const testing = std.testing;
+const gpa = testing.allocator;
+
+const secret_value = "streamsecretvalue77";
+
+/// An engine on a directory of the test, with a Keychain in memory.
+const Bench = struct {
+    tmp: support.TmpDir,
+    mock: drivers.MockDriver = .{},
+    kc: io.keychain.Memory = .init(gpa),
+    kc_iface: io.keychain.Keychain = undefined,
+    running: ?*support.Running = null,
+    reads: ?*client.ReadClient = null,
+    calls: ?*client.Client = null,
+
+    fn start(self: *Bench, name: []const u8) !void {
+        self.kc_iface = self.kc.keychain();
+        self.tmp = try support.TmpDir.make(name);
+        self.running = try support.Running.start(gpa, .{ .data = self.tmp.path(), .driver = self.mock.driver(), .clock_interval_ms = 3_600_000, .keychain = &self.kc_iface });
+        self.reads = try client.ReadClient.open(gpa, self.tmp.path(), .{});
+        self.calls = try client.Client.open(gpa, self.tmp.path(), .{});
+    }
+
+    fn deinit(self: *Bench) void {
+        if (self.calls) |c| c.close();
+        if (self.reads) |r| r.close();
+        if (self.running) |r| r.stop(gpa) catch |err| std.debug.print("stop: {t}\n", .{err});
+        self.tmp.remove();
+        self.kc.deinit();
+    }
+
+    fn call(self: *Bench, c: api.MutationCall) !void {
+        const got = try self.calls.?.call(&c);
+        try testing.expect(got == .accepted);
+        try support.waitIdle(self.tmp.path());
+    }
+
+    fn setupMain(self: *Bench) !u64 {
+        const got = try self.calls.?.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
+        try support.waitIdle(self.tmp.path());
+        return @backingInt(got.accepted.computer.computer);
+    }
+
+    /// Every line of `computer`'s record, as `record.query` hands them out, page after page.
+    fn record(self: *Bench, arena: std.mem.Allocator, computer: u64) ![]const u8 {
+        var all: std.ArrayList(u8) = .empty;
+        var after: ?u64 = null;
+        while (true) {
+            const q: api.RecordQuery = .{ .computer = @fromBackingInt(computer), .since_ns = null, .until_ns = null, .kinds = null, .is = .all, .limit = 500, .after_seq = after };
+            const r = try self.reads.?.readReply(&.{ .record = .{ .query = q } });
+            defer gpa.destroy(r);
+            const page = switch (client.replyAs(.record_query, r)) {
+                .answer => |p| p,
+                .refused, .other => return error.TestUnexpectedResult,
+            };
+            try all.appendSlice(arena, page.lines.slice());
+            after = page.next_seq orelse break;
+        }
+        return all.items;
+    }
+};
+
+/// Lines of `text` that hold every one of `needles`.
+fn linesWith(text: []const u8, needles: []const []const u8) usize {
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        for (needles) |needle| {
+            if (std.mem.indexOf(u8, line, needle) == null) break;
+        } else n += 1;
+    }
+    return n;
+}
+
+/// Waits until the recorder acknowledged every line of each of `streams`.
+fn waitHeld(link: *rec.Link, streams: []const rec.Stream) !void {
+    const deadline = (try sys.tryAwakeNs()) + 10 * std.time.ns_per_s;
+    while ((try sys.tryAwakeNs()) < deadline) {
+        var all = true;
+        for (streams) |s| {
+            const n = link.snapshot(s);
+            if (!n.welcomed or n.acked != n.next_n - 1 or n.len != 0) all = false;
+        }
+        if (all) return;
+        sys.sleepMs(5);
+    }
+    return error.Timeout;
+}
+
+/// A line of the boundary as `boundary.record.Record` writes it.
+fn boundary(link: *rec.Link, comptime fields: []const u8) void {
+    const hook = link.boundaryHook();
+    hook.line_fn(hook.ctx, "{\"t\":1,\"computer\":\"00000000000000aa\"," ++ fields ++ "}\n");
+}
+
+fn kernelRecord(kind: ring_drain.Kind, pser: u32, text: []const u8, gap_before: u32) ring_drain.Record {
+    return .{
+        .ring = .proc,
+        .seq = 0,
+        .kind = kind,
+        .flags = 0,
+        .gap_before = gap_before,
+        .gap_more = false,
+        .generation = 0,
+        .stale = false,
+        .ts = 0,
+        .pid = 42,
+        .pser = pser,
+        .ino = 0,
+        .gen = 0,
+        .tid = 3,
+        .dev = 0,
+        .aux32 = 0,
+        .aux = 0,
+        .text = text,
+        .text_whole = true,
+        .passed_over_before = 0,
+    };
+}
+
+fn fileFact(ino: u64, size: u64) storage.observer.Event {
+    return .{ .fact = .{ .commit = 7, .fact = .{ .op = .create, .file = .{ .dev = 1, .ino = ino, .gen = 1 }, .size = size }, .checksum_unchecked = false } };
+}
+
+const all_streams = [_]rec.Stream{ .boundary, .disk_tap, .kernel_ring };
+
+test "a helper's lines reach the record over record.sock: facts, reports, gaps, a secret's value replaced, cutoffs, receipts and hosts" {
+    var b: Bench = .{ .tmp = undefined };
+    try b.start("record-stream");
+    defer b.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const main = try b.setupMain();
+    var hosts: api.SecretHosts = .{};
+    try hosts.append(try api.Host.init("api.github.com"));
+    try b.call(.{ .secrets = .{ .add = .{ .name = try api.SecretName.init("token"), .allowed_hosts = hosts, .value = try api.SecretValue.init(secret_value) } } });
+
+    const link = try rec.Link.create(gpa, b.tmp.path(), main, .{ .retry_ms = 20, .heartbeat_ms = 200 });
+    var link_alive = true;
+    defer if (link_alive) link.destroy();
+    try link.start();
+
+    // Before the first checkpoint.
+    boundary(link, "\"kind\":\"connection\",\"id\":1,\"host\":\"pypi.org\",\"address\":\"151.101.0.223:443\",\"way\":\"passed\",\"ech\":false,\"sent\":120,\"received\":4096");
+    boundary(link, "\"kind\":\"connection\",\"id\":2,\"host\":\"evil.example\",\"address\":\"10.0.0.9:443\",\"way\":\"refused\",\"why\":\"not-allowed\",\"ech\":false");
+    boundary(link, "\"kind\":\"model\",\"id\":3,\"request\":1,\"side\":\"reply\",\"fact\":\"tool_use Bash ls\"");
+    boundary(link, "\"kind\":\"model\",\"id\":3,\"request\":1,\"side\":\"request\",\"fact\":\"model claude-x tokens 12\"");
+    // The value of a secret the boundary did not know of: the recorder's filter takes it out.
+    boundary(link, "\"kind\":\"first-seen-host\",\"host\":\"" ++ secret_value ++ ".example\"");
+    link.diskEvent(fileFact(12, 5), null);
+    link.diskEvent(.{ .gap = .{ .reason = .table_full, .block = 9 } }, null);
+    const tap = link.kernelTap();
+    const exec = kernelRecord(.exec, 7, "make\x00all\x00", 0);
+    tap.record(tap.ctx, &exec);
+    // Two records the kernel dropped before this one: an exact gap of two.
+    const exit = kernelRecord(.exit, 7, "", 2);
+    tap.record(tap.ctx, &exit);
+    try waitHeld(link, &all_streams);
+
+    try b.call(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(main), .label = try api.Label.init("first") } } });
+    // After it.
+    boundary(link, "\"kind\":\"connection\",\"id\":4,\"host\":\"files.pythonhosted.org\",\"address\":\"151.101.1.63:443\",\"way\":\"passed\",\"ech\":false,\"sent\":80,\"received\":900");
+    boundary(link, "\"kind\":\"closed\",\"id\":4,\"host\":\"files.pythonhosted.org\",\"requests\":2,\"sent\":80,\"received\":900");
+    link.diskEvent(fileFact(13, 77), null);
+    try waitHeld(link, &all_streams);
+    try b.call(.{ .checkpoints = .{ .create = .{ .computer = @fromBackingInt(main), .label = try api.Label.init("second") } } });
+
+    const text = try b.record(arena, main);
+    // The boundary's facts, as the receipts read them.
+    try testing.expectEqual(@as(usize, 1), linesWith(text, &.{ "\"kind\":\"host_reached\"", "\"is\":\"fact\"", "\"host\":\"pypi.org\"", "\"way\":\"passed\"", "\"bytes_out\":120", "\"bytes_in\":4096" }));
+    try testing.expectEqual(@as(usize, 1), linesWith(text, &.{ "\"kind\":\"host_reached\"", "\"host\":\"evil.example\"", "\"way\":\"refused\"", "\"denied\":true" }));
+    try testing.expectEqual(@as(usize, 1), linesWith(text, &.{ "\"kind\":\"host_reached\"", "\"host\":\"files.pythonhosted.org\"", "\"way\":\"closed\"", "\"requests\":2" }));
+    try testing.expectEqual(@as(usize, 1), linesWith(text, &.{ "\"kind\":\"tool_call\"", "\"fact\":\"tool_use Bash ls\"" }));
+    try testing.expectEqual(@as(usize, 1), linesWith(text, &.{ "\"kind\":\"model_call\"", "\"side\":\"request\"" }));
+    try testing.expectEqual(@as(usize, 1), linesWith(text, &.{ "\"kind\":\"first_seen_host\"", "\"outside\":\"boundary\"" }));
+    // The disk tap's.
+    try testing.expectEqual(@as(usize, 2), linesWith(text, &.{ "\"kind\":\"file_change\"", "\"outside\":\"disk_tap\"", "\"op\":\"create\"", "\"is\":\"fact\"" }));
+    try testing.expectEqual(@as(usize, 1), linesWith(text, &.{ "\"kind\":\"disk_gap\"", "\"reason\":\"table_full\"" }));
+    // The kernel's reports, and the two it dropped as a gap of exactly two.
+    try testing.expectEqual(@as(usize, 1), linesWith(text, &.{ "\"kind\":\"process\"", "\"is\":\"report\"", "\"inside\":\"kernel_ring\"", "\"op\":\"exec\"", "\"argv\":[\"make\",\"all\"]" }));
+    try testing.expectEqual(@as(usize, 1), linesWith(text, &.{ "\"kind\":\"process\"", "\"is\":\"report\"", "\"op\":\"exit\"" }));
+    try testing.expectEqual(@as(usize, 1), linesWith(text, &.{ "\"kind\":\"gap\"", "\"first\":2", "\"missing\":2" }));
+    // Every count opened with a mark naming its source.
+    try testing.expectEqual(@as(usize, 3), linesWith(text, &.{ "\"mark\":\"count_open\"", "\"source_version\":1" }));
+    // The secret's value never reached the record.
+    try testing.expect(std.mem.indexOf(u8, text, secret_value) == null);
+    // Each checkpoint names the last line of each count before its moment.
+    try testing.expectEqual(@as(usize, 2), linesWith(text, &.{ "\"kind\":\"computer_checkpoint\"", "\"source_counts\":[" }));
+
+    // The receipt between the two checkpoints holds the facts after the first, and none before.
+    const r = try b.reads.?.readReply(&.{ .receipts = .{ .get = .{ .between = .{ .computer = @fromBackingInt(main), .from = @fromBackingInt(1), .to = @fromBackingInt(2) } } } });
+    defer gpa.destroy(r);
+    const receipt = switch (client.replyAs(.receipts_get, r)) {
+        .answer => |x| x,
+        .refused, .other => return error.TestUnexpectedResult,
+    };
+    var host_facts: usize = 0;
+    var file_facts: usize = 0;
+    for (receipt.facts.constSlice()) |f| switch (f.kind) {
+        .host_reached => host_facts += 1,
+        .file_change => file_facts += 1,
+        .model_call, .tool_call, .gap => {},
+    };
+    try testing.expectEqual(@as(usize, 2), host_facts);
+    try testing.expectEqual(@as(usize, 1), file_facts);
+    // Its export holds the lines of its span.
+    const got = try b.reads.?.read(&.{ .receipts = .{ .@"export" = .{ .target = .{ .between = .{ .computer = @fromBackingInt(main), .from = @fromBackingInt(1), .to = @fromBackingInt(2) } }, .format = .markdown, .include_record = true, .include_diffs = false, .dest_path = null } } });
+    defer got.deinit(gpa);
+    const exported = switch (got) {
+        .bytes => |t| t,
+        .reply => return error.TestUnexpectedResult,
+    };
+    try testing.expect(std.mem.indexOf(u8, exported, "files.pythonhosted.org") != null);
+    try testing.expect(std.mem.indexOf(u8, exported, "pypi.org\"") == null);
+    try testing.expect(std.mem.indexOf(u8, exported, secret_value) == null);
+
+    // The link stops: each count ends with its final number.
+    link.destroy();
+    link_alive = false;
+    const ended = try b.record(arena, main);
+    try testing.expectEqual(@as(usize, 3), linesWith(ended, &.{"\"mark\":\"count_end\""}));
+    try testing.expectEqual(@as(usize, 0), linesWith(ended, &.{"\"cause\":\"source_died\""}));
+}
+
+/// One frame to the recorder: its envelope and a frame of `recorder.counts`.
+fn sendFrame(fd: sys.Fd, computer: u64, origin: [2]u8, frame: []const u8) !void {
+    var buf: [256]u8 = undefined;
+    std.mem.writeInt(u32, buf[0..4], @intCast(10 + frame.len), .little);
+    std.mem.writeInt(u64, buf[4..12], computer, .little);
+    buf[12] = origin[0];
+    buf[13] = origin[1];
+    @memcpy(buf[14..][0..frame.len], frame);
+    try socket.sendAll(fd, buf[0 .. 14 + frame.len]);
+}
+
+/// An answer of the recorder as the link carries it: for `computer` and `origin`, what it is and
+/// its first two numbers.
+fn readAnswer(fd: sys.Fd, computer: u64, origin: [2]u8) !struct { what: u8, a: u64, b: u64 } {
+    var reply: [rec.reply_size]u8 = undefined;
+    try testing.expectEqual(reply.len, try socket.recvFull(fd, &reply));
+    try testing.expectEqual(@as(u32, rec.reply_body_size), std.mem.readInt(u32, reply[0..4], .little));
+    try testing.expectEqual(computer, std.mem.readInt(u64, reply[4..12], .little));
+    try testing.expectEqualSlices(u8, &origin, reply[12..14]);
+    return .{ .what = reply[14], .a = std.mem.readInt(u64, reply[15..23], .little), .b = std.mem.readInt(u64, reply[23..31], .little) };
+}
+
+fn hello(buf: *[21]u8, process: u64) []const u8 {
+    buf[0] = 1;
+    std.mem.writeInt(u64, buf[1..9], process, .little);
+    std.mem.writeInt(u32, buf[9..13], 1, .little);
+    std.mem.writeInt(u64, buf[13..21], 0, .little);
+    return buf;
+}
+
+test "a source whose process ends without its final number leaves a gap of unknown size; a frame of no computer, or as the recorder, is refused" {
+    var b: Bench = .{ .tmp = undefined };
+    try b.start("record-died");
+    defer b.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const main = try b.setupMain();
+    var path_buf: sys.PathBuf = undefined;
+    const path = try sys.pathZ(&path_buf, "{s}/run/record.sock", .{b.tmp.path()});
+    const probe = [2]u8{ 1, 1 };
+
+    {
+        const fd = try socket.connect(path);
+        defer sys.close(fd);
+        socket.setTimeouts(fd, 5000);
+        var h: [21]u8 = undefined;
+        try sendFrame(fd, main, probe, hello(&h, 77));
+        const welcome = try readAnswer(fd, main, probe);
+        try testing.expectEqual(@as(u8, 1), welcome.what);
+        const count = welcome.a;
+        var line: [64]u8 = undefined;
+        line[0] = 2;
+        std.mem.writeInt(u64, line[1..9], count, .little);
+        std.mem.writeInt(u64, line[9..17], 1, .little);
+        line[17] = 4;
+        @memcpy(line[18..22], "note");
+        @memcpy(line[22..29], "{\"x\":1}");
+        try sendFrame(fd, main, probe, line[0..29]);
+        const ack = try readAnswer(fd, main, probe);
+        try testing.expectEqual(@as(u8, 2), ack.what);
+        try testing.expectEqual(count, ack.a);
+        try testing.expectEqual(@as(u64, 1), ack.b);
+        // The process ends here, its count not ended.
+    }
+    const deadline = (try sys.tryAwakeNs()) + 5 * std.time.ns_per_s;
+    while (true) {
+        const text = try b.record(arena, main);
+        if (linesWith(text, &.{ "\"kind\":\"gap\"", "\"cause\":\"source_died\"", "\"after\":1", "\"missing\":null" }) == 1) break;
+        if ((try sys.tryAwakeNs()) > deadline) return error.Timeout;
+        sys.sleepMs(10);
+    }
+    try testing.expectEqual(@as(usize, 1), linesWith(try b.record(arena, main), &.{ "\"kind\":\"note\"", "\"is\":\"report\"", "\"inside\":\"probe\"" }));
+
+    // A computer the engine does not hold, and a source that claims to be the recorder: closed
+    // before anything is written.
+    for ([_]struct { u64, [2]u8 }{ .{ main + 1000, probe }, .{ main, .{ 0, 3 } }, .{ main, .{ 2, 0 } } }) |bad| {
+        const fd = try socket.connect(path);
+        defer sys.close(fd);
+        socket.setTimeouts(fd, 5000);
+        var h: [21]u8 = undefined;
+        try sendFrame(fd, bad[0], bad[1], hello(&h, 78));
+        var reply: [rec.reply_size]u8 = undefined;
+        try testing.expectEqual(@as(usize, 0), try socket.recvFull(fd, &reply));
+    }
+    // Only the probe's count was ever opened.
+    try testing.expectEqual(@as(usize, 1), linesWith(try b.record(arena, main), &.{"\"mark\":\"count_open\""}));
+}
