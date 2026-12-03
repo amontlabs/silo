@@ -1119,8 +1119,20 @@ pub fn World(comptime core_fault: core.Planted) type {
             const under_way = w.state.operations.len != 0;
             var answers: usize = 0;
             const stuck: usize = if (w.plants(.driver_never_answers)) 1 else 0;
-            while (w.asked.items.len > stuck and answers < laws.bounds.drain_answers) : (answers += 1) {
-                try w.answer(stuck, .ok, actions.calm);
+            while (answers < laws.bounds.drain_answers) : (answers += 1) {
+                if (w.asked.items.len > stuck) {
+                    try w.answer(stuck, .ok, actions.calm);
+                } else {
+                    // An effect waiting to be asked again goes out once the clock passes its wait.
+                    var wait: ?u64 = null;
+                    for (w.state.operations.constSlice()) |*op| {
+                        const until = op.waitingUntil() orelse continue;
+                        wait = if (wait) |x| @min(x, until) else until;
+                    }
+                    const until = wait orelse break;
+                    w.awake = @max(w.awake, until);
+                    _ = try w.tick(w.awake, actions.calm);
+                }
                 if (w.violation != null) return;
             }
             if (laws.operationsEnded(w.state)) |detail| return w.fail(.operations_end_once_drivers_answer, detail);

@@ -357,8 +357,10 @@ test "a callback port that cannot be bound is bound again until its link's time 
     _ = try acceptedOf(try h.call(m.session, m.next, .{ .links = .{ .approve = .{ .link = h.state.links.items[0].id } } }));
     const first = h.lastEffect();
     try h.finish(first, .{ .failed = .port_busy });
-    // The same operation binds again, with an effect of its own: the first answer no longer
-    // finds anything.
+    // The same operation binds again once its wait passed, with an effect of its own: the first
+    // answer no longer finds anything.
+    try testing.expectEqual(@as(usize, 0), h.out.effects.len);
+    try tickToDeadline(&h);
     const again = h.lastEffect();
     try testing.expect(again.id != first.id and again.op == first.op);
     try testing.expectEqual(@as(u16, 1), h.state.operations.len);
@@ -430,13 +432,18 @@ test "a narrowing is in force from its call, and a failed driver never undoes it
     try testing.expectEqual(@as(u16, 0), h.state.computers.items[0].hosts.len);
     try h.finish(h.lastEffect(), .{ .failed = .failed });
     try testing.expectEqual(@as(u16, 0), h.state.computers.items[0].hosts.len);
-    // The helper has not confirmed it.
+    // The helper has not confirmed it, and it is asked again.
     try testing.expectEqual(@as(u64, 2), h.state.computers.items[0].policy_epoch);
     try testing.expectEqual(@as(u64, 1), h.state.computers.items[0].acked_epoch);
+    try tickToDeadline(&h);
+    try h.driverOk();
+    try testing.expectEqual(@as(u64, 2), h.state.computers.items[0].acked_epoch);
     _ = try acceptedOf(try h.call(s, 4, .{ .network = .{ .set_mode = .{ .computer = m.base, .mode = .closed } } }));
     try testing.expectEqual(api.NetworkMode.closed, h.state.computers.items[0].network_mode);
     try h.finish(h.lastEffect(), .{ .failed = .failed });
     try testing.expectEqual(api.NetworkMode.closed, h.state.computers.items[0].network_mode);
+    try tickToDeadline(&h);
+    try h.driverOk();
     // A widening is in force only once the helper applied it.
     _ = try acceptedOf(try h.call(s, 5, .{ .network = .{ .set_mode = .{ .computer = m.base, .mode = .open } } }));
     try testing.expectEqual(api.NetworkMode.closed, h.state.computers.items[0].network_mode);
@@ -460,6 +467,7 @@ test "a secret is deleted once every helper that held it wiped it, asked again u
     try testing.expectEqual(@as(usize, 1), first.effect.delete_secret.holders.len);
     try h.finish(first, .{ .failed = .failed });
     try testing.expectEqual(@as(u16, 1), h.state.secrets.len);
+    try tickToDeadline(&h);
     try testing.expect(h.lastEffect().id != first.id);
     try h.driverOk();
     try testing.expectEqual(@as(u16, 0), h.state.secrets.len);
@@ -478,8 +486,8 @@ test "a restore and a drop each take a checkpoint first, and swap or drop only o
     _ = try acceptedOf(try h.call(s, 3, .{ .checkpoints = .{ .restore = .{ .computer = m.base, .checkpoint = cp } } }));
     const save = h.lastEffect();
     try testing.expectEqual(api.CheckpointTrigger.before_restore, save.effect.create_checkpoint.trigger);
-    // The save is not restored or forked while it is being taken.
-    try testing.expectEqual(refused(.unknown_checkpoint), try h.call(s, 4, .{ .checkpoints = .{ .fork = .{ .computer = m.base, .checkpoint = save.effect.create_checkpoint.checkpoint, .name = try api.ComputerName.init("early") } } }));
+    // Nothing is forked of a computer being restored.
+    try testing.expectEqual(refused(.operation_under_way), try h.call(s, 4, .{ .checkpoints = .{ .fork = .{ .computer = m.base, .checkpoint = save.effect.create_checkpoint.checkpoint, .name = try api.ComputerName.init("early") } } }));
     try h.finish(save, .ok);
     try testing.expectEqual(@as(?ids.CheckpointId, save.effect.create_checkpoint.checkpoint), h.state.computers.items[0].last_checkpoint);
     const swap = h.lastEffect();
@@ -524,7 +532,7 @@ test "a callback port is held by one computer of your Mac at a time" {
         try h.run(try asked(c, "https://accounts.example.com/auth?redirect_uri=http://localhost:50946/cb"));
     }
     _ = try acceptedOf(try h.call(m.session, 6, .{ .links = .{ .approve = .{ .link = h.state.links.items[0].id } } }));
-    try testing.expectEqual(refused(.port_busy), try h.call(m.session, 7, .{ .links = .{ .approve = .{ .link = h.state.links.items[0].id } } }));
+    try testing.expectEqual(refused(.port_busy), try h.call(m.session, 7, .{ .links = .{ .approve = .{ .link = h.state.links.items[1].id } } }));
 }
 
 test "a one-shot port that finishes before its opening is answered closes" {
@@ -1467,4 +1475,256 @@ test "a saved state that reads and is not one the engine could be in is refused 
     const damaged = try codec.encodeState(h.state, 1, saved_buf);
     try testing.expectError(error.StateDamaged, codec.decodeState(damaged, back));
     try testing.expectError(error.StateDamaged, codec.replay(.none, back, damaged, &.{}));
+}
+
+// ---------------------------------------------------------------------------------------------
+// A helper's exit while an operation holds its computer, policy numbers, holders of a secret,
+// retries and callback ports
+// ---------------------------------------------------------------------------------------------
+
+/// The exit of `computer`'s current helper.
+fn exitOf(h: *const Harness, computer: ids.ComputerId) input.Raw {
+    const row = h.state.computers.items[state_index(h, computer)];
+    return .{ .observation = .{ .computer_exited = .{ .computer = computer, .helper_gen = row.helper_gen } } };
+}
+
+/// Ticks the clock to when the core asked for it: an effect that waits to be asked again goes
+/// out.
+fn tickToDeadline(h: *Harness) !void {
+    const due = h.out.deadline_awake_ns orelse return error.TestUnexpectedResult;
+    try h.run(.{ .clock = .{ .awake_ns = due } });
+}
+
+fn stateOf(h: *const Harness, computer: ids.ComputerId) api.ComputerState {
+    return h.state.computers.items[state_index(h, computer)].state;
+}
+
+test "a helper that exits while an operation holds its computer leaves it stopped once the operation ends" {
+    const Case = enum { starting, stopping, pausing, resuming, restoring, checkpoint };
+    for (std.enums.values(Case)) |case| {
+        for ([_]core.effects.DriverOutcome{ .ok, .{ .failed = .failed }, .gave_up }) |answer| {
+            var h = try Harness.init();
+            defer h.deinit();
+            errdefer std.debug.print("{s}, driver {s}\n", .{ @tagName(case), @tagName(answer) });
+            const m = try withComputer(&h);
+            const s = m.session;
+            var n = m.next;
+            if (case != .starting) {
+                _ = try acceptedOf(try h.call(s, n, .{ .computers = .{ .start = .{ .computer = m.base } } }));
+                n += 1;
+                try h.driverOk();
+            }
+            if (case == .resuming or case == .restoring) {
+                const call: api.MutationCall = if (case == .resuming)
+                    .{ .computers = .{ .pause = .{ .computer = m.base } } }
+                else
+                    .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } };
+                _ = try acceptedOf(try h.call(s, n, call));
+                n += 1;
+                try h.driverOk();
+            }
+            const call: api.MutationCall = switch (case) {
+                .starting => .{ .computers = .{ .start = .{ .computer = m.base } } },
+                .stopping => .{ .computers = .{ .stop = .{ .computer = m.base } } },
+                .pausing => .{ .computers = .{ .pause = .{ .computer = m.base } } },
+                .resuming => .{ .computers = .{ .@"resume" = .{ .computer = m.base } } },
+                .restoring => .{ .checkpoints = .{ .restore = .{ .computer = m.base, .checkpoint = ids.make(ids.CheckpointId, 1) } } },
+                .checkpoint => .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } },
+            };
+            _ = try acceptedOf(try h.call(s, n, call));
+            // A restore's save is taken first; its swap is what is answered below.
+            if (case == .restoring) try h.driverOk();
+            const effect = h.lastEffect();
+            try h.run(exitOf(&h, m.base));
+            try h.finish(effect, answer);
+            try testing.expectEqual(@as(u16, 0), h.state.operations.len);
+            try testing.expectEqual(api.ComputerState.stopped, stateOf(&h, m.base));
+            try h.follow();
+        }
+    }
+}
+
+test "an exit of the helper a restore replaced does not stop the computer the restore started again" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    _ = try acceptedOf(try h.call(m.session, m.next, .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } }));
+    try h.driverOk();
+    const old_exit = exitOf(&h, m.base);
+    _ = try acceptedOf(try h.call(m.session, m.next + 1, .{ .checkpoints = .{ .restore = .{ .computer = m.base, .checkpoint = ids.make(ids.CheckpointId, 1) } } }));
+    // The restore launches a helper of its own once its swap is done.
+    try testing.expectEqual(@as(u32, 2), h.state.computers.items[0].helper_gen);
+    try h.driverOk();
+    const swap = h.lastEffect();
+    try h.run(old_exit);
+    try h.finish(swap, .ok);
+    try testing.expectEqual(api.ComputerState.running, stateOf(&h, m.base));
+    try h.run(old_exit);
+    try testing.expectEqual(api.ComputerState.running, stateOf(&h, m.base));
+}
+
+test "a policy number is confirmed only once every change before it is applied" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const s = m.session;
+    _ = try acceptedOf(try h.call(s, 3, try hostCall(.allow, m.base, "pypi.org")));
+    try h.driverOk();
+    try testing.expectEqual(@as(u64, 1), h.state.computers.items[0].acked_epoch);
+    // The revoke (2) is under way when the allow (3) is applied: 3 is not confirmed past 2.
+    _ = try acceptedOf(try h.call(s, 4, try hostCall(.revoke, m.base, "pypi.org")));
+    const revoke = h.lastEffect();
+    _ = try acceptedOf(try h.call(s, 5, try hostCall(.allow, m.base, "crates.io")));
+    try h.driverOk();
+    try testing.expectEqual(@as(u64, 1), h.state.computers.items[0].acked_epoch);
+    // The revoke fails: it is asked again, and the number stays below it.
+    try h.finish(revoke, .{ .failed = .failed });
+    try testing.expectEqual(@as(u16, 1), h.state.operations.len);
+    try testing.expectEqual(@as(u64, 1), h.state.computers.items[0].acked_epoch);
+    try h.follow();
+}
+
+test "a start confirms the policy its helper is launched with" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withComputer(&h);
+    _ = try acceptedOf(try h.call(m.session, 2, try hostCall(.allow, m.base, "pypi.org")));
+    try h.finish(h.lastEffect(), .{ .failed = .failed });
+    try testing.expectEqual(@as(u64, 0), h.state.computers.items[0].acked_epoch);
+    _ = try acceptedOf(try h.call(m.session, 3, .{ .computers = .{ .start = .{ .computer = m.base } } }));
+    try h.driverOk();
+    try testing.expectEqual(h.state.computers.items[0].policy_epoch, h.state.computers.items[0].acked_epoch);
+    try h.follow();
+}
+
+test "a secret's deletion wipes it from a computer whose detach was never confirmed" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    const s = m.session;
+    const secret = (try acceptedOf(try h.call(s, 3, try secretAdd("tok", "api.github.com", "v-1")))).secret.secret;
+    _ = try acceptedOf(try h.call(s, 4, .{ .secrets = .{ .attach = .{ .secret = secret, .computer = m.base, .env_var = try api.EnvVar.init("TOK") } } }));
+    try h.driverOk();
+    _ = try acceptedOf(try h.call(s, 5, .{ .secrets = .{ .detach = .{ .secret = secret, .computer = m.base } } }));
+    // The detach gives up for good: retried, then given up again until its tries end.
+    var tries: usize = 0;
+    while (h.state.operations.len > 0 and tries < 64) : (tries += 1) {
+        if (h.out.effects.len > 0) try h.finish(h.lastEffect(), .gave_up) else try h.run(.{ .clock = .{ .awake_ns = h.out.deadline_awake_ns orelse h.state.awake_ns + 1 } });
+    }
+    try testing.expectEqual(@as(u16, 0), h.state.operations.len);
+    _ = try acceptedOf(try h.call(s, 6, .{ .secrets = .{ .delete = .{ .secret = secret } } }));
+    const holders = h.lastEffect().effect.delete_secret.holders;
+    try testing.expectEqual(@as(usize, 1), holders.len);
+    try testing.expectEqual(m.base, holders.items[0]);
+}
+
+test "a failed deletion is asked again only once its wait has passed, and a holder dropped meanwhile is left out" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withComputer(&h);
+    const s = m.session;
+    const secret = (try acceptedOf(try h.call(s, 2, try secretAdd("tok", "api.github.com", "v-1")))).secret.secret;
+    _ = try acceptedOf(try h.call(s, 3, .{ .secrets = .{ .attach = .{ .secret = secret, .computer = m.base, .env_var = try api.EnvVar.init("TOK") } } }));
+    try h.driverOk();
+    _ = try acceptedOf(try h.call(s, 4, .{ .secrets = .{ .delete = .{ .secret = secret } } }));
+    try h.finish(h.lastEffect(), .{ .failed = .failed });
+    // Nothing is asked of the driver at once: the core waits for the clock.
+    try testing.expectEqual(@as(usize, 0), h.out.effects.len);
+    const due = h.out.deadline_awake_ns orelse return error.TestUnexpectedResult;
+    try testing.expect(due > h.state.awake_ns);
+    // The computer that held it is dropped meanwhile.
+    _ = try acceptedOf(try h.call(s, 5, .{ .computers = .{ .drop = .{ .computer = m.base } } }));
+    try h.driverOk();
+    try h.driverOk();
+    try h.run(.{ .clock = .{ .awake_ns = due } });
+    try testing.expectEqual(@as(usize, 1), h.out.effects.len);
+    try testing.expectEqual(@as(usize, 0), h.lastEffect().effect.delete_secret.holders.len);
+    try h.driverOk();
+    try testing.expectEqual(@as(u16, 0), h.state.secrets.len);
+}
+
+test "a link with a callback is approved only once its port is bound, and expires if it never is" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    try h.run(try asked(m.base, "https://accounts.example.com/auth?redirect_uri=http://localhost:8085/cb"));
+    _ = try acceptedOf(try h.call(m.session, m.next, .{ .links = .{ .approve = .{ .link = h.state.links.items[0].id } } }));
+    try testing.expectEqual(@as(u16, 1), h.state.links.len);
+    // Binding fails until the link's time passes: the link expires, the port closes, and no
+    // browser is ever sent to it.
+    var steps: usize = 0;
+    while (h.state.operations.len > 0 and steps < 64) : (steps += 1) {
+        if (h.out.effects.len > 0) {
+            switch (h.lastEffect().effect) {
+                .open_link => return error.TestUnexpectedResult,
+                else => {},
+            }
+            try h.finish(h.lastEffect(), .{ .failed = .port_busy });
+        } else try h.run(.{ .clock = .{ .awake_ns = @max(h.state.awake_ns + limits.link_ttl_ns / 4, h.out.deadline_awake_ns orelse 0) } });
+    }
+    try testing.expectEqual(@as(u16, 0), h.state.links.len);
+    try testing.expectEqual(@as(u16, 0), h.state.ports.len);
+    try h.follow();
+}
+
+test "a callback port bound once its link is gone is closed, and the browser never sent" {
+    const Gone = enum { expired, stopped_and_started, closed };
+    for (std.enums.values(Gone)) |gone| {
+        var h = try Harness.init();
+        defer h.deinit();
+        errdefer std.debug.print("{s}\n", .{@tagName(gone)});
+        const m = try withRunning(&h);
+        const s = m.session;
+        try h.run(try asked(m.base, "https://accounts.example.com/auth?redirect_uri=http://localhost:8085/cb"));
+        _ = try acceptedOf(try h.call(s, m.next, .{ .links = .{ .approve = .{ .link = h.state.links.items[0].id } } }));
+        const bind = h.lastEffect();
+        switch (gone) {
+            .expired => try h.run(.{ .clock = .{ .awake_ns = limits.link_ttl_ns + 1 } }),
+            .stopped_and_started => {
+                _ = try acceptedOf(try h.call(s, m.next + 1, .{ .computers = .{ .stop = .{ .computer = m.base } } }));
+                try h.driverOk();
+                _ = try acceptedOf(try h.call(s, m.next + 2, .{ .computers = .{ .start = .{ .computer = m.base } } }));
+                try h.driverOk();
+            },
+            .closed => _ = try acceptedOf(try h.call(s, m.next + 1, .{ .network = .{ .set_mode = .{ .computer = m.base, .mode = .closed } } })),
+        }
+        try h.finish(bind, .ok);
+        for (h.out.effects.constSlice()) |*row| switch (row.effect) {
+            .open_link => return error.TestUnexpectedResult,
+            else => {},
+        };
+        for (h.state.ports.constSlice()) |*p| try testing.expect(p.state != .open);
+        try h.follow();
+    }
+}
+
+test "an open callback port closes once its time passes" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withRunning(&h);
+    try h.run(try asked(m.base, "https://accounts.example.com/auth?redirect_uri=http://localhost:8085/cb"));
+    _ = try acceptedOf(try h.call(m.session, m.next, .{ .links = .{ .approve = .{ .link = h.state.links.items[0].id } } }));
+    try h.driverOk();
+    try h.driverOk();
+    try testing.expectEqual(api.PortState.open, h.state.ports.items[0].state);
+    try h.run(.{ .clock = .{ .awake_ns = 4 * limits.link_ttl_ns } });
+    try testing.expect(h.state.ports.len == 0 or h.state.ports.items[0].state == .closing);
+    try h.follow();
+}
+
+test "no fork is made of a computer being restored or not observed" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const m = try withComputer(&h);
+    _ = try acceptedOf(try h.call(m.session, 2, .{ .checkpoints = .{ .create = .{ .computer = m.base, .label = null } } }));
+    try h.driverOk();
+    _ = try acceptedOf(try h.call(m.session, 3, .{ .checkpoints = .{ .restore = .{ .computer = m.base, .checkpoint = ids.make(ids.CheckpointId, 1) } } }));
+    const save = h.lastEffect();
+    const fork_call: api.MutationCall = .{ .checkpoints = .{ .fork = .{ .computer = m.base, .checkpoint = ids.make(ids.CheckpointId, 1), .name = try api.ComputerName.init("f") } } };
+    try testing.expectEqual(refused(.operation_under_way), try h.call(m.session, 4, fork_call));
+    try h.finish(save, .ok);
+    try h.driverOk();
+    _ = try acceptedOf(try h.call(m.session, 5, .{ .computers = .{ .start = .{ .computer = m.base } } }));
+    try h.finish(h.lastEffect(), .gave_up);
+    try testing.expectEqual(refused(.invalid_state), try h.call(m.session, 6, fork_call));
 }

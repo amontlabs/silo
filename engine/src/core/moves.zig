@@ -165,24 +165,26 @@ pub fn end(control: Control, before: api.ComputerState, outcome: Outcome) End {
 
 /// What the engine does when it sees the current helper of a computer in `state` exit.
 pub const Exit = enum {
-    /// Nothing: no helper runs in this state, or the operation under way on the computer ends
-    /// it, and its driver's answer says where the computer is.
+    /// Nothing: no helper runs in this state.
     ignored,
     /// The computer stopped by itself: it is stopped, and nothing of its run stays.
     stopped,
+    /// An operation holds the computer: the exit is kept, and the computer is stopped once the
+    /// operation ends, whatever its driver answered.
+    held,
 };
 
 pub const exits: std.EnumArray(api.ComputerState, Exit) = .init(.{
     .setting_up = .ignored,
     .stopped = .ignored,
-    .starting = .ignored,
+    .starting = .held,
     .running = .stopped,
-    .stopping = .ignored,
-    .pausing = .ignored,
+    .stopping = .held,
+    .pausing = .held,
     .paused = .stopped,
-    .resuming = .ignored,
+    .resuming = .held,
     .dropping = .ignored,
-    .restoring = .ignored,
+    .restoring = .held,
     // A helper seen gone is the proof the computer is not running.
     .not_observed = .stopped,
 });
@@ -274,6 +276,7 @@ test "an exit stops only a computer whose run no operation is ending" {
     for (std.enums.values(api.ComputerState)) |state| {
         switch (exited(state)) {
             .stopped => try std.testing.expect(settled(state) and !beingMadeOrDropped(state)),
+            .held => try std.testing.expect(!settled(state) and !beingMadeOrDropped(state)),
             .ignored => {},
         }
     }

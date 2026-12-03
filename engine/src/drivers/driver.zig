@@ -51,17 +51,20 @@ fn Numbered(comptime T: type) type {
     return struct { seq: u64, item: T };
 }
 
-/// What drivers hand back to the engine, from any thread. Results, links asked for and endings
-/// each have a queue of their own, so however many links the programs inside the computers ask
-/// for, the answer to an effect, a port that finished and a helper that exited always have their
-/// place. All leave in the order they came: each is numbered as it is taken in, under the lock,
-/// and `take` hands out whichever of the oldest has the lowest number. A port that finished is
-/// never seen after the drop of its computer that came later.
+/// What drivers hand back to the engine, from any thread. Results, links asked for, ports that
+/// ended and helpers that exited each have a place of their own, so however many links the
+/// programs inside the computers ask for, or ports they end, the answer to an effect and a
+/// helper's exit always have theirs. All leave in the order they came: each is numbered as it is
+/// taken in, under the lock, and `take` hands out whichever waiting has the lowest number. A port
+/// that finished is never seen after the drop of its computer that came later.
 pub const Sink = struct {
     mutex: sys.Mutex = .{},
     results: Queue(Numbered(DriverResult), results_capacity) = .{},
     observations: Queue(Numbered(Observation), observations_capacity) = .{},
     endings: Queue(Numbered(Observation), endings_capacity) = .{},
+    /// One place per computer: the last exit seen of each, a later generation in place of an
+    /// earlier one, since only the current helper's exit means anything to the engine.
+    exits: [exits_capacity]?Numbered(core.input.ComputerExited) = @splat(null),
     /// The number the next result or observation takes.
     next_seq: u64 = 0,
     wake: ?*sys.Wake = null,
@@ -71,10 +74,11 @@ pub const Sink = struct {
     /// Links asked for wait here for the loop's next turn. One that finds no room is refused,
     /// and its driver decides: what a program inside asked for, it may ask again.
     pub const observations_capacity = 64;
-    /// One place for each port the engine holds and each computer's helper: a port finishes
-    /// once and a helper exits once, so an ending already waiting is not queued twice, and one
-    /// that is new finds its place whatever was asked meanwhile.
-    pub const endings_capacity = core.limits.ports + core.limits.computers;
+    /// One place for each port the engine holds: a port finishes once, so an ending already
+    /// waiting is not queued twice. One that finds no room is refused, and its driver tells it
+    /// again.
+    pub const endings_capacity = core.limits.ports;
+    pub const exits_capacity = core.limits.computers;
 
     pub const Pending = union(enum) {
         driver: DriverResult,
@@ -89,21 +93,46 @@ pub const Sink = struct {
         if (self.wake) |w| w.signal();
     }
 
+    /// Takes in what a driver saw. A helper's exit is never refused.
     pub fn observe(self: *Sink, observation: Observation) error{Full}!void {
         self.mutex.lock();
         defer self.mutex.unlock();
         switch (observation) {
             .link_requested => try self.observations.push(.{ .seq = self.next_seq, .item = observation }),
-            .port_finished, .computer_exited => {
+            .port_finished => {
                 if (self.waiting(observation)) return;
                 try self.endings.push(.{ .seq = self.next_seq, .item = observation });
             },
+            .computer_exited => |e| self.exited(e),
         }
         self.next_seq += 1;
         if (self.wake) |w| w.signal();
     }
 
-    /// Whether the same ending already waits in the sink.
+    /// Keeps `e` in its computer's place: over an earlier generation's exit, and never under a
+    /// later one's. With every place taken by other computers, the oldest waiting gives way: the
+    /// engine holds at most as many computers as there are places, so it is one of a computer
+    /// the engine no longer holds.
+    fn exited(self: *Sink, e: core.input.ComputerExited) void {
+        var free: ?usize = null;
+        var oldest: usize = 0;
+        for (&self.exits, 0..) |*slot, i| {
+            const held = slot.* orelse {
+                if (free == null) free = i;
+                continue;
+            };
+            if (held.item.computer == e.computer) {
+                if (held.item.helper_gen <= e.helper_gen) slot.* = .{ .seq = self.next_seq, .item = e };
+                return;
+            }
+            if (self.exits[oldest]) |o| {
+                if (held.seq < o.seq) oldest = i;
+            } else oldest = i;
+        }
+        self.exits[free orelse oldest] = .{ .seq = self.next_seq, .item = e };
+    }
+
+    /// Whether the same port's ending already waits in the sink.
     fn waiting(self: *const Sink, ending: Observation) bool {
         var i: usize = 0;
         while (i < self.endings.len) : (i += 1) {
@@ -113,11 +142,7 @@ pub const Sink = struct {
                     .port_finished => |q| p.port == q.port,
                     .link_requested, .computer_exited => false,
                 },
-                .computer_exited => |e| switch (queued.*) {
-                    .computer_exited => |q| e.computer == q.computer and e.helper_gen == q.helper_gen,
-                    .link_requested, .port_finished => false,
-                },
-                .link_requested => false,
+                .link_requested, .computer_exited => false,
             };
             if (same) return true;
         }
@@ -128,7 +153,7 @@ pub const Sink = struct {
     pub fn take(self: *Sink) ?Pending {
         self.mutex.lock();
         defer self.mutex.unlock();
-        const From = enum { results, observations, endings };
+        const From = union(enum) { results, observations, endings, exit: usize };
         var oldest: u64 = std.math.maxInt(u64);
         var from: ?From = null;
         if (self.results.peek()) |r| {
@@ -143,10 +168,19 @@ pub const Sink = struct {
             oldest = e.seq;
             from = .endings;
         };
+        for (self.exits, 0..) |slot, i| if (slot) |e| if (e.seq < oldest) {
+            oldest = e.seq;
+            from = .{ .exit = i };
+        };
         return switch (from orelse return null) {
             .results => .{ .driver = self.results.pop().?.item },
             .observations => .{ .observation = self.observations.pop().?.item },
             .endings => .{ .observation = self.endings.pop().?.item },
+            .exit => |i| blk: {
+                const e = self.exits[i].?.item;
+                self.exits[i] = null;
+                break :blk .{ .observation = .{ .computer_exited = e } };
+            },
         };
     }
 };
@@ -387,7 +421,7 @@ test "the local driver completes metadata and fails what needs a helper" {
     const d = local.driver();
     const meta: EffectRow = .{ .id = @fromBackingInt(1), .op = @fromBackingInt(1), .effect = .{ .delete_secret = .{ .secret = @fromBackingInt(1), .holders = .{} } } };
     d.issue(&meta, &sink);
-    const vm: EffectRow = .{ .id = @fromBackingInt(2), .op = @fromBackingInt(2), .effect = .{ .start_computer = .{ .computer = @fromBackingInt(1), .helper_gen = 1 } } };
+    const vm: EffectRow = .{ .id = @fromBackingInt(2), .op = @fromBackingInt(2), .effect = .{ .start_computer = .{ .computer = @fromBackingInt(1), .helper_gen = 1, .policy_epoch = 0 } } };
     d.issue(&vm, &sink);
     try std.testing.expectEqual(core.effects.DriverOutcome.ok, sink.take().?.driver.outcome);
     try std.testing.expectEqual(core.effects.DriverOutcome{ .failed = .failed }, sink.take().?.driver.outcome);
@@ -470,6 +504,39 @@ test "a flood of links never keeps out a port that finished or a helper that exi
         .driver => return error.TestUnexpectedResult,
     };
     try std.testing.expectEqual(@as(usize, core.limits.ports + core.limits.computers), endings);
+    // Each computer's place holds its last exit: the second of each replaced the first.
+}
+
+test "a helper's exit always finds its place, however many ports ended before it" {
+    const sink = try std.testing.allocator.create(Sink);
+    defer std.testing.allocator.destroy(sink);
+    sink.* = .{};
+    // Short one-shot ports end, more than there are places, each of a port the engine may no
+    // longer hold.
+    var p: u64 = 1;
+    while (p <= 4 * (core.limits.ports + core.limits.computers)) : (p += 1) {
+        sink.observe(.{ .port_finished = .{ .port = @fromBackingInt(p) } }) catch |err| switch (err) {
+            error.Full => {},
+        };
+    }
+    // Every computer's helper exits, some twice, under a later generation: none is refused.
+    var c: u64 = 1;
+    while (c <= core.limits.computers) : (c += 1) {
+        try sink.observe(.{ .computer_exited = .{ .computer = @fromBackingInt(c), .helper_gen = 1 } });
+        try sink.observe(.{ .computer_exited = .{ .computer = @fromBackingInt(c), .helper_gen = 2 } });
+    }
+    var exits: usize = 0;
+    while (sink.take()) |pending| switch (pending) {
+        .observation => |o| switch (o) {
+            .computer_exited => |e| {
+                exits += 1;
+                try std.testing.expectEqual(@as(u32, 2), e.helper_gen);
+            },
+            .port_finished, .link_requested => {},
+        },
+        .driver => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(@as(usize, core.limits.computers), exits);
 }
 
 test "a mock driver with faults fails some effects, and never restores a checkpoint it did not make" {
@@ -482,8 +549,8 @@ test "a mock driver with faults fails some effects, and never restores a checkpo
         }
     }.of;
     const create: EffectRow = .{ .id = @fromBackingInt(1), .op = @fromBackingInt(1), .effect = .{ .create_checkpoint = .{ .computer = @fromBackingInt(1), .checkpoint = @fromBackingInt(7), .label = null, .trigger = .asked } } };
-    const restore: EffectRow = .{ .id = @fromBackingInt(2), .op = @fromBackingInt(2), .effect = .{ .restore_checkpoint = .{ .computer = @fromBackingInt(1), .checkpoint = @fromBackingInt(7), .save = @fromBackingInt(8) } } };
-    const start: EffectRow = .{ .id = @fromBackingInt(3), .op = @fromBackingInt(3), .effect = .{ .start_computer = .{ .computer = @fromBackingInt(1), .helper_gen = 1 } } };
+    const restore: EffectRow = .{ .id = @fromBackingInt(2), .op = @fromBackingInt(2), .effect = .{ .restore_checkpoint = .{ .computer = @fromBackingInt(1), .checkpoint = @fromBackingInt(7), .save = @fromBackingInt(8), .helper_gen = 1 } } };
+    const start: EffectRow = .{ .id = @fromBackingInt(3), .op = @fromBackingInt(3), .effect = .{ .start_computer = .{ .computer = @fromBackingInt(1), .helper_gen = 1, .policy_epoch = 0 } } };
 
     // Without faults, everything is done.
     var plain: MockDriver = .{};
@@ -543,23 +610,23 @@ test "a mock driver with faults restores or forks a computer only from a checkpo
         try std.testing.expectEqual(ok, Ask.outcome(d, sink, &next, .{ .create_checkpoint = .{ .computer = c.id(made[0]), .checkpoint = c.cp(made[1]), .label = null, .trigger = .asked } }));
     }
     // A computer goes back to its own checkpoint, never to a peer's.
-    try std.testing.expectEqual(ok, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(1), .checkpoint = c.cp(1), .save = c.cp(99) } }));
-    try std.testing.expectEqual(unknown, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(1), .checkpoint = c.cp(2), .save = c.cp(99) } }));
-    try std.testing.expectEqual(unknown, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(2), .checkpoint = c.cp(1), .save = c.cp(99) } }));
+    try std.testing.expectEqual(ok, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(1), .checkpoint = c.cp(1), .save = c.cp(99), .helper_gen = 1 } }));
+    try std.testing.expectEqual(unknown, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(1), .checkpoint = c.cp(2), .save = c.cp(99), .helper_gen = 1 } }));
+    try std.testing.expectEqual(unknown, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(2), .checkpoint = c.cp(1), .save = c.cp(99), .helper_gen = 1 } }));
     // A fork is made of a computer from its own checkpoint, never from a peer's.
     try std.testing.expectEqual(unknown, Ask.outcome(d, sink, &next, .{ .fork_computer = .{ .source = c.id(2), .checkpoint = c.cp(1), .fork = c.id(3), .name = name } }));
     try std.testing.expectEqual(ok, Ask.outcome(d, sink, &next, .{ .fork_computer = .{ .source = c.id(1), .checkpoint = c.cp(1), .fork = c.id(4), .name = name } }));
     // Computer 4, a fork of 1 at checkpoint 1, holds 1, and its own 4; not 3, which 1 took after
     // the fork, nor 2, of a peer.
     try std.testing.expectEqual(ok, Ask.outcome(d, sink, &next, .{ .create_checkpoint = .{ .computer = c.id(4), .checkpoint = c.cp(4), .label = null, .trigger = .asked } }));
-    try std.testing.expectEqual(ok, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(4), .checkpoint = c.cp(1), .save = c.cp(99) } }));
-    try std.testing.expectEqual(ok, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(4), .checkpoint = c.cp(4), .save = c.cp(99) } }));
-    try std.testing.expectEqual(unknown, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(4), .checkpoint = c.cp(3), .save = c.cp(99) } }));
-    try std.testing.expectEqual(unknown, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(4), .checkpoint = c.cp(2), .save = c.cp(99) } }));
+    try std.testing.expectEqual(ok, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(4), .checkpoint = c.cp(1), .save = c.cp(99), .helper_gen = 1 } }));
+    try std.testing.expectEqual(ok, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(4), .checkpoint = c.cp(4), .save = c.cp(99), .helper_gen = 1 } }));
+    try std.testing.expectEqual(unknown, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(4), .checkpoint = c.cp(3), .save = c.cp(99), .helper_gen = 1 } }));
+    try std.testing.expectEqual(unknown, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(4), .checkpoint = c.cp(2), .save = c.cp(99), .helper_gen = 1 } }));
     // A fork of the fork, from its source's checkpoint, holds what its source held.
     try std.testing.expectEqual(ok, Ask.outcome(d, sink, &next, .{ .fork_computer = .{ .source = c.id(4), .checkpoint = c.cp(1), .fork = c.id(5), .name = name } }));
-    try std.testing.expectEqual(ok, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(5), .checkpoint = c.cp(1), .save = c.cp(99) } }));
-    try std.testing.expectEqual(unknown, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(5), .checkpoint = c.cp(4), .save = c.cp(99) } }));
+    try std.testing.expectEqual(ok, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(5), .checkpoint = c.cp(1), .save = c.cp(99), .helper_gen = 1 } }));
+    try std.testing.expectEqual(unknown, Ask.outcome(d, sink, &next, .{ .restore_checkpoint = .{ .computer = c.id(5), .checkpoint = c.cp(4), .save = c.cp(99), .helper_gen = 1 } }));
     try std.testing.expectEqual(unknown, Ask.outcome(d, sink, &next, .{ .fork_computer = .{ .source = c.id(5), .checkpoint = c.cp(3), .fork = c.id(6), .name = name } }));
 }
 

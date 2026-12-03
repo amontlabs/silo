@@ -17,25 +17,44 @@ pub const CreateCheckpoint = struct {
     /// Why it is taken: asked for, or the save a restore or a drop takes first.
     trigger: api.CheckpointTrigger,
 };
-/// A start launches the helper of generation `helper_gen`.
-pub const StartComputer = struct { computer: ids.ComputerId, helper_gen: u32 };
+/// A start launches the helper of generation `helper_gen`, with the policy numbered
+/// `policy_epoch`, which it reads whole from the computer's lease.
+pub const StartComputer = struct { computer: ids.ComputerId, helper_gen: u32, policy_epoch: u64 };
+
+/// How often an effect was asked again, and the awake time before which it is not: a failed one
+/// waits longer at each try, and a try past `limits.retries_max` ends its operation.
+pub const Retry = struct {
+    tries: u8 = 0,
+    /// Null while the effect is out with its driver.
+    wait_until: ?u64 = null,
+};
 /// A restore swaps the computer's disk for `checkpoint`'s, once `save` holds where it was. The
 /// swap is this effect's own: its id marks it on disk, so it runs once.
 pub const RestoreCheckpoint = struct {
     computer: ids.ComputerId,
     checkpoint: ids.CheckpointId,
     save: ids.CheckpointId,
+    /// The generation of the helper the computer runs under once restored.
+    helper_gen: u32,
 };
 /// A change of a computer's policy, and the number it takes. The helper confirms the number
 /// once it applies it.
 pub fn Policy(comptime Change: type) type {
-    return struct { change: Change, epoch: u64 };
+    return struct {
+        change: Change,
+        epoch: u64,
+        /// Whether the change narrows what the computer may do: in force from the call on, and
+        /// asked again until applied.
+        narrowing: bool = false,
+        retry: Retry = .{},
+    };
 }
 /// The secret is wiped from every helper that held it: the effect ends once each of `holders`
 /// confirmed.
 pub const DeleteSecret = struct {
     secret: ids.SecretId,
     holders: api.List(ids.ComputerId, limits.computers),
+    retry: Retry = .{},
 };
 pub const ForkComputer = struct {
     source: ids.ComputerId,

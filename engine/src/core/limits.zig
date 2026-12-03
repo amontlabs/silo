@@ -87,8 +87,15 @@ pub const link_expiries_per_tick: comptime_int = sizes.link_expiries_per_tick;
 pub const events_per_input_max = link_expiries_per_tick + 8;
 /// Checkpoints whose creation failed, kept so a restore or a fork of one is refused.
 pub const failed_checkpoints: comptime_int = sizes.failed_checkpoints;
-/// The most effects one input can put out.
-pub const effects_per_input_max = 1;
+/// The most effects one input can put out: a tick of the clock asks again for what waited, and
+/// closes ports whose time passed, up to this many.
+pub const effects_per_input_max = 2;
+/// The most times a failed effect is asked again, and the wait before its first new try, which
+/// doubles at each one.
+pub const retries_max = 6;
+pub const retry_first_ns: u64 = 1_000_000_000;
+/// The most computers that may hold one secret's value: each, at most once.
+pub const holders: comptime_int = secrets * computers;
 /// The most events one read of the ring hands out.
 pub const read_events_max: comptime_int = sizes.read_events_max;
 

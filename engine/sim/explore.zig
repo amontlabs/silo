@@ -97,6 +97,8 @@ const readings: std.enums.EnumFieldStruct(std.meta.FieldEnum(State), Reading, nu
     .failed_checkpoints = .read,
     // A digest is only ever kept beside its secret, and the core never reads it.
     .secret_digests = .left_out,
+    .computer_marks = .read,
+    .holders = .read,
     // What was said is past: the events decide nothing.
     .ring = .left_out,
 };

@@ -40,6 +40,8 @@ pub const Controlling = struct {
     computer: ids.ComputerId,
     before: api.ComputerState,
     helper_gen: u32,
+    /// The policy a start's helper is launched with; the computer's current one for any other.
+    policy_epoch: u64,
     /// A drop's `before_drop` checkpoint; null for every other control.
     save: ?Save,
 };
@@ -51,6 +53,9 @@ pub const Restoring = struct {
     checkpoint: ids.CheckpointId,
     before: api.ComputerState,
     save: Save,
+    /// The generation of the helper the computer runs under once restored: a new one when it
+    /// ran or was paused.
+    helper_gen: u32,
 };
 
 /// An approved link with a callback: its port is bound first, and the link is opened only once
@@ -63,11 +68,33 @@ pub const Binding = struct {
     /// When the link was asked for: a bind is tried again only before its time passes.
     requested_awake_ns: u64,
     port_finished: bool,
+    /// The generation of the helper whose program asked: the browser is sent only while it runs.
+    helper_gen: u32,
+    retry: effects.Retry = .{},
 };
 
 pub const OpeningPort = struct {
     port: effects.OpenPort,
     port_finished: bool,
+    /// The generation of the helper the port forwards into: opened once another runs, it closes.
+    helper_gen: u32,
+};
+
+/// What the core keeps of a computer beside its row, never shown to a client: the highest policy
+/// number its helper confirmed, the lowest it failed to apply since, and whether its current
+/// helper exited while an operation held it, which the operation's end then takes in.
+pub const ComputerMark = struct {
+    id: ids.ComputerId,
+    done_max: u64,
+    failed_min: ?u64,
+    helper_exited: bool,
+};
+
+/// A computer that may hold a secret's value: one it was attached to, until a detach of it is
+/// confirmed, or the computer stops or is dropped.
+pub const Holder = struct {
+    secret: ids.SecretId,
+    computer: ids.ComputerId,
 };
 
 pub const ClosingPort = struct {
@@ -174,6 +201,28 @@ pub const Operation = struct {
         };
     }
 
+    /// How often this operation's effect was asked again, when its work is one asked again: a
+    /// narrowing, a deletion, a bind.
+    pub fn retry(self: *Operation) ?*effects.Retry {
+        return switch (self.work) {
+            .set_mode => |*w| &w.retry,
+            .revoke_host => |*w| &w.retry,
+            .detach_secret => |*w| &w.retry,
+            .delete_secret => |*w| &w.retry,
+            .bind_callback => |*w| &w.retry,
+            .setup, .fork, .control, .restore, .allow_host, .attach_secret, .create_checkpoint => null,
+            .open_link, .open_port, .close_port => null,
+        };
+    }
+
+    /// The awake time until which this operation's effect waits before it is asked again; null
+    /// while the effect is out with its driver.
+    pub fn waitingUntil(self: *const Operation) ?u64 {
+        var copy = self.*;
+        const r = copy.retry() orelse return null;
+        return r.wait_until;
+    }
+
     /// What a driver is asked to do for this operation.
     pub fn effectRow(self: *const Operation) effects.EffectRow {
         return .{ .id = self.effect, .op = self.id, .effect = effectOf(&self.work) };
@@ -189,7 +238,7 @@ fn effectOf(work: *const Work) effects.Effect {
         else
             .{ .create_checkpoint = .{ .computer = w.computer, .checkpoint = save.checkpoint, .label = null, .trigger = .before_drop } }) else controlEffect(w),
         .restore => |w| if (w.save.taken)
-            .{ .restore_checkpoint = .{ .computer = w.computer, .checkpoint = w.checkpoint, .save = w.save.checkpoint } }
+            .{ .restore_checkpoint = .{ .computer = w.computer, .checkpoint = w.checkpoint, .save = w.save.checkpoint, .helper_gen = w.helper_gen } }
         else
             .{ .create_checkpoint = .{ .computer = w.computer, .checkpoint = w.save.checkpoint, .label = null, .trigger = .before_restore } },
         .set_mode => |w| .{ .update_network_mode = w },
@@ -209,7 +258,7 @@ fn effectOf(work: *const Work) effects.Effect {
 fn controlEffect(w: Controlling) effects.Effect {
     const ref: api.ComputerRef = .{ .computer = w.computer };
     return switch (w.control) {
-        .start => .{ .start_computer = .{ .computer = w.computer, .helper_gen = w.helper_gen } },
+        .start => .{ .start_computer = .{ .computer = w.computer, .helper_gen = w.helper_gen, .policy_epoch = w.policy_epoch } },
         .stop => .{ .stop_computer = ref },
         .pause => .{ .pause_computer = ref },
         .@"resume" => .{ .resume_computer = ref },
@@ -304,6 +353,10 @@ pub const State = struct {
     /// The digest of each secret's value, in the order of `secrets`: the engine checks the values
     /// its store gives back at start against them. Clients never see them.
     secret_digests: api.List(SecretDigest, limits.secrets),
+    /// One mark per computer, in the order of `computers`.
+    computer_marks: api.List(ComputerMark, limits.computers),
+    /// Every computer that may hold a secret's value.
+    holders: api.List(Holder, limits.holders),
     ring: events.Ring,
 
     /// Sets up the state of a new history, in place: the state is too large for the stack.
@@ -321,6 +374,8 @@ pub const State = struct {
         self.operations.len = 0;
         self.failed_checkpoints.len = 0;
         self.secret_digests.len = 0;
+        self.computer_marks.len = 0;
+        self.holders.len = 0;
         self.ring.last = 0;
     }
 

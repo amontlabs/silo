@@ -457,6 +457,8 @@ pub const PortRow = struct {
     host_port: u16,
     kind: PortKind,
     state: PortState,
+    /// The awake time a one-shot port closes at, whatever it forwarded by then.
+    expires_awake_ns: u64,
 };
 
 pub const OperationRow = struct {

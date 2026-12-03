@@ -212,7 +212,7 @@ fn printViolation(what: []const u8, seed: u64, v: world.Violation) void {
 }
 
 /// The seeds and steps of the fixed run. Enough for every bucket the gate tracks.
-const fixed_seeds = 8;
+const fixed_seeds = 12;
 const fixed_steps = 9000;
 
 test "fixed seeds: every law holds, and every bucket the gate tracks is met" {

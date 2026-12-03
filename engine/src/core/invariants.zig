@@ -86,6 +86,11 @@ pub const InvariantError = error{
     RunOutlived,
     /// The digests of the secrets' values are not one per secret, in the secrets' order.
     DigestMismatch,
+    /// The marks of the computers are not one per computer, in the computers' order.
+    MarkMismatch,
+    /// A computer an attachment, or one under way, gives a secret's value is not among the
+    /// secret's holders, or one is listed twice.
+    HolderMissing,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -122,6 +127,8 @@ const state_fields: Fields(State) = .{
     .operations = .table,
     .failed_checkpoints = .table,
     .secret_digests = .table,
+    .computer_marks = .table,
+    .holders = .table,
     .ring = .ring,
 };
 
@@ -205,6 +212,9 @@ const state_rules = [_]Rule{
     .{ .path = "operations.work.close_port.computer", .rule = .live },
     .{ .path = "failed_checkpoints", .rule = .issued },
     .{ .path = "secret_digests.id", .rule = .key },
+    .{ .path = "computer_marks.id", .rule = .key },
+    .{ .path = "holders.secret", .rule = .live },
+    .{ .path = "holders.computer", .rule = .live },
 };
 
 const projection_rules = [_]Rule{
@@ -798,6 +808,55 @@ fn checkRuns(state: *const State) InvariantError!void {
     }
 }
 
+/// One mark per computer, in order; its policy numbers ones handed out, and an exit kept only
+/// for a computer an operation holds.
+fn checkMarks(state: *const State) InvariantError!void {
+    if (state.computer_marks.len != state.computers.len) return error.MarkMismatch;
+    for (state.computers.constSlice(), state.computer_marks.constSlice()) |*c, *m| {
+        if (c.id != m.id) return error.MarkMismatch;
+        if (m.done_max > c.policy_epoch) return error.EpochAhead;
+        if (m.failed_min) |f| if (f == 0 or f > c.policy_epoch) return error.EpochAhead;
+        if (m.helper_exited and c.op == null) return error.ComputerHeldWrongly;
+    }
+}
+
+/// Whether `computer` runs no helper and none is starting: stopped, being made or dropped.
+fn holdsNothing(state: *const State, computer: ids.ComputerId) bool {
+    const i = state_mod.indexOf(&state.computers, computer) orelse return true;
+    return switch (state.computers.items[i].state) {
+        // A restore launches its helper with the secrets once its swap is done.
+        .stopped, .setting_up, .dropping, .restoring => true,
+        .starting, .running, .stopping, .pausing, .paused, .resuming, .not_observed => false,
+    };
+}
+
+fn holderListed(state: *const State, secret: ids.SecretId, computer: ids.ComputerId) bool {
+    for (state.holders.constSlice()) |*h| {
+        if (h.secret == secret and h.computer == computer) return true;
+    }
+    return false;
+}
+
+/// Every computer a secret is attached to, or being attached to, holds it.
+fn checkHolders(state: *const State) InvariantError!void {
+    const holders = state.holders.constSlice();
+    for (holders, 0..) |*h, i| {
+        for (holders[0..i]) |*earlier| {
+            if (earlier.secret == h.secret and earlier.computer == h.computer) return error.HolderMissing;
+        }
+    }
+    // A computer that is stopped holds no value: its next start hands them out again.
+    for (state.attachments.constSlice()) |*a| {
+        if (holdsNothing(state, a.computer)) continue;
+        if (!holderListed(state, a.secret, a.computer)) return error.HolderMissing;
+    }
+    for (state.operations.constSlice()) |*op| switch (op.work) {
+        .attach_secret => |*w| if (!holdsNothing(state, w.change.computer) and !holderListed(state, w.change.secret, w.change.computer)) return error.HolderMissing,
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .detach_secret => {},
+        .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+    };
+}
+
 fn checkDigests(state: *const State) InvariantError!void {
     if (state.secret_digests.len != state.secrets.len) return error.DigestMismatch;
     for (state.secrets.constSlice(), state.secret_digests.constSlice()) |*secret, *d| {
@@ -843,6 +902,8 @@ pub fn checkState(state: *const State) InvariantError!void {
     try checkEpochs(state);
     try checkRuns(state);
     try checkDigests(state);
+    try checkMarks(state);
+    try checkHolders(state);
     try checkClocks(state);
     try checkRing(&state.ring);
 }
@@ -867,7 +928,7 @@ fn passed(result: InvariantError!void) bool {
         error.ComputerHeldWrongly, error.OperationRacesSetupOrDrop, error.OperationsRace, error.OperationCannotFinish => return false,
         error.PortStateMismatch, error.RingDamaged, error.FromTheFuture, error.WentBackwards => return false,
         error.ParentCheckpointWrong, error.CheckpointUnusable => return false,
-        error.EpochAhead, error.RunOutlived, error.DigestMismatch => return false,
+        error.EpochAhead, error.RunOutlived, error.DigestMismatch, error.MarkMismatch, error.HolderMissing => return false,
     };
     return true;
 }
@@ -1001,6 +1062,9 @@ pub const Planted = enum {
     port_open_on_a_stopped_computer,
     link_of_a_closed_computer,
     secret_without_its_digest,
+    computer_without_its_mark,
+    attachment_with_no_holder,
+    exit_kept_of_a_computer_not_held,
     restore_of_its_own_save_being_taken,
     two_operations_with_one_effect,
 };
@@ -1034,6 +1098,9 @@ pub fn caughtAs(fault: Planted) InvariantError {
         .acked_past_the_policy, .operation_of_a_policy_not_asked => error.EpochAhead,
         .link_of_a_stopped_computer, .port_open_on_a_stopped_computer, .link_of_a_closed_computer => error.RunOutlived,
         .secret_without_its_digest => error.DigestMismatch,
+        .computer_without_its_mark => error.MarkMismatch,
+        .attachment_with_no_holder => error.HolderMissing,
+        .exit_kept_of_a_computer_not_held => error.ComputerHeldWrongly,
     };
 }
 
@@ -1161,6 +1228,7 @@ pub fn fixture(state: *State) void {
         .host_port = limits.host_port_first,
         .kind = .oneshot_callback,
         .state = .open,
+        .expires_awake_ns = 5000,
     });
     state.ports.appendAssumeCapacity(.{
         .id = opening.port,
@@ -1169,17 +1237,18 @@ pub fn fixture(state: *State) void {
         .host_port = opening.host_port,
         .kind = opening.kind,
         .state = .opening,
+        .expires_awake_ns = 5000,
     });
 
     state.operations.appendAssumeCapacity(.{
         .id = ids.make(ids.OperationId, 1),
         .effect = ids.make(ids.EffectId, 1),
-        .work = .{ .control = .{ .control = .start, .computer = starting, .before = .stopped, .helper_gen = 1, .save = null } },
+        .work = .{ .control = .{ .control = .start, .computer = starting, .before = .stopped, .helper_gen = 1, .policy_epoch = 0, .save = null } },
     });
     state.operations.appendAssumeCapacity(.{
         .id = ids.make(ids.OperationId, 2),
         .effect = ids.make(ids.EffectId, 2),
-        .work = .{ .open_port = .{ .port = opening, .port_finished = false } },
+        .work = .{ .open_port = .{ .port = opening, .port_finished = false, .helper_gen = 1 } },
     });
     state.operations.appendAssumeCapacity(.{
         .id = ids.make(ids.OperationId, 3),
@@ -1193,6 +1262,12 @@ pub fn fixture(state: *State) void {
     });
 
     state.failed_checkpoints.appendAssumeCapacity(ids.make(ids.CheckpointId, 2));
+    for ([_]ids.ComputerId{ base, starting, stopped }) |id| {
+        state.computer_marks.appendAssumeCapacity(.{ .id = id, .done_max = 0, .failed_min = null, .helper_exited = false });
+    }
+    // The secret attached to the base computer, and the one being attached to the stopped one.
+    state.holders.appendAssumeCapacity(.{ .secret = github, .computer = base });
+    state.holders.appendAssumeCapacity(.{ .secret = npm, .computer = stopped });
     fixtureEvent(&state.ring, 1, 1);
     fixtureEvent(&state.ring, 2, 2);
 }
@@ -1272,7 +1347,7 @@ pub fn plant(state: *State, fault: Planted) void {
         .restore_of_a_failed_checkpoint => {
             // The fork being started is being restored instead, to the checkpoint that failed.
             computers[1].state = .restoring;
-            operations[0].work = .{ .restore = .{ .computer = computers[1].id, .checkpoint = state.failed_checkpoints.items[0], .before = .stopped, .save = .{ .checkpoint = ids.make(ids.CheckpointId, 4), .taken = true } } };
+            operations[0].work = .{ .restore = .{ .computer = computers[1].id, .checkpoint = state.failed_checkpoints.items[0], .before = .stopped, .save = .{ .checkpoint = ids.make(ids.CheckpointId, 4), .taken = true }, .helper_gen = 1 } };
         },
         .restore_of_a_checkpoint_being_made => {
             // The base computer is taking checkpoint 4, and the fork being started is being restored to it.
@@ -1286,13 +1361,13 @@ pub fn plant(state: *State, fault: Planted) void {
             state.next.effect = 6;
             computers[0].op = ids.make(ids.OperationId, 5);
             computers[1].state = .restoring;
-            operations[0].work = .{ .restore = .{ .computer = computers[1].id, .checkpoint = making, .before = .stopped, .save = .{ .checkpoint = ids.make(ids.CheckpointId, 3), .taken = true } } };
+            operations[0].work = .{ .restore = .{ .computer = computers[1].id, .checkpoint = making, .before = .stopped, .save = .{ .checkpoint = ids.make(ids.CheckpointId, 3), .taken = true }, .helper_gen = 1 } };
         },
         .restore_of_its_own_save_being_taken => {
             // The fork being started is being restored instead, to the save it is still taking.
             const save = ids.make(ids.CheckpointId, 4);
             computers[1].state = .restoring;
-            operations[0].work = .{ .restore = .{ .computer = computers[1].id, .checkpoint = save, .before = .stopped, .save = .{ .checkpoint = save, .taken = false } } };
+            operations[0].work = .{ .restore = .{ .computer = computers[1].id, .checkpoint = save, .before = .stopped, .save = .{ .checkpoint = save, .taken = false }, .helper_gen = 1 } };
         },
         .acked_past_the_policy => computers[0].acked_epoch = computers[0].policy_epoch + 1,
         .operation_of_a_policy_not_asked => operations[2].work.allow_host.epoch = computers[0].policy_epoch + 1,
@@ -1300,6 +1375,9 @@ pub fn plant(state: *State, fault: Planted) void {
         .port_open_on_a_stopped_computer => ports[0].computer = computers[2].id,
         .link_of_a_closed_computer => computers[0].network_mode = .closed,
         .secret_without_its_digest => state.secret_digests.len = 1,
+        .computer_without_its_mark => state.computer_marks.len = 2,
+        .attachment_with_no_holder => state.holders.orderedRemove(0),
+        .exit_kept_of_a_computer_not_held => state.computer_marks.items[0].helper_exited = true,
         .two_operations_with_one_effect => operations[1].effect = operations[0].effect,
     }
 }

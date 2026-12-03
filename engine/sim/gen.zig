@@ -90,6 +90,8 @@ const Pressure = struct {
         answer_start,
         /// Ports opened into main until it holds its share, and one more is refused.
         fill_ports,
+        /// Computers set up beside main, enough that their shares of links fill the table.
+        grow,
         /// Link requests until the table is full and its oldest are pushed out.
         fill_links,
         /// The clock jumps past the links' time: one tick expires only its bound of them.
@@ -104,6 +106,10 @@ const Pressure = struct {
         /// One approval more than the operations have room for.
         overflow_request,
         overflow_approve,
+        /// The clock passes every link's time, then drivers fail what was asked last: a bind
+        /// that fails once its link's time passed ends, failed.
+        late_jump,
+        late_failures,
     };
 
     /// Rounds of requests and approvals until no operation has room.
@@ -127,6 +133,10 @@ const Pressure = struct {
             .open, .set_up => out.* = call(.{ .computers = .{ .setup = .{ .name = text(api.ComputerName, "main"), .network_mode = .limited } } }),
             .answer, .answer_start => out.* = .{ .driver = .{ .pick = actions.asked_last, .outcome = .ok, .around = actions.calm } },
             .start_main => out.* = call(.{ .computers = .{ .start = .{ .computer = (Pick{ .held = true, .index = 0 }).as(ids.ComputerId) } } }),
+            .grow => out.* = if (p.left % 2 == 0)
+                call(.{ .computers = .{ .setup = .{ .name = numbered(api.ComputerName, "load-", p.left / 2), .network_mode = .open } } })
+            else
+                .{ .driver = .{ .pick = actions.asked_last, .outcome = .ok, .around = actions.calm } },
             .fill_ports => out.* = call(.{ .ports = .{ .open = .{
                 .computer = (Pick{ .held = true, .index = 0 }).as(ids.ComputerId),
                 .guest_port = 4000 + @as(u16, @intCast(p.left)),
@@ -141,7 +151,9 @@ const Pressure = struct {
             },
             // Links of every computer that runs, none with a callback: approved, each starts an
             // operation, until no operation has room.
-            .request, .overflow_request => out.* = linkRequestOf(p.left, plain_url),
+            .request, .overflow_request => out.* = linkRequestOf(p.left, if (p.left % 2 == 0) url else plain_url),
+            .late_jump => out.* = .{ .clock = .{ .advance_ns = limits.link_ttl_ns, .backwards = false, .around = actions.calm } },
+            .late_failures => out.* = .{ .driver = .{ .pick = actions.asked_last, .outcome = if (p.left % 2 == 0) .{ .failed = .failed } else .gave_up, .around = actions.calm } },
             .jump => out.* = .{ .clock = .{ .advance_ns = limits.link_ttl_ns, .backwards = false, .around = actions.calm } },
             .clear => out.* = .{ .clock = .{ .advance_ns = 0, .backwards = false, .around = actions.calm } },
             // The first caller approves the oldest pending link.
@@ -162,7 +174,8 @@ const Pressure = struct {
             .answer => p.* = .{ .stage = .start_main, .left = 1 },
             .start_main => p.* = .{ .stage = .answer_start, .left = 1 },
             .answer_start => p.* = .{ .stage = .fill_ports, .left = limits.ports_per_computer + 1 },
-            .fill_ports => p.* = .{ .stage = .fill_links, .left = 3 * (limits.links + 2) },
+            .fill_ports => p.* = .{ .stage = .grow, .left = 2 * (limits.links / limits.links_per_computer + 1) },
+            .grow => p.* = .{ .stage = .fill_links, .left = 3 * (limits.links + 2) },
             .fill_links => p.* = .{ .stage = .jump, .left = 1 },
             .jump => p.* = .{ .stage = .approve_expired, .left = slack },
             .approve_expired => p.* = .{ .stage = .clear, .left = (limits.links + per_tick - 1) / per_tick },
@@ -173,7 +186,9 @@ const Pressure = struct {
             else
                 .{ .stage = .overflow_request, .left = 2 },
             .overflow_request => p.* = .{ .stage = .overflow_approve, .left = slack },
-            .overflow_approve => p.* = .{},
+            .overflow_approve => p.* = .{ .stage = .late_jump, .left = 1 },
+            .late_jump => p.* = .{ .stage = .late_failures, .left = limits.operations },
+            .late_failures => p.* = .{},
         }
     }
 

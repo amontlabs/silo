@@ -26,6 +26,9 @@ pub const Operation = state_mod.Operation;
 pub const Work = state_mod.Work;
 pub const Touch = state_mod.Touch;
 pub const Save = state_mod.Save;
+pub const Binding = state_mod.Binding;
+pub const ComputerMark = state_mod.ComputerMark;
+pub const Holder = state_mod.Holder;
 pub const Input = input.Input;
 pub const Planted = planted.Planted;
 pub const EffectRow = effects.EffectRow;
@@ -79,21 +82,45 @@ pub fn applyPlanted(comptime p: Planted, state: *State, in: *const Input, out: *
     out.deadline_awake_ns = deadline(state);
 }
 
-/// When the core next needs the clock: now, if links are already due, or when the next one is.
+/// When the core next needs the clock: now, if something is already due, or when the next thing
+/// is: a link's time, an effect's wait before it is asked again, an open one-shot port's time.
 fn deadline(state: *const State) ?u64 {
     var next: ?u64 = null;
     for (state.links.constSlice()) |*link| {
         const due = checked.addClamped(link.requested_awake_ns, limits.link_ttl_ns);
         next = if (next) |n| @min(n, due) else due;
     }
+    for (state.operations.constSlice()) |*op| {
+        const due = op.waitingUntil() orelse continue;
+        next = if (next) |n| @min(n, due) else due;
+    }
+    for (state.ports.constSlice()) |*p| {
+        if (!portExpires(p)) continue;
+        next = if (next) |n| @min(n, p.expires_awake_ns) else p.expires_awake_ns;
+    }
     const n = next orelse return null;
     return @max(n, state.awake_ns);
+}
+
+/// Whether `p` is an open one-shot port, which closes once its time passes.
+fn portExpires(p: *const api.PortRow) bool {
+    const open = switch (p.state) {
+        .open => true,
+        .opening, .closing => false,
+    };
+    return switch (p.kind) {
+        .oneshot_callback => open,
+        .forward => false,
+    };
 }
 
 const Ctx = struct {
     state: *State,
     out: *Outputs,
     input_seq: u64,
+    /// While an operation's end is carried out: whether the helper of the computer it held
+    /// exited meanwhile.
+    exited: bool = false,
 };
 
 fn count(value: u64) Error!u64 {
@@ -275,12 +302,123 @@ fn nextEpoch(ctx: *Ctx, computer: ids.ComputerId) Error!u64 {
     return c.policy_epoch;
 }
 
-/// The helper of `computer` confirmed it applies policy `epoch`.
-fn ackEpoch(ctx: *Ctx, computer: ids.ComputerId, epoch: u64) Error!void {
-    const c = rowOf(&ctx.state.computers, computer);
-    if (epoch <= c.acked_epoch) return;
-    c.acked_epoch = epoch;
+fn markOf(state: *State, computer: ids.ComputerId) *state_mod.ComputerMark {
+    return rowOf(&state.computer_marks, computer);
+}
+
+/// The helper of `computer` applied policy change `epoch` (`done`), or failed to: the computer's
+/// confirmed number then rises as far as no change before it is under way or failed.
+fn policyAnswered(ctx: *Ctx, computer: ids.ComputerId, epoch: u64, done: bool) Error!void {
+    const mark = markOf(ctx.state, computer);
+    if (done) {
+        mark.done_max = @max(mark.done_max, epoch);
+    } else {
+        mark.failed_min = if (mark.failed_min) |f| @min(f, epoch) else epoch;
+    }
+    try confirm(ctx, computer, null);
+}
+
+/// Raises `computer`'s confirmed policy number to the highest one applied below which no change
+/// is under way, nor failed since; and to `whole` at least, a policy a helper read whole.
+fn confirm(ctx: *Ctx, computer: ids.ComputerId, whole: ?u64) Error!void {
+    const state = ctx.state;
+    const mark = markOf(state, computer);
+    var limit: u64 = std.math.maxInt(u64);
+    if (mark.failed_min) |f| limit = f - 1;
+    for (state.operations.constSlice()) |*op| {
+        const pending = policyEpoch(op, computer) orelse continue;
+        limit = @min(limit, pending - 1);
+    }
+    const c = rowOf(&state.computers, computer);
+    const reached = @max(@min(mark.done_max, limit), whole orelse 0);
+    if (reached <= c.acked_epoch) return;
+    c.acked_epoch = reached;
     try emitEpochs(ctx, c);
+}
+
+/// The number of the policy change `op` makes on `computer`, when it makes one.
+fn policyEpoch(op: *const Operation, computer: ids.ComputerId) ?u64 {
+    const on, const epoch = switch (op.work) {
+        .set_mode => |w| .{ w.change.computer, w.epoch },
+        .allow_host, .revoke_host => |*w| .{ w.change.computer, w.epoch },
+        .attach_secret => |*w| .{ w.change.computer, w.epoch },
+        .detach_secret => |w| .{ w.change.computer, w.epoch },
+        .setup, .fork, .control, .restore, .delete_secret, .create_checkpoint => return null,
+        .open_link, .bind_callback, .open_port, .close_port => return null,
+    };
+    return if (on == computer) epoch else null;
+}
+
+/// A helper launched with policy `epoch` read the whole of it from the lease: every change up to
+/// it is applied, a failed one among them.
+fn confirmWhole(ctx: *Ctx, computer: ids.ComputerId, epoch: u64) Error!void {
+    const mark = markOf(ctx.state, computer);
+    mark.done_max = @max(mark.done_max, epoch);
+    if (mark.failed_min) |f| if (f <= epoch) {
+        mark.failed_min = null;
+    };
+    try confirm(ctx, computer, epoch);
+}
+
+/// `computer` holds no value of a secret any more: it stopped, its helper gone with them.
+fn dropHolders(state: *State, computer: ids.ComputerId) void {
+    removeWhere(&state.holders, computer);
+    for (state.operations.slice()) |*op| switch (op.work) {
+        .delete_secret => |*w| removeId(&w.holders, computer),
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => {},
+        .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+    };
+}
+
+fn removeId(list: anytype, id: anytype) void {
+    var i: usize = 0;
+    while (i < list.len) {
+        if (list.items[i] == id) list.orderedRemove(i) else i += 1;
+    }
+}
+
+fn holderIndex(state: *const State, secret: ids.SecretId, computer: ids.ComputerId) ?usize {
+    for (state.holders.constSlice(), 0..) |*h, i| {
+        if (h.secret == secret and h.computer == computer) return i;
+    }
+    return null;
+}
+
+/// The helper `computer` starts is handed every secret attached to it, or being attached: each
+/// is held from now on, and a deletion under way of one wipes it there too.
+fn holdAttached(state: *State, computer: ids.ComputerId) void {
+    for (state.attachments.constSlice()) |*a| {
+        if (a.computer == computer) hold(state, a.secret, computer);
+    }
+    for (state.operations.constSlice()) |*op| switch (op.work) {
+        .attach_secret => |*w| if (w.change.computer == computer) hold(state, w.change.secret, computer),
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .detach_secret => {},
+        .delete_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+    };
+}
+
+fn hold(state: *State, secret: ids.SecretId, computer: ids.ComputerId) void {
+    if (holderIndex(state, secret, computer) != null) return;
+    // One row per secret and computer: the table has room for every pair.
+    state.holders.appendAssumeCapacity(.{ .secret = secret, .computer = computer });
+    for (state.operations.slice()) |*op| switch (op.work) {
+        .delete_secret => |*w| if (w.secret == secret) {
+            // At most one per computer: `holders` holds no pair twice.
+            w.holders.appendAssumeCapacity(computer);
+        },
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => {},
+        .detach_secret, .create_checkpoint, .open_link, .bind_callback, .open_port, .close_port => {},
+    };
+}
+
+/// A computer stopped: it is stopped, and its run's links, ports and secrets' values went with it.
+fn stopped(ctx: *Ctx, computer: ids.ComputerId) Error!void {
+    switch (rowOf(&ctx.state.computers, computer).state) {
+        .stopped => {},
+        .setting_up, .starting, .running, .stopping, .pausing, .paused, .resuming, .dropping, .restoring, .not_observed => try setComputerState(ctx, computer, .stopped),
+    }
+    try endRun(ctx, computer);
+    dropHolders(ctx.state, computer);
 }
 
 fn emitEpochs(ctx: *Ctx, c: *const api.ComputerRow) Error!void {
@@ -485,6 +623,8 @@ fn addComputer(ctx: *Ctx, row: *const api.ComputerRow) Error!void {
     std.debug.assert(row.last_checkpoint == null and row.hosts.len == 0);
     std.debug.assert(row.helper_gen == 0 and row.policy_epoch == 0 and row.acked_epoch == 0);
     ctx.state.computers.appendAssumeCapacity(row.*);
+    // Both tables have `limits.computers` rows, one per computer.
+    ctx.state.computer_marks.appendAssumeCapacity(.{ .id = row.id, .done_max = 0, .failed_min = null, .helper_exited = false });
     try emit(ctx, .{ .computer_added = .{
         .computer = row.id,
         .name = row.name,
@@ -524,6 +664,8 @@ fn control(ctx: *Ctx, id: ids.ComputerId, control_kind: moves.Control) Error!api
                 error.Overflow => return error.CountersExhausted,
             };
             try emitEpochs(ctx, c);
+            // The helper launched is handed every secret attached to the computer.
+            holdAttached(state, id);
         },
         .stop => try endRun(ctx, id),
         // A drop takes a checkpoint first, so the computer's last stretch ends at one.
@@ -535,6 +677,7 @@ fn control(ctx: *Ctx, id: ids.ComputerId, control_kind: moves.Control) Error!api
         .computer = id,
         .before = before,
         .helper_gen = c.helper_gen,
+        .policy_epoch = c.policy_epoch,
         .save = save,
     } });
     return accept(.{ .op = op });
@@ -553,7 +696,8 @@ fn setMode(ctx: *Ctx, a: api.SetMode) Error!api.Reply {
     if (moves.beingMadeOrDropped(c.state)) return refuse(.operation_under_way);
     if (pendingMode(ctx.state, a.computer)) return refuse(.operation_under_way);
     if (!roomForOperation(ctx)) return refuse(.table_full);
-    if (narrows(c.network_mode, a.mode)) {
+    const narrowing = narrows(c.network_mode, a.mode);
+    if (narrowing) {
         c.network_mode = a.mode;
         try emit(ctx, .{ .network_mode = a });
         // A closed computer opens no link.
@@ -563,7 +707,7 @@ fn setMode(ctx: *Ctx, a: api.SetMode) Error!api.Reply {
         }
     }
     const epoch = try nextEpoch(ctx, a.computer);
-    const op = try startOperation(ctx, .{ .set_mode = .{ .change = a, .epoch = epoch } });
+    const op = try startOperation(ctx, .{ .set_mode = .{ .change = a, .epoch = epoch, .narrowing = narrowing } });
     return accept(.{ .op = op });
 }
 
@@ -598,7 +742,7 @@ fn revokeHost(ctx: *Ctx, a: *const api.HostChange) Error!api.Reply {
     c.hosts.orderedRemove(at);
     try emit(ctx, .{ .host_revoked = a.* });
     const epoch = try nextEpoch(ctx, a.computer);
-    const op = try startOperation(ctx, .{ .revoke_host = .{ .change = a.*, .epoch = epoch } });
+    const op = try startOperation(ctx, .{ .revoke_host = .{ .change = a.*, .epoch = epoch, .narrowing = true } });
     return accept(.{ .op = op });
 }
 
@@ -639,6 +783,8 @@ fn attachSecret(ctx: *Ctx, a: *const api.Attach) Error!api.Reply {
     // Attachments under way count against the table, so their completion always has room.
     if (state.attachments.len + pending.attaches >= limits.secret_attachments or !roomForOperation(ctx)) return refuse(.table_full);
     const epoch = try nextEpoch(ctx, a.computer);
+    // From now on the computer may hold the value: until a detach is confirmed, or it stops.
+    if (holderIndex(state, a.secret, a.computer) == null) state.holders.appendAssumeCapacity(.{ .secret = a.secret, .computer = a.computer });
     const op = try startOperation(ctx, .{ .attach_secret = .{ .change = a.*, .epoch = epoch } });
     return accept(.{ .attachment = .{
         .op = op,
@@ -659,7 +805,7 @@ fn detachSecret(ctx: *Ctx, a: api.Detach) Error!api.Reply {
     state.attachments.orderedRemove(at);
     try emit(ctx, .{ .secret_detached = a });
     const epoch = try nextEpoch(ctx, a.computer);
-    const op = try startOperation(ctx, .{ .detach_secret = .{ .change = a, .epoch = epoch } });
+    const op = try startOperation(ctx, .{ .detach_secret = .{ .change = a, .epoch = epoch, .narrowing = true } });
     return accept(.{ .op = op });
 }
 
@@ -671,8 +817,8 @@ fn deleteSecret(ctx: *Ctx, secret: ids.SecretId) Error!api.Reply {
     if (pendingSecret(state, .{ .delete = secret }).conflict) return refuse(.operation_under_way);
     if (!roomForOperation(ctx)) return refuse(.table_full);
     var holders: api.List(ids.ComputerId, limits.computers) = .{};
-    for (state.attachments.constSlice()) |*row| {
-        // A computer holds a secret once: attachments are unique by secret and computer.
+    for (state.holders.constSlice()) |*row| {
+        // A computer may hold a secret once: holders are unique by secret and computer.
         if (row.secret == secret) holders.appendAssumeCapacity(row.computer);
     }
     const op = try startOperation(ctx, .{ .delete_secret = .{ .secret = secret, .holders = holders } });
@@ -713,10 +859,29 @@ fn restoreCheckpoint(ctx: *Ctx, a: api.Restore) Error!api.Reply {
     try emit(ctx, .{ .computer_state = .{ .computer = a.computer, .state = .restoring } });
     // The run the restore ends holds nothing for programs inside it any more.
     try endRun(ctx, a.computer);
+    // A computer that ran comes back under a helper of its own: what the one it replaces says
+    // of the computer is no longer heard (`StaleAnswerIgnored`).
+    switch (before) {
+        .running, .paused => {
+            c.helper_gen = checked.add(u32, c.helper_gen, 1) catch |err| switch (err) {
+                error.Overflow => return error.CountersExhausted,
+            };
+            try emitEpochs(ctx, c);
+        },
+        // A restore starts only from a state `observedAndSettled` takes: these leave the helper
+        // as it is.
+        .stopped, .setting_up, .starting, .stopping, .pausing, .resuming, .dropping, .restoring, .not_observed => {},
+    }
     // The restore takes a checkpoint of where the computer is first, and swaps its disk only
     // once that is taken (`PreRestoreSaveHolds`).
     const save: state_mod.Save = .{ .checkpoint = try nextId(ids.CheckpointId, &state.next.checkpoint), .taken = false };
-    const op = try startOperation(ctx, .{ .restore = .{ .computer = a.computer, .checkpoint = a.checkpoint, .before = before, .save = save } });
+    const op = try startOperation(ctx, .{ .restore = .{
+        .computer = a.computer,
+        .checkpoint = a.checkpoint,
+        .before = before,
+        .save = save,
+        .helper_gen = c.helper_gen,
+    } });
     return accept(.{ .op = op });
 }
 
@@ -808,6 +973,12 @@ fn fork(ctx: *Ctx, a: *const api.Fork) Error!api.Reply {
     // A fork reads its source: never one that is being made or dropped. A fork of a fork starts
     // only from one recorded made (`GrandchildIsolation`): a fork being made is `setting_up`.
     if (moves.beingMadeOrDropped(state.computers.items[i].state)) return refuse(.operation_under_way);
+    // Nor one whose disk is being swapped, nor one a helper the engine lost sight of may write.
+    switch (state.computers.items[i].state) {
+        .restoring => return refuse(.operation_under_way),
+        .not_observed => return refuse(.invalid_state),
+        .setting_up, .stopped, .starting, .running, .stopping, .pausing, .paused, .resuming, .dropping => {},
+    }
     if (!knownCheckpoint(a.checkpoint, state)) return refuse(.unknown_checkpoint);
     for (state.computers.constSlice()) |*c| {
         if (c.name.eql(&a.name)) return refuse(.invalid_input);
@@ -868,7 +1039,7 @@ fn freeHostPort(state: *const State) Error!u16 {
 }
 
 /// Adds the row of a port being opened. The caller checked the table has room.
-fn addPort(ctx: *Ctx, computer: ids.ComputerId, guest_port: u16, host_port: u16, kind: api.PortKind) Error!effects.OpenPort {
+fn addPort(ctx: *Ctx, computer: ids.ComputerId, guest_port: u16, host_port: u16, kind: api.PortKind, expires_awake_ns: u64) Error!effects.OpenPort {
     const state = ctx.state;
     const id = try nextId(ids.PortId, &state.next.port);
     const row: api.PortRow = .{
@@ -878,6 +1049,7 @@ fn addPort(ctx: *Ctx, computer: ids.ComputerId, guest_port: u16, host_port: u16,
         .host_port = host_port,
         .kind = kind,
         .state = .opening,
+        .expires_awake_ns = expires_awake_ns,
     };
     state.ports.appendAssumeCapacity(row);
     try emit(ctx, .{ .port_opening = row });
@@ -891,6 +1063,8 @@ fn approveLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
     const c = rowOf(&state.computers, link.computer);
     if (moves.beingMadeOrDropped(c.state)) return refuse(.operation_under_way);
     if (expired(state, &link)) return refuse(.expired);
+    // A link whose callback port is being bound is answered already.
+    if (bindingOf(state, id) != null) return refuse(.operation_under_way);
     // A pending link belongs to a computer that listens and is not closed: one that stops, is
     // restored or closed cancels its links.
     std.debug.assert(moves.listens(c.state));
@@ -901,22 +1075,35 @@ fn approveLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
         if (state.ports.isFull() or countOf(&state.ports, link.computer) >= limits.ports_per_computer) return refuse(.table_full);
     }
     if (!roomForOperation(ctx)) return refuse(.table_full);
-    state.links.orderedRemove(i);
-    try emit(ctx, .{ .link_resolved = .{ .link = id, .outcome = .approved, .computer = link.computer } });
     const open: effects.OpenLink = .{ .link = id, .computer = link.computer, .url = link.url };
     if (link.callback_port) |callback| {
-        // The port is bound first; the link opens once it is (`BindFirst`).
-        const port = try addPort(ctx, link.computer, callback, callback, .oneshot_callback);
+        // The port is bound first; the link stays pending, and is approved and opened only once
+        // the port is (`BindFirst`). The port's time is the link's.
+        const due = checked.addClamped(link.requested_awake_ns, limits.link_ttl_ns);
+        const port = try addPort(ctx, link.computer, callback, callback, .oneshot_callback, due);
         const op = try startOperation(ctx, .{ .bind_callback = .{
             .link = open,
             .port = port,
             .requested_awake_ns = link.requested_awake_ns,
             .port_finished = false,
+            .helper_gen = c.helper_gen,
         } });
         return accept(.{ .link_callback = .{ .op = op, .link = id, .port = port.port, .host_port = port.host_port } });
     }
+    state.links.orderedRemove(i);
+    try emit(ctx, .{ .link_resolved = .{ .link = id, .outcome = .approved, .computer = link.computer } });
     const op = try startOperation(ctx, .{ .open_link = open });
     return accept(.{ .link = .{ .op = op, .link = id } });
+}
+
+/// The operation binding the callback port of link `link`, when one is under way.
+fn bindingOf(state: *const State, link: ids.LinkId) ?usize {
+    for (state.operations.constSlice(), 0..) |*op, i| switch (op.work) {
+        .bind_callback => |*w| if (w.link.link == link) return i,
+        .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => {},
+        .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port, .close_port => {},
+    };
+    return null;
 }
 
 fn denyLink(ctx: *Ctx, id: ids.LinkId) Error!api.Reply {
@@ -943,8 +1130,9 @@ fn openPort(ctx: *Ctx, a: api.PortOpen) Error!api.Reply {
     if (!moves.listens(c.state)) return refuse(.invalid_state);
     if (portBusy(state, a.computer, a.guest_port)) return refuse(.port_busy);
     if (state.ports.isFull() or countOf(&state.ports, a.computer) >= limits.ports_per_computer or !roomForOperation(ctx)) return refuse(.table_full);
-    const port = try addPort(ctx, a.computer, a.guest_port, try freeHostPort(state), a.kind);
-    const op = try startOperation(ctx, .{ .open_port = .{ .port = port, .port_finished = false } });
+    // A one-shot port waits for its one response as long as a link does.
+    const port = try addPort(ctx, a.computer, a.guest_port, try freeHostPort(state), a.kind, checked.addClamped(state.awake_ns, limits.link_ttl_ns));
+    const op = try startOperation(ctx, .{ .open_port = .{ .port = port, .port_finished = false, .helper_gen = c.helper_gen } });
     return accept(.{ .port = .{ .op = op, .port = port.port, .host_port = port.host_port } });
 }
 
@@ -982,6 +1170,8 @@ fn driverResult(ctx: *Ctx, r: effects.DriverResult) Error!void {
     if (operationOfEffect(state, r.effect)) |i| {
         // A result for another operation than the one under way changes nothing.
         if (state.operations.items[i].id != r.op) return;
+        // An effect waiting to be asked again is not out with its driver: an answer to it is to
+        // an engine that handed it out before it started again, and is taken all the same.
         const outcome: moves.Outcome = switch (r.outcome) {
             .ok => .done,
             .failed => .failed,
@@ -997,7 +1187,15 @@ fn driverResult(ctx: *Ctx, r: effects.DriverResult) Error!void {
             .failed => |f| .{ .failed = f.code() },
             .gave_up => .{ .failed = .outcome_unknown },
         };
+        // A helper that exited while the operation held its computer: the computer is stopped
+        // once the operation ends, whatever it would have left.
+        if (op.holds()) |id| {
+            const mark = markOf(state, id);
+            ctx.exited = mark.helper_exited;
+            mark.helper_exited = false;
+        }
         const follow_up = try finish(ctx, &op.work, outcome);
+        ctx.exited = false;
         try emit(ctx, .{ .operation_finished = .{ .op = op.id, .outcome = finished, .computer = op.computer() } });
         // Started once the operation before it is told finished, so a client never holds more
         // operations than the table does.
@@ -1008,11 +1206,81 @@ fn driverResult(ctx: *Ctx, r: effects.DriverResult) Error!void {
     }
 }
 
+/// Where a computer whose holding operation ends lands: `to`, or stopped when its helper exited
+/// meanwhile and `to` would show it running, paused or not observed.
+fn landing(ctx: *const Ctx, to: api.ComputerState) api.ComputerState {
+    return if (ctx.exited and showsAHelper(to)) .stopped else to;
+}
+
+/// Whether a computer in `state` is shown with a helper that runs, or may.
+fn showsAHelper(state: api.ComputerState) bool {
+    return switch (state) {
+        .running, .paused, .not_observed => true,
+        .setting_up, .stopped, .starting, .stopping, .pausing, .resuming, .dropping, .restoring => false,
+    };
+}
+
+/// After a holding operation's end put `computer` where `landing` says: when its helper exited,
+/// nothing of its run stays.
+fn endExited(ctx: *Ctx, computer: ids.ComputerId) Error!void {
+    if (!ctx.exited) return;
+    switch (rowOf(&ctx.state.computers, computer).state) {
+        .stopped => {
+            try endRun(ctx, computer);
+            dropHolders(ctx.state, computer);
+        },
+        .setting_up, .starting, .running, .stopping, .pausing, .paused, .resuming, .dropping, .restoring, .not_observed => {},
+    }
+}
+
+/// The wait before try `tries` of an effect asked again: `limits.retry_first_ns`, doubled at
+/// each try.
+fn backoff(tries: u8) u64 {
+    var wait: u64 = limits.retry_first_ns;
+    var i: u8 = 0;
+    while (i < tries) : (i += 1) wait = checked.addClamped(wait, wait);
+    return wait;
+}
+
+/// Whether the operation at `index`, whose effect failed or gave up, is asked again: a
+/// narrowing, a deletion, or a bind whose link still waits for it, each up to
+/// `limits.retries_max` times.
+fn retried(state: *const State, op: *const Operation) bool {
+    switch (op.work) {
+        .set_mode => |w| if (!w.narrowing or w.retry.tries >= limits.retries_max) return false,
+        .revoke_host => |*w| if (w.retry.tries >= limits.retries_max) return false,
+        .detach_secret => |w| if (w.retry.tries >= limits.retries_max) return false,
+        .delete_secret => |*w| if (w.retry.tries >= limits.retries_max) return false,
+        // `RetryBind`: another program may hold the port for a while; it is tried again while the
+        // link waits for it, its time has not passed and the run that asked goes on.
+        .bind_callback => |*w| {
+            if (w.retry.tries >= limits.retries_max or w.port_finished) return false;
+            if (!bindStillWanted(state, w)) return false;
+        },
+        .setup, .fork, .control, .restore, .allow_host, .attach_secret, .create_checkpoint => return false,
+        .open_link, .open_port, .close_port => return false,
+    }
+    return true;
+}
+
+/// Whether the browser may still be sent to a bind's link: the link waits, its time has not
+/// passed, and the run that asked for it goes on, not closed.
+fn bindStillWanted(state: *const State, w: *const state_mod.Binding) bool {
+    const due = checked.addClamped(w.requested_awake_ns, limits.link_ttl_ns);
+    if (state.awake_ns >= due) return false;
+    if (state_mod.indexOf(&state.links, w.link.link) == null) return false;
+    const c = state.computers.items[state_mod.indexOf(&state.computers, w.port.computer) orelse return false];
+    if (c.helper_gen != w.helper_gen or !moves.listens(c.state)) return false;
+    return switch (c.network_mode) {
+        .closed => false,
+        .open, .limited => true,
+    };
+}
+
 /// Moves the operation at `index` to its next step when its driver's answer calls for one, and
-/// says whether it did: the save of a restore or a drop is taken and its main effect follows, a
-/// callback port that could not be bound yet is bound again, a secret not yet wiped everywhere
-/// is wiped again. The step gets an effect of its own, so an answer to the one before changes
-/// nothing.
+/// says whether it did: the save of a restore or a drop is taken and its main effect follows; a
+/// narrowing, a deletion or a bind that failed waits, and is asked again once the clock passes
+/// its wait. The step gets an effect of its own, so an answer to the one before changes nothing.
 fn advance(ctx: *Ctx, index: usize, outcome: moves.Outcome) Error!bool {
     const state = ctx.state;
     const op = &state.operations.items[index];
@@ -1035,21 +1303,20 @@ fn advance(ctx: *Ctx, index: usize, outcome: moves.Outcome) Error!bool {
                 .failed, .gave_up => return false,
             }
         },
-        .bind_callback => |*w| switch (outcome) {
-            .done => return false,
-            // `RetryBind`: another program may hold the port for a while; it is tried again
-            // while the link's time has not passed and the computer still listens.
-            .failed, .gave_up => {
-                const due = checked.addClamped(w.requested_awake_ns, limits.link_ttl_ns);
-                if (state.awake_ns >= due or w.port_finished) return false;
-                if (!moves.listens(rowOf(&state.computers, w.port.computer).state)) return false;
-            },
+        .set_mode, .revoke_host, .detach_secret, .delete_secret, .bind_callback => {
+            switch (outcome) {
+                .done => return false,
+                .failed, .gave_up => if (!retried(state, op)) return false,
+            }
+            const r = checked.present(op.retry());
+            r.wait_until = checked.addClamped(state.awake_ns, backoff(r.tries));
+            r.tries += 1;
+            // The row's effect is replaced; it goes out once the clock passes its wait.
+            op.effect = try nextId(ids.EffectId, &state.next.effect);
+            ctx.out.changed = true;
+            return true;
         },
-        .delete_secret => switch (outcome) {
-            .done => return false,
-            .failed, .gave_up => {},
-        },
-        .setup, .fork, .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret => return false,
+        .setup, .fork, .allow_host, .attach_secret => return false,
         .create_checkpoint, .open_link, .open_port, .close_port => return false,
     }
     // The row's effect is replaced: the answer to the step before no longer finds it.
@@ -1068,9 +1335,11 @@ fn setComputerState(ctx: *Ctx, id: ids.ComputerId, to: api.ComputerState) Error!
 fn removeComputer(ctx: *Ctx, id: ids.ComputerId) Error!void {
     const state = ctx.state;
     state.computers.orderedRemove(checked.present(state_mod.indexOf(&state.computers, id)));
+    state.computer_marks.orderedRemove(checked.present(state_mod.indexOf(&state.computer_marks, id)));
     removeWhere(&state.attachments, id);
     removeWhere(&state.links, id);
     removeWhere(&state.ports, id);
+    dropHolders(state, id);
     try emit(ctx, .{ .computer_dropped = .{ .computer = id } });
 }
 
@@ -1144,7 +1413,24 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
             // A drop whose save was not taken drops nothing: the computer is where it was.
             if (w.save) |save| if (!save.taken) checkpointFailed(state, save.checkpoint);
             switch (moves.end(w.control, w.before, outcome)) {
-                .state => |s| try setComputerState(ctx, w.computer, s),
+                .state => |to| {
+                    const s = landing(ctx, to);
+                    try setComputerState(ctx, w.computer, s);
+                    try endExited(ctx, w.computer);
+                    switch (w.control) {
+                        // A start's helper read the whole policy it was launched with.
+                        .start => switch (outcome) {
+                            .done => try confirmWhole(ctx, w.computer, w.policy_epoch),
+                            .failed, .gave_up => {},
+                        },
+                        // A computer stopped holds no secret's value any more.
+                        .stop => switch (s) {
+                            .stopped => dropHolders(state, w.computer),
+                            .setting_up, .starting, .running, .stopping, .pausing, .paused, .resuming, .dropping, .restoring, .not_observed => {},
+                        },
+                        .pause, .@"resume", .drop => {},
+                    }
+                },
                 .removed => try removeComputer(ctx, w.computer),
             }
         },
@@ -1154,14 +1440,18 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
                 .done => {
                     // The swap took place once the save was taken; the computer goes back to
                     // the state it was in, at the checkpoint.
-                    try setComputerState(ctx, w.computer, w.before);
+                    try setComputerState(ctx, w.computer, landing(ctx, w.before));
                     try reachCheckpoint(ctx, w.computer, w.checkpoint, .gone_back);
                 },
-                .failed => try setComputerState(ctx, w.computer, w.before),
+                .failed => try setComputerState(ctx, w.computer, landing(ctx, w.before)),
                 // A swap that gave up may or may not have run, and a restart may have
                 // followed: where the computer is is not known.
-                .gave_up => try setComputerState(ctx, w.computer, if (w.save.taken) .not_observed else w.before),
+                .gave_up => try setComputerState(ctx, w.computer, landing(ctx, if (w.save.taken) .not_observed else w.before)),
             }
+            try endExited(ctx, w.computer);
+            // A computer left running or not observed has, or may have, a helper handed its
+            // secrets.
+            if (showsAHelper(rowOf(&state.computers, w.computer).state)) holdAttached(state, w.computer);
         },
         .set_mode => |w| switch (outcome) {
             .done => {
@@ -1170,9 +1460,9 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
                     c.network_mode = w.change.mode;
                     try emit(ctx, .{ .network_mode = w.change });
                 }
-                try ackEpoch(ctx, w.change.computer, w.epoch);
+                try policyAnswered(ctx, w.change.computer, w.epoch, true);
             },
-            .failed, .gave_up => {},
+            .failed, .gave_up => try policyAnswered(ctx, w.change.computer, w.epoch, false),
         },
         .allow_host => |*w| switch (outcome) {
             .done => {
@@ -1181,27 +1471,33 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
                 // Room was kept when the call was accepted.
                 c.hosts.appendAssumeCapacity(w.change.host);
                 try emit(ctx, .{ .host_allowed = w.change });
-                try ackEpoch(ctx, w.change.computer, w.epoch);
+                try policyAnswered(ctx, w.change.computer, w.epoch, true);
             },
-            .failed, .gave_up => {},
+            .failed, .gave_up => try policyAnswered(ctx, w.change.computer, w.epoch, false),
         },
-        .revoke_host => |*w| switch (outcome) {
-            .done => try ackEpoch(ctx, w.change.computer, w.epoch),
-            .failed, .gave_up => {},
-        },
+        // A narrowing asked again until its tries end: one that failed for good holds the
+        // computer's confirmed number below it until a helper is launched with it.
+        .revoke_host => |*w| try policyAnswered(ctx, w.change.computer, w.epoch, switch (outcome) {
+            .done => true,
+            .failed, .gave_up => false,
+        }),
         .attach_secret => |*w| switch (outcome) {
             .done => {
                 std.debug.assert(state_mod.indexOfAttachment(state, w.change.secret, w.change.computer) == null);
                 // Room was kept when the call was accepted.
                 state.attachments.appendAssumeCapacity(.{ .secret = w.change.secret, .computer = w.change.computer, .env_var = w.change.env_var });
                 try emit(ctx, .{ .secret_attached = w.change });
-                try ackEpoch(ctx, w.change.computer, w.epoch);
+                try policyAnswered(ctx, w.change.computer, w.epoch, true);
             },
-            .failed, .gave_up => {},
+            .failed, .gave_up => try policyAnswered(ctx, w.change.computer, w.epoch, false),
         },
         .detach_secret => |w| switch (outcome) {
-            .done => try ackEpoch(ctx, w.change.computer, w.epoch),
-            .failed, .gave_up => {},
+            // Only a confirmed detach takes the value out of the computer.
+            .done => {
+                if (holderIndex(state, w.change.secret, w.change.computer)) |h| state.holders.orderedRemove(h);
+                try policyAnswered(ctx, w.change.computer, w.epoch, true);
+            },
+            .failed, .gave_up => try policyAnswered(ctx, w.change.computer, w.epoch, false),
         },
         // A deletion ends only once every helper that held the secret wiped it.
         .delete_secret => |*w| switch (outcome) {
@@ -1217,25 +1513,54 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
                         a += 1;
                     }
                 }
+                var h: usize = 0;
+                while (h < state.holders.len) {
+                    if (state.holders.items[h].secret == w.secret) state.holders.orderedRemove(h) else h += 1;
+                }
                 try emit(ctx, .{ .secret_deleted = .{ .secret = w.secret } });
             },
-            // `advance` asks the driver again on any other answer: a deletion ends only done.
+            // Its tries ended: the secret stays, and a deletion may be asked again.
             .failed, .gave_up => {},
         },
-        .create_checkpoint => |*w| switch (outcome) {
-            .done => try reachCheckpoint(ctx, w.computer, w.checkpoint, .{ .taken = w.label }),
-            .failed, .gave_up => checkpointFailed(state, w.checkpoint),
+        .create_checkpoint => |*w| {
+            if (ctx.exited and showsAHelper(rowOf(&state.computers, w.computer).state)) try setComputerState(ctx, w.computer, .stopped);
+            switch (outcome) {
+                .done => try reachCheckpoint(ctx, w.computer, w.checkpoint, .{ .taken = w.label }),
+                .failed, .gave_up => checkpointFailed(state, w.checkpoint),
+            }
+            try endExited(ctx, w.computer);
         },
         .open_link => {},
         .bind_callback => |*w| {
-            try portOpened(ctx, w.port.port, w.port_finished, outcome);
-            // The browser is sent to the link only once its port is bound, the computer still
-            // listens and the link's time has not passed. The bind's row is gone, so there is room.
-            const bound = state_mod.indexOf(&state.ports, w.port.port) != null;
-            const due = checked.addClamped(w.requested_awake_ns, limits.link_ttl_ns);
-            if (bound and state.awake_ns < due) return .{ .open_link = w.link };
+            // The browser is sent to the link only once its port is bound, while the link waits,
+            // its time has not passed, and the run that asked goes on, not closed. The bind's row
+            // is gone, so there is room for what follows.
+            const wanted = bindStillWanted(state, w);
+            const link_index = state_mod.indexOf(&state.links, w.link.link);
+            switch (outcome) {
+                .done => if (wanted and !w.port_finished) {
+                    try resolveLink(ctx, checked.present(link_index), .approved);
+                    try setPortState(ctx, w.port.port, .open);
+                    return .{ .open_link = w.link };
+                },
+                .failed, .gave_up => {},
+            }
+            // Bound or not, no browser is sent: a link still waiting expires with it.
+            if (link_index) |i| try resolveLink(ctx, i, .expired);
+            return try portUnwanted(ctx, w.port.port, w.port_finished, outcome);
         },
-        .open_port => |*w| try portOpened(ctx, w.port.port, w.port_finished, outcome),
+        .open_port => |*w| {
+            const c = rowOf(&state.computers, w.port.computer);
+            const same_run = c.helper_gen == w.helper_gen and moves.listens(c.state);
+            switch (outcome) {
+                .done => if (same_run and !w.port_finished) {
+                    try setPortState(ctx, w.port.port, .open);
+                    return null;
+                },
+                .failed, .gave_up => {},
+            }
+            return try portUnwanted(ctx, w.port.port, w.port_finished, outcome);
+        },
         .close_port => |w| switch (outcome) {
             .done => try removePort(ctx, w.port),
             // A port that already forwarded its one response closes all the same, and so does
@@ -1249,15 +1574,29 @@ fn finish(ctx: *Ctx, work: *const Work, outcome: moves.Outcome) Error!?Work {
     return null;
 }
 
-/// A port's opening ended. A one-shot port that already forwarded its response closes, and so
-/// does one whose computer stopped meanwhile.
-fn portOpened(ctx: *Ctx, port: ids.PortId, port_finished: bool, outcome: moves.Outcome) Error!void {
-    const computer = rowOf(&ctx.state.ports, port).computer;
-    const listening = moves.listens(rowOf(&ctx.state.computers, computer).state);
-    switch (outcome) {
-        .done => if (port_finished or !listening) try removePort(ctx, port) else try setPortState(ctx, port, .open),
-        .failed, .gave_up => try removePort(ctx, port),
+/// A port whose opening ended and that is not to stay open: one bound into a computer that
+/// still runs is closed by an operation of its own, and the row of any other goes. A one-shot
+/// port that already forwarded its response is closed by the helper that forwarded it.
+fn portUnwanted(ctx: *Ctx, port: ids.PortId, port_finished: bool, outcome: moves.Outcome) Error!?Work {
+    const state = ctx.state;
+    const row = rowOf(&state.ports, port);
+    const bound = switch (outcome) {
+        .done, .gave_up => true,
+        .failed => false,
+    };
+    const computer = row.computer;
+    if (bound and !port_finished and moves.listens(rowOf(&state.computers, computer).state)) {
+        try setPortState(ctx, port, .closing);
+        return .{ .close_port = .{ .port = port, .computer = computer, .port_finished = false } };
     }
+    try removePort(ctx, port);
+    return null;
+}
+
+fn resolveLink(ctx: *Ctx, index: usize, outcome: api.LinkOutcome) Error!void {
+    const link = ctx.state.links.items[index];
+    ctx.state.links.orderedRemove(index);
+    try emit(ctx, .{ .link_resolved = .{ .link = link.id, .outcome = outcome, .computer = link.computer } });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1321,12 +1660,22 @@ fn observation(ctx: *Ctx, o: *const input.Observation) Error!void {
             // An older helper's exit says nothing of the one launched since
             // (`StaleAnswerIgnored`).
             if (e.helper_gen != c.helper_gen) return;
-            switch (moves.exited(c.state)) {
-                .ignored => {},
-                .stopped => {
-                    try setComputerState(ctx, e.computer, .stopped);
-                    try endRun(ctx, e.computer);
+            // A checkpoint being taken holds a computer that runs: its end takes the exit in.
+            const exit: moves.Exit = switch (moves.exited(c.state)) {
+                .stopped => if (c.op != null) .held else .stopped,
+                .held, .ignored => |x| x,
+            };
+            switch (exit) {
+                .stopped => try stopped(ctx, e.computer),
+                // An operation holds the computer: it is stopped once that ends, whatever the
+                // operation's driver says (`app-shows-only-real-states`).
+                .held => {
+                    const mark = markOf(state, e.computer);
+                    if (mark.helper_exited) return;
+                    mark.helper_exited = true;
+                    ctx.out.changed = true;
                 },
+                .ignored => {},
             }
         } else {
             // The exit of a computer the engine no longer holds changes nothing.
@@ -1383,6 +1732,25 @@ fn clock(ctx: *Ctx, c: input.Clock) Error!void {
         } else {
             i += 1;
         }
+    }
+    // Effects whose wait passed go out again, and open one-shot ports whose time passed close
+    // (`PortTTL`), up to what one input puts out; the deadline asks again for the rest.
+    for (state.operations.slice()) |*op| {
+        if (ctx.out.effects.isFull()) break;
+        const wait = op.waitingUntil() orelse continue;
+        if (wait > state.awake_ns) continue;
+        checked.present(op.retry()).wait_until = null;
+        ctx.out.effects.appendAssumeCapacity(op.effectRow());
+        ctx.out.changed = true;
+    }
+    var p: usize = 0;
+    while (p < state.ports.len and roomForOperation(ctx)) : (p += 1) {
+        const port = &state.ports.items[p];
+        if (!portExpires(port) or port.expires_awake_ns > state.awake_ns) continue;
+        const id = port.id;
+        const computer = port.computer;
+        try setPortState(ctx, id, .closing);
+        _ = try startOperation(ctx, .{ .close_port = .{ .port = id, .computer = computer, .port_finished = false } });
     }
 }
 
