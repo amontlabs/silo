@@ -28,5 +28,6 @@
   "suggest": {
     "verdict": "take",
     "why": "Silo already has copy-on-write forks and closed-network runs, so letting an extension test a waiting migration, deploy, push or package install against a disposable fork gives real execution evidence before anything crosses the boundary, without granting access or changing the target computer."
-  }
+  },
+  "verdict": "take"
 }
