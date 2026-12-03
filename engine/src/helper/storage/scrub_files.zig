@@ -666,10 +666,11 @@ const pem_body_look = 128;
 
 /// Whether the `-----BEGIN ` at `i` starts a private key, as a PEM file writes one: on its own
 /// line, `-----BEGIN <label>PRIVATE KEY-----` with a label of capitals, digits, spaces and dashes,
-/// then the end of the line; after any blank lines, a first line of text, printable ASCII and
-/// spaces with something printed. Programs and Python's compiled files hold the markers with
-/// no key after them: a NUL or a quote after the header, or binary bytes where the body would
-/// be. A key once started is wiped through its end line whatever its later lines hold.
+/// then the end of the line; after any lines of spaces only, a first line of printable ASCII and
+/// spaces with something printed, ended by LF or CR LF: no tab, no lone CR, no other control.
+/// Programs and Python's compiled files hold the markers with no key after them: a NUL or a quote
+/// after the header, or binary bytes where the body would be. A key once started is wiped through
+/// its end line whatever its later lines hold.
 fn pemStart(window: []const u8, i: usize) bool {
     const tail = "PRIVATE KEY-----";
     const label = i + "-----BEGIN ".len;
@@ -681,13 +682,29 @@ fn pemStart(window: []const u8, i: usize) bool {
     if (at < window.len and window[at] == '\r') at += 1;
     if (at >= window.len or window[at] != '\n') return false;
     at += 1;
+    // Blank lines, spaces and an end of line each, within `pem_body_look` bytes.
     const blank_end = @min(window.len, at + pem_body_look);
-    while (at < blank_end and std.ascii.isWhitespace(window[at])) at += 1;
+    while (true) {
+        var j = at;
+        while (j < blank_end and window[j] == ' ') j += 1;
+        if (j < blank_end and window[j] == '\n') {
+            at = j + 1;
+        } else if (j + 1 < blank_end and window[j] == '\r' and window[j + 1] == '\n') {
+            at = j + 2;
+        } else break;
+    }
+    // The first line of the body: spaces and printable ASCII, ended by LF or CR LF.
+    const line_end = @min(window.len, at + pem_body_look);
     var printed = false;
-    for (window[at..@min(window.len, at + pem_body_look)]) |ch| {
-        switch (ch) {
+    var k = at;
+    while (k < line_end) : (k += 1) {
+        switch (window[k]) {
             '\n' => break,
-            ' ', '\t', '\r' => {},
+            '\r' => {
+                if (k + 1 < window.len and window[k + 1] == '\n') break;
+                return false;
+            },
+            ' ' => {},
             0x21...0x7E => printed = true,
             else => return false,
         }
@@ -874,5 +891,32 @@ test "the scrub's fast window scan does what the scan of each token in turn does
         try testing.expectEqualSlices(u8, &b, &a);
         try testing.expectEqualSlices(bool, &db, &da);
         try testing.expectEqual(cb, ca);
+    }
+}
+
+test "a key's body starts with a line of printable text and spaces, after blank lines only" {
+    const keys = [_][]const u8{
+        "-----BEGIN RSA PRIVATE KEY-----\nTUlJRXBRSUJBQUtD\n",
+        "-----BEGIN RSA PRIVATE KEY-----\r\nTUlJRXBRSUJBQUtD\r\n",
+        "-----BEGIN PRIVATE KEY-----\n\n\r\n  \nTUlJRXBRSUJBQUtD\n",
+        "-----BEGIN RSA PRIVATE KEY-----\n  Proc-Type: 4,ENCRYPTED\n",
+        "-----BEGIN RSA PRIVATE KEY-----\nTUlJ",
+    };
+    for (keys) |k| try testing.expect(pemStart(k, 0));
+    const not_keys = [_][]const u8{
+        "-----BEGIN RSA PRIVATE KEY-----\nTUlJ\tRXBR\n",
+        "-----BEGIN RSA PRIVATE KEY-----\n\tTUlJRXBR\n",
+        "-----BEGIN RSA PRIVATE KEY-----\nTUlJ\rRXBR\n",
+        "-----BEGIN RSA PRIVATE KEY-----\nTUlJ\x0bRXBR\n",
+        "-----BEGIN RSA PRIVATE KEY-----\nTUlJ\x0cRXBR\n",
+        "-----BEGIN RSA PRIVATE KEY-----\n\x0b\nTUlJRXBR\n",
+        "-----BEGIN RSA PRIVATE KEY-----\n\x0cTUlJRXBR\n",
+        "-----BEGIN RSA PRIVATE KEY-----\n   \n",
+    };
+    for (not_keys) |k| {
+        if (pemStart(k, 0)) {
+            std.debug.print("taken for a key: {any}\n", .{k[32..]});
+            return error.TestUnexpectedResult;
+        }
     }
 }
