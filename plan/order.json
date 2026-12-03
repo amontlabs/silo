@@ -221,6 +221,7 @@
         "engine-program-and-clients",
         "core-and-its-loop-simulated",
         "protocol-model-before-code",
+        "protocol-model-before-code-v2",
         "record-queried-with-ordinary-tools",
         "first-screen-branching-timeline",
         "mac-app-design",
