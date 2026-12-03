@@ -97,7 +97,7 @@ fn simplify(action: *Action, how: Simpler) bool {
         .driver_ok => switch (action.*) {
             .driver => |*a| switch (a.outcome) {
                 .ok => return false,
-                .failed => {
+                .failed, .gave_up => {
                     a.outcome = .ok;
                     return true;
                 },

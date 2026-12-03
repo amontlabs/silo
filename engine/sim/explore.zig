@@ -43,6 +43,8 @@ const env_vars = [_][]const u8{ "TOKEN", "OTHER" };
 const guest_port: u16 = 3000;
 const callback_port: u16 = 8085;
 const url = "https://example.com/auth";
+/// A link whose `redirect_uri` names `callback_port` on the Mac's loopback.
+const callback_url = "https://example.com/auth?redirect_uri=http://localhost:8085/cb";
 /// One move of the clock: half the time a link waits, so two moves take a link past its time.
 const tick_ns: u64 = limits.link_ttl_ns / 2;
 
@@ -93,6 +95,8 @@ const readings: std.enums.EnumFieldStruct(std.meta.FieldEnum(State), Reading, nu
     .ports = .read,
     .operations = .read,
     .failed_checkpoints = .read,
+    // A digest is only ever kept beside its secret, and the core never reads it.
+    .secret_digests = .left_out,
     // What was said is past: the events decide nothing.
     .ring = .left_out,
 };
@@ -122,7 +126,7 @@ const Canon = struct {
                 .restore => |w| c.name(w.checkpoint),
                 .create_checkpoint => |*w| c.name(w.checkpoint),
                 .setup, .control, .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret => {},
-                .delete_secret, .open_link, .open_link_and_callback, .open_port, .close_port => {},
+                .delete_secret, .open_link, .bind_callback, .open_port, .close_port => {},
             }
         }
         for (state.failed_checkpoints.constSlice()) |id| c.name(id);
@@ -302,6 +306,8 @@ fn build(root: Root, b: *Bench) BuildError!void {
                 try b.drive(outcome);
             }
             _ = try accepted(try b.call(.{ .checkpoints_restore = .{ .computer = base, .checkpoint = ids.make(ids.CheckpointId, 1) } }));
+            // Its save, then its swap.
+            try b.drive(.ok);
             try b.drive(.ok);
             _ = try accepted(try b.call(.{ .computers_start = .{ .computer = base } }));
             try b.drive(.ok);
@@ -318,9 +324,12 @@ fn build(root: Root, b: *Bench) BuildError!void {
                 _ = try accepted(try b.call(.{ .secrets_attach = .{ .secret = secret, .computer = computer, .env_var = text(api.EnvVar, env_vars[0]) } }));
                 try b.drive(.ok);
             }
+            // The fork runs: a port forwards into it, and a program inside it asks for a link.
+            _ = try accepted(try b.call(.{ .computers_start = .{ .computer = fork } }));
+            try b.drive(.ok);
             _ = try accepted(try b.call(.{ .ports_open = .{ .computer = fork, .guest_port = guest_port, .kind = .oneshot_callback } }));
             try b.drive(.ok);
-            try b.observe(.{ .link_requested = .{ .computer = fork, .url = text(api.Url, url), .callback_port = null } });
+            try b.observe(.{ .link_requested = .{ .computer = fork, .helper_gen = 1, .url = text(api.Url, url) } });
         },
         .fork_paused => {
             const base = try setUp(b);
@@ -341,12 +350,14 @@ fn build(root: Root, b: *Bench) BuildError!void {
             _ = try accepted(try b.call(.{ .ports_open = .{ .computer = base, .guest_port = callback_port, .kind = .oneshot_callback } }));
             try b.drive(.ok);
             for (0..@min(limits.links - 1, 3)) |i| {
-                try b.observe(.{ .link_requested = .{ .computer = base, .url = text(api.Url, url), .callback_port = if (i == 0) callback_port else null } });
+                try b.observe(.{ .link_requested = .{ .computer = base, .helper_gen = 1, .url = text(api.Url, if (i == 0) callback_url else url) } });
             }
             try b.tick(tick_ns);
         },
         .crowded => {
             const base = try setUp(b);
+            _ = try accepted(try b.call(.{ .computers_start = .{ .computer = base } }));
+            try b.drive(.ok);
             const secret = try addSecret(b);
             const calls = [_]input.Call{
                 .{ .network_set_mode = .{ .computer = base, .mode = .open } },
@@ -356,7 +367,7 @@ fn build(root: Root, b: *Bench) BuildError!void {
                 .{ .checkpoints_create = .{ .computer = base, .label = null } },
             };
             for (calls[0..@min(limits.operations - 1, calls.len)]) |call| _ = try accepted(try b.call(call));
-            for (0..2) |_| try b.observe(.{ .link_requested = .{ .computer = base, .url = text(api.Url, url), .callback_port = null } });
+            for (0..2) |_| try b.observe(.{ .link_requested = .{ .computer = base, .helper_gen = 1, .url = text(api.Url, url) } });
         },
         .sessions_full => {
             // The search's session is the first of the table. Others fill it.
@@ -381,8 +392,9 @@ pub const Race = enum {
     failed_setup_leaves_nothing,
     /// A fork's making failed: the fork is gone.
     failed_fork_leaves_nothing,
-    /// A fork was dropped while it had a port, a link and an attached secret: all went with it.
-    drop_takes_ports_links_and_secrets,
+    /// A fork was dropped while it had an attached secret: it went with it. A computer that is
+    /// dropped is stopped, and its stop already ended its ports and links.
+    drop_takes_its_secrets,
     /// A drop was refused while a fork was being made from the computer.
     drop_refused_while_forked_from,
     /// A port forwarded its response while it was being opened, and closed once opened.
@@ -405,7 +417,7 @@ pub const Race = enum {
     callback_port_busy,
     /// A link was approved after its time had passed, while it was still pending: refused.
     approval_after_its_time_refused,
-    /// A new link pushed the oldest out of a full table.
+    /// A new link pushed the oldest out of a full table, or of its computer's full share.
     full_links_push_the_oldest_out,
     /// A call was refused because no operation had room.
     no_room_for_an_operation,
@@ -427,7 +439,7 @@ pub fn raceIsMet(race: Race) bool {
             .tiny => true,
             .prod => false,
         },
-        .failed_setup_leaves_nothing, .failed_fork_leaves_nothing, .drop_takes_ports_links_and_secrets => true,
+        .failed_setup_leaves_nothing, .failed_fork_leaves_nothing, .drop_takes_its_secrets => true,
         .drop_refused_while_forked_from, .port_finished_before_it_opened, .port_finished_while_its_closing_failed => true,
         .failed_checkpoint_refused, .checkpoint_being_made_refused, .fork_first_checkpoint_names_its_origin => true,
         .restore_names_the_checkpoint_left, .failed_restore_changes_nothing, .deleted_secret_takes_its_attachments => true,
@@ -454,16 +466,14 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
     if (laws.endedOperation(t)) |op| {
         const failed = switch ((laws.resultOf(t) orelse return).outcome) {
             .ok => false,
-            .failed => true,
+            .failed, .gave_up => true,
         };
         switch (op.work) {
             .setup => if (failed) met(races, .failed_setup_leaves_nothing),
             .fork => if (failed) met(races, .failed_fork_leaves_nothing),
             .control => |w| switch (w.control) {
                 .drop => if (!failed) {
-                    if (belongsTo(&before.ports, w.computer) and belongsTo(&before.links, w.computer) and belongsTo(&before.attachments, w.computer)) {
-                        met(races, .drop_takes_ports_links_and_secrets);
-                    }
+                    if (belongsTo(&before.attachments, w.computer)) met(races, .drop_takes_its_secrets);
                     for (t.after.computers.constSlice()) |*c| {
                         if (c.parent_computer == w.computer) {
                             met(races, .source_dropped_while_its_fork_stays);
@@ -486,7 +496,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                 }
             },
             .open_port => |*w| if (w.port_finished and !failed) met(races, .port_finished_before_it_opened),
-            .open_link_and_callback => |*w| if (w.port_finished and !failed) met(races, .port_finished_before_it_opened),
+            .bind_callback => |*w| if (w.port_finished and !failed) met(races, .port_finished_before_it_opened),
             .close_port => |w| if (w.port_finished and failed) met(races, .port_finished_while_its_closing_failed),
             .delete_secret => |w| if (!failed) {
                 for (before.attachments.constSlice()) |*a| {
@@ -511,7 +521,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                         switch (op.work) {
                             .fork => |*w| if (w.source == a.computer) met(races, .drop_refused_while_forked_from),
                             .setup, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => {},
-                            .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_link_and_callback => {},
+                            .detach_secret, .delete_secret, .create_checkpoint, .open_link, .bind_callback => {},
                             .open_port, .close_port => {},
                         }
                     }
@@ -547,7 +557,7 @@ fn noteRaces(t: *const laws.Transition, races: *Races) void {
                     switch (op.work) {
                         .create_checkpoint => |*w| if (w.checkpoint == checkpoint) met(races, .checkpoint_being_made_refused),
                         .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => {},
-                        .detach_secret, .delete_secret, .open_link, .open_link_and_callback, .open_port, .close_port => {},
+                        .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port => {},
                     }
                 }
             }
@@ -560,8 +570,14 @@ fn noteSessionsAndLinks(t: *const laws.Transition, races: *Races) void {
     const before = t.before;
     switch (t.input.*) {
         .observation => |o| switch (o) {
-            .link_requested => if (t.out.changed and before.links.len == limits.links) met(races, .full_links_push_the_oldest_out),
-            .port_finished => {},
+            .link_requested => |*l| if (t.out.changed) {
+                var share: usize = 0;
+                for (before.links.constSlice()) |*link| {
+                    if (link.computer == l.computer) share += 1;
+                }
+                if (before.links.len == limits.links or share == limits.links_per_computer) met(races, .full_links_push_the_oldest_out);
+            },
+            .port_finished, .computer_exited => {},
         },
         .register => |r| switch (r.origin) {
             .host => if (before.sessions.len == limits.sessions and t.after.sessions.len == limits.sessions) met(races, .register_pushed_a_session_out),
@@ -1134,13 +1150,25 @@ const Moves = struct {
     fn observations(m: *Moves, comptime kind: std.meta.Tag(input.Observation)) !void {
         const state = m.state;
         switch (kind) {
+            // Of the computer's current helper and of the one before it, with a callback or not.
             .link_requested => {
-                const the_url = text(api.Url, url);
+                const plain = text(api.Url, url);
+                const callback = text(api.Url, callback_url);
                 for (state.computers.constSlice()) |*c| {
-                    try m.add(.{ .observation = .{ .link_requested = .{ .computer = c.id, .url = the_url, .callback_port = null } } });
-                    try m.add(.{ .observation = .{ .link_requested = .{ .computer = c.id, .url = the_url, .callback_port = callback_port } } });
+                    for ([_]u32{ c.helper_gen, c.helper_gen -| 1 }) |helper_gen| {
+                        try m.add(.{ .observation = .{ .link_requested = .{ .computer = c.id, .helper_gen = helper_gen, .url = plain, .callback_port = null } } });
+                        try m.add(.{ .observation = .{ .link_requested = .{ .computer = c.id, .helper_gen = helper_gen, .url = callback, .callback_port = callback_port } } });
+                    }
                 }
-                try m.add(.{ .observation = .{ .link_requested = .{ .computer = m.nowhere(), .url = the_url, .callback_port = null } } });
+                try m.add(.{ .observation = .{ .link_requested = .{ .computer = m.nowhere(), .helper_gen = 1, .url = plain, .callback_port = null } } });
+            },
+            // The current helper of each computer exits, or the one before it.
+            .computer_exited => {
+                for (state.computers.constSlice()) |*c| {
+                    try m.add(.{ .observation = .{ .computer_exited = .{ .computer = c.id, .helper_gen = c.helper_gen } } });
+                    if (c.helper_gen > 0) try m.add(.{ .observation = .{ .computer_exited = .{ .computer = c.id, .helper_gen = c.helper_gen - 1 } } });
+                }
+                try m.add(.{ .observation = .{ .computer_exited = .{ .computer = m.nowhere(), .helper_gen = 1 } } });
             },
             .port_finished => {
                 try m.add(.{ .observation = .{ .port_finished = .{ .port = ids.make(ids.PortId, state.next.port) } } });
@@ -1157,6 +1185,7 @@ const Moves = struct {
             inline for (comptime std.enums.values(std.meta.Tag(core.effects.DriverOutcome))) |outcome| {
                 switch (outcome) {
                     .ok => try m.add(.{ .driver = .{ .effect = op.effect, .op = op.id, .outcome = .ok } }),
+                    .gave_up => try m.add(.{ .driver = .{ .effect = op.effect, .op = op.id, .outcome = .gave_up } }),
                     .failed => for (std.enums.values(core.effects.DriverFailure)) |failure| {
                         try m.add(.{ .driver = .{ .effect = op.effect, .op = op.id, .outcome = .{ .failed = failure } } });
                     },
@@ -1188,7 +1217,7 @@ fn mayExist(state: *const State, checkpoint: u64) bool {
         switch (op.work) {
             .create_checkpoint => |*w| if (ids.raw(w.checkpoint) == checkpoint) return false,
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => {},
-            .detach_secret, .delete_secret, .open_link, .open_link_and_callback, .open_port, .close_port => {},
+            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port => {},
         }
     }
     return true;
@@ -1216,7 +1245,7 @@ fn checkpointsFor(state: *const State, computer: *const api.ComputerRow) api.Lis
         switch (op.work) {
             .create_checkpoint => |*w| refused = ids.raw(w.checkpoint),
             .setup, .fork, .control, .restore, .set_mode, .allow_host, .revoke_host, .attach_secret => {},
-            .detach_secret, .delete_secret, .open_link, .open_link_and_callback, .open_port, .close_port => {},
+            .detach_secret, .delete_secret, .open_link, .bind_callback, .open_port, .close_port => {},
         }
     }
     if (state.failed_checkpoints.len > 0) refused = ids.raw(state.failed_checkpoints.items[0]);
@@ -1426,9 +1455,14 @@ test "two states that differ only by the numbers of their ids are one state" {
     plain.state.computers.items[0].network_mode = .open;
     try testing.expect(base != Canon.hash(plain.state));
     plain.state.computers.items[0].network_mode = .limited;
-    try plain.observe(.{ .link_requested = .{ .computer = plain.state.computers.items[0].id, .url = text(api.Url, url), .callback_port = null } });
+    // A computer that runs, and then one that runs and has a link pending.
+    _ = try accepted(try plain.call(.{ .computers_start = .{ .computer = plain.state.computers.items[0].id } }));
+    try plain.drive(.ok);
+    const running = Canon.hash(plain.state);
+    try testing.expect(base != running);
+    try plain.observe(.{ .link_requested = .{ .computer = plain.state.computers.items[0].id, .helper_gen = plain.state.computers.items[0].helper_gen, .url = text(api.Url, url) } });
     const with_link = Canon.hash(plain.state);
-    try testing.expect(base != with_link);
+    try testing.expect(running != with_link);
     try plain.tick(plain.state.awake_ns + tick_ns);
     try testing.expect(with_link != Canon.hash(plain.state));
     // A checkpoint that was made and that nothing names any more is still one a restore finds.

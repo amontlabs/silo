@@ -386,6 +386,9 @@ fn runtimeWork(gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
     try c.call(.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } });
     try c.drive();
     const main = rt.state().computers.items[0].id;
+    // It runs, so a program inside it may ask for a link.
+    try c.call(.{ .computers = .{ .start = .{ .computer = main } } });
+    try c.drive();
     // A secret: the vault keeps its value.
     var hosts: api.SecretHosts = .{};
     try hosts.append(try api.Host.init("api.github.com"));
@@ -395,7 +398,7 @@ fn runtimeWork(gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
     try c.call(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("pypi.org") } } });
     // A URL that holds the value: the vault takes it out. A word the runtime drops for want of
     // memory to do it is its way of saying so.
-    try rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main, .url = try api.Url.init("https://login.example.com/?code=" ++ value), .callback_port = null } } }, &c.sink);
+    try rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main, .helper_gen = 1, .url = try api.Url.init("https://login.example.com/?code=" ++ value) } } }, &c.sink);
     if (rt.stats.dropped != 0) return error.OutOfMemory;
     try testing.expectEqual(@as(u64, 1), rt.stats.redacted);
     try rt.tick(try ops.awakeNs(), &c.sink);

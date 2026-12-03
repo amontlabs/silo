@@ -441,14 +441,17 @@ test "a checkpoint that failed is never restored, however many failed after it" 
         .accepted => {},
         .refused => return error.TestUnexpectedResult,
     }
+    // The restore's save is taken first; its swap is what the catalog refuses.
+    const save = b.out.effects.items[0].effect.create_checkpoint.checkpoint;
+    try b.drive(try catalog.answer(testing.allocator, &b.out.effects.items[0].effect, .ok));
     const answer = try catalog.answer(testing.allocator, &b.out.effects.items[0].effect, .ok);
     try testing.expectEqualDeep(core.effects.DriverOutcome{ .failed = .unknown_checkpoint }, answer);
     try b.drive(answer);
     try testing.expect(b.check() == null);
     const finished = b.state.ring.get(b.state.ring.last).?.event;
     try testing.expectEqualDeep(api.OperationOutcome{ .failed = .unknown_checkpoint }, finished.operation_finished.outcome);
-    // The computer is still at the checkpoint that was made.
-    try testing.expectEqual(@as(?ids.CheckpointId, ids.make(ids.CheckpointId, 1)), b.state.computers.items[0].last_checkpoint);
+    // The computer is at the save it took, as it was before the swap was refused.
+    try testing.expectEqual(@as(?ids.CheckpointId, save), b.state.computers.items[0].last_checkpoint);
 }
 
 test "planted: a state that breaks an invariant is caught at the step that leaves it" {

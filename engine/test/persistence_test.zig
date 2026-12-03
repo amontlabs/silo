@@ -148,6 +148,12 @@ test "a value percent-encoded in a URL a program asked to open is never kept" {
         .refused, .registered => return error.TestUnexpectedResult,
     };
     try e.drive();
+    // Only a computer that runs asks for a link: its helper is of generation 1.
+    switch (try e.send(.{ .computers = .{ .start = .{ .computer = main } } })) {
+        .reply => {},
+        .refused, .registered => return error.TestUnexpectedResult,
+    }
+    try e.drive();
     // A value with characters a URL reserves, as cloud keys have: a library that puts it in a
     // query encodes them, so the URL never holds the value as it is.
     const value = "wJalrXUtnFEMI/K7MDENG+bPxRfiCY=";
@@ -161,7 +167,7 @@ test "a value percent-encoded in a URL a program asked to open is never kept" {
         // Lowercase hex, which some encoders write.
         "https://login.example.com/cb?key=wJalrXUtnFEMI%2fK7MDENG%2bbPxRfiCY%3d",
     }) |url| {
-        try e.rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main, .url = try api.Url.init(url), .callback_port = null } } }, e.sink());
+        try e.rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main, .helper_gen = 1, .url = try api.Url.init(url) } } }, e.sink());
     }
     var path_buf: [256]u8 = undefined;
     if (try e.fileHolding("wJalrXUtnFEMI%2", &path_buf)) |holder| {
@@ -284,6 +290,12 @@ test "W3-P2: a value escaped twice, as a URL nested in a query holds it, is neve
         .refused, .registered => return error.TestUnexpectedResult,
     };
     try e.drive();
+    // Only a computer that runs asks for a link: its helper is of generation 1.
+    switch (try e.send(.{ .computers = .{ .start = .{ .computer = main } } })) {
+        .reply => {},
+        .refused, .registered => return error.TestUnexpectedResult,
+    }
+    try e.drive();
     const value = "wJalrXUtnFEMI/K7MDENG+bPxRfiCY=";
     switch (try e.send(try addSecret("aws", "s3.amazonaws.com", value))) {
         .reply => {},
@@ -292,7 +304,7 @@ test "W3-P2: a value escaped twice, as a URL nested in a query holds it, is neve
     // A sign-in page's `continue` holds the URL to go back to, escaped once more: the value's
     // own escapes become `%25XX`. The page undoes one level, the app it sends back to the other.
     const url = "https://login.example.com/?continue=https%3A%2F%2Fapp.example.com%2Fcb%3Fkey%3DwJalrXUtnFEMI%252FK7MDENG%252BbPxRfiCY%253D";
-    try e.rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main, .url = try api.Url.init(url), .callback_port = null } } }, e.sink());
+    try e.rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main, .helper_gen = 1, .url = try api.Url.init(url) } } }, e.sink());
     var path_buf: [256]u8 = undefined;
     if (try e.fileHolding("wJalrXUtnFEMI%252F", &path_buf)) |holder| {
         std.debug.print("the value escaped twice is in {s}; {d} links kept\n", .{ holder, e.rt.state().links.len });
@@ -309,6 +321,12 @@ test "W3-P2: the forms Track 6 claims are each dropped" {
         .reply => |r| r.accepted.computer.computer,
         .refused, .registered => return error.TestUnexpectedResult,
     };
+    try e.drive();
+    // Only a computer that runs asks for a link: its helper is of generation 1.
+    switch (try e.send(.{ .computers = .{ .start = .{ .computer = main } } })) {
+        .reply => {},
+        .refused, .registered => return error.TestUnexpectedResult,
+    }
     try e.drive();
     const value = "wJalrXUtnFEMI/K7MDENG+bPxRfiCY=";
     switch (try e.send(try addSecret("aws", "s3.amazonaws.com", value))) {
@@ -357,7 +375,7 @@ test "W3-P2: the forms Track 6 claims are each dropped" {
     };
     var kept: usize = 0;
     for (urls) |url| {
-        try e.rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main, .url = try api.Url.init(url), .callback_port = null } } }, e.sink());
+        try e.rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main, .helper_gen = 1, .url = try api.Url.init(url) } } }, e.sink());
         // A link kept with the value replaced by its placeholder is right: only the URL as it
         // came, in a file, is a leak.
         var path_buf: [256]u8 = undefined;

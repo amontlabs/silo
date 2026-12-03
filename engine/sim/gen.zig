@@ -33,6 +33,7 @@ const host_pool = [_][]const u8{ "api.github.com", "pypi.org", "registry.npmjs.o
 const env_pool = [_][]const u8{ "GITHUB_TOKEN", "NPM_TOKEN", "API_KEY" };
 pub const port_pool = [_]u16{ 3000, 8080, 8085, 5173 };
 pub const url = "https://accounts.example.com/o/oauth2/auth?redirect_uri=http://127.0.0.1:8085/";
+pub const plain_url = "https://docs.example.com/start";
 
 /// How often each kind of action comes, out of `weights_sum`. An action added to `Action` does
 /// not compile until it has its weight.
@@ -84,6 +85,11 @@ const Pressure = struct {
         set_up,
         /// The driver asked last answers: main is set up.
         answer,
+        /// Main is started, and its driver answers: only a computer that runs asks for links.
+        start_main,
+        answer_start,
+        /// Ports opened into main until it holds its share, and one more is refused.
+        fill_ports,
         /// Link requests until the table is full and its oldest are pushed out.
         fill_links,
         /// The clock jumps past the links' time: one tick expires only its bound of them.
@@ -119,8 +125,23 @@ const Pressure = struct {
             .idle => return false,
             .drop_being_set_up => out.* = call(.{ .computers = .{ .drop = .{ .computer = (Pick{ .held = true, .index = 0 }).as(ids.ComputerId) } } }),
             .open, .set_up => out.* = call(.{ .computers = .{ .setup = .{ .name = text(api.ComputerName, "main"), .network_mode = .limited } } }),
-            .answer => out.* = .{ .driver = .{ .pick = actions.asked_last, .outcome = .ok, .around = actions.calm } },
-            .fill_links, .request, .overflow_request => out.* = linkRequest(),
+            .answer, .answer_start => out.* = .{ .driver = .{ .pick = actions.asked_last, .outcome = .ok, .around = actions.calm } },
+            .start_main => out.* = call(.{ .computers = .{ .start = .{ .computer = (Pick{ .held = true, .index = 0 }).as(ids.ComputerId) } } }),
+            .fill_ports => out.* = call(.{ .ports = .{ .open = .{
+                .computer = (Pick{ .held = true, .index = 0 }).as(ids.ComputerId),
+                .guest_port = 4000 + @as(u16, @intCast(p.left)),
+                .kind = .oneshot_callback,
+            } } }),
+            // Each computer holds its share of links: the table fills from all of them, each
+            // started first so that it asks.
+            .fill_links => out.* = switch (p.left % 3) {
+                2 => call(.{ .computers = .{ .start = .{ .computer = (Pick{ .held = true, .index = p.left / 3 }).as(ids.ComputerId) } } }),
+                1 => .{ .driver = .{ .pick = actions.asked_last, .outcome = .ok, .around = actions.calm } },
+                else => linkRequestOf(p.left / 3, plain_url),
+            },
+            // Links of every computer that runs, none with a callback: approved, each starts an
+            // operation, until no operation has room.
+            .request, .overflow_request => out.* = linkRequestOf(p.left, plain_url),
             .jump => out.* = .{ .clock = .{ .advance_ns = limits.link_ttl_ns, .backwards = false, .around = actions.calm } },
             .clear => out.* = .{ .clock = .{ .advance_ns = 0, .backwards = false, .around = actions.calm } },
             // The first caller approves the oldest pending link.
@@ -138,7 +159,10 @@ const Pressure = struct {
             .open => p.* = .{ .stage = .drop_being_set_up, .left = 1 },
             .drop_being_set_up => p.* = .{},
             .set_up => p.* = .{ .stage = .answer, .left = 1 },
-            .answer => p.* = .{ .stage = .fill_links, .left = limits.links + 2 },
+            .answer => p.* = .{ .stage = .start_main, .left = 1 },
+            .start_main => p.* = .{ .stage = .answer_start, .left = 1 },
+            .answer_start => p.* = .{ .stage = .fill_ports, .left = limits.ports_per_computer + 1 },
+            .fill_ports => p.* = .{ .stage = .fill_links, .left = 3 * (limits.links + 2) },
             .fill_links => p.* = .{ .stage = .jump, .left = 1 },
             .jump => p.* = .{ .stage = .approve_expired, .left = slack },
             .approve_expired => p.* = .{ .stage = .clear, .left = (limits.links + per_tick - 1) / per_tick },
@@ -154,11 +178,16 @@ const Pressure = struct {
     }
 
     fn linkRequest() Action {
+        return linkRequestOf(0, url);
+    }
+
+    /// A link the current helper of the computer at place `index` asks to open.
+    fn linkRequestOf(index: u32, the_url: []const u8) Action {
         return .{ .observe = .{
             .observation = .{ .link_requested = .{
-                .computer = (Pick{ .held = true, .index = 0 }).as(ids.ComputerId),
-                .url = text(api.Url, url),
-                .callback_port = null,
+                .computer = (Pick{ .held = true, .index = index }).as(ids.ComputerId),
+                .helper_gen = 0,
+                .url = text(api.Url, the_url),
             } },
             .around = actions.calm,
         } };
@@ -197,6 +226,12 @@ pub const Gen = struct {
         const step = g.step;
         g.step += 1;
         const r = g.prng.random();
+        // A drop chases the move before it, with nothing between them.
+        if (g.chase) |computer| {
+            g.chase = null;
+            out.* = Pressure.call(.{ .computers = .{ .drop = .{ .computer = computer } } });
+            return;
+        }
         // The first client follows once in a while, after the ring has wrapped.
         if (step % sleepy_period == sleepy_period - 1) {
             out.* = .{ .follow = .{ .client = 0, .wake = true, .cut_after = 0 } };
@@ -204,11 +239,6 @@ pub const Gen = struct {
         }
         if (step % pressure_period == pressure_first) g.pressure.start();
         if (g.pressure.next(out)) return;
-        if (g.chase) |computer| {
-            g.chase = null;
-            out.* = Pressure.call(.{ .computers = .{ .drop = .{ .computer = computer } } });
-            return;
-        }
 
         var roll = r.uintLessThan(u32, weights_sum);
         inline for (@typeInfo(actions.Kind).@"enum".field_names) |name| {
@@ -272,7 +302,7 @@ pub const Gen = struct {
             // Most drivers do what they are asked.
             actions.Driver => .{ .pick = r.int(u16), .outcome = mostlyFirst(core.effects.DriverOutcome, r, 50), .around = around(r) },
             actions.StaleResult => .{ .how = r.enumValue(actions.Stale), .pick = r.int(u16), .outcome = mostlyFirst(core.effects.DriverOutcome, r, 50) },
-            actions.Observe => .{ .observation = arbitrary(input.Observation, r), .around = around(r) },
+            actions.Observe => .{ .observation = arbitrary(input.RawObservation, r), .around = around(r) },
             actions.Clock => blk: {
                 const roll = r.uintLessThan(u8, 100);
                 const some = r.uintLessThan(u64, 240 * std.time.ns_per_s);
@@ -400,7 +430,8 @@ fn arbitraryText(comptime T: type, r: std.Random) T {
         .host => text(T, host_pool[r.uintLessThan(usize, host_pool.len)]),
         .env_var => text(T, env_pool[r.uintLessThan(usize, env_pool.len)]),
         .label => numbered(T, "label-", r.uintLessThan(u32, 4)),
-        .url => text(T, url),
+        // A link with a loopback callback, or one without.
+        .url => text(T, if (r.boolean()) url else plain_url),
         .path => numbered(T, "/tmp/silo-", r.uintLessThan(u32, 4)),
         .secret_value => numbered(T, "value-", r.int(u32)),
         .placeholder, .ssh_alias, .ssh_user, .ssh_command, .record_lines, .receipt_title, .fact, .chunk => text(T, "x"),
@@ -489,7 +520,7 @@ test "the generator makes every kind of action, every call, every read the core 
     defer testing.allocator.destroy(action);
     var kinds: std.EnumArray(actions.Kind, u32) = .initFill(0);
     var calls: std.EnumArray(std.meta.Tag(input.Call), u32) = .initFill(0);
-    var observations: std.EnumArray(std.meta.Tag(input.Observation), u32) = .initFill(0);
+    var observations: std.EnumArray(std.meta.Tag(input.RawObservation), u32) = .initFill(0);
     var outcomes: std.EnumArray(std.meta.Tag(core.effects.DriverOutcome), u32) = .initFill(0);
     var stale_outcomes: std.EnumArray(std.meta.Tag(core.effects.DriverOutcome), u32) = .initFill(0);
     var failures: std.EnumArray(core.effects.DriverFailure, u32) = .initFill(0);
@@ -558,7 +589,7 @@ test "the generator makes every kind of action, every call, every read the core 
             .driver => |d| {
                 outcomes.getPtr(std.meta.activeTag(d.outcome)).* += 1;
                 switch (d.outcome) {
-                    .ok => {},
+                    .ok, .gave_up => {},
                     .failed => |f| failures.getPtr(f).* += 1,
                 }
             },

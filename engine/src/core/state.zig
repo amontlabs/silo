@@ -26,25 +26,42 @@ pub const Session = struct {
     last_input: u64,
 };
 
-/// A control under way: the state its computer goes back to if the driver fails.
+/// A save a restore or a drop takes first: the checkpoint, and whether it is taken. Until it
+/// is, the operation's effect takes it; once it is, the operation's effect does the rest.
+pub const Save = struct {
+    checkpoint: ids.CheckpointId,
+    taken: bool,
+};
+
+/// A control under way: the state its computer goes back to if the driver fails, and the
+/// generation of the helper it concerns: the one a start launches, or the one running.
 pub const Controlling = struct {
     control: moves.Control,
     computer: ids.ComputerId,
     before: api.ComputerState,
+    helper_gen: u32,
+    /// A drop's `before_drop` checkpoint; null for every other control.
+    save: ?Save,
 };
 
-/// A restore under way: the state its computer is in again once the driver has answered.
+/// A restore under way: the state its computer is in again once the driver has answered, and
+/// the `before_restore` checkpoint it takes before its disk is swapped.
 pub const Restoring = struct {
     computer: ids.ComputerId,
     checkpoint: ids.CheckpointId,
     before: api.ComputerState,
+    save: Save,
 };
 
-/// An approved link with a callback, being opened. `port_finished`: the one-shot port already
-/// forwarded its one response, so it closes whatever the driver answers.
-pub const OpeningLinkPort = struct {
+/// An approved link with a callback: its port is bound first, and the link is opened only once
+/// the port is (`BindFirst`). A bind that fails is tried again until the link's time passes
+/// (`RetryBind`). `port_finished`: the one-shot port already forwarded its one response, so it
+/// closes whatever the driver answers.
+pub const Binding = struct {
     link: effects.OpenLink,
     port: effects.OpenPort,
+    /// When the link was asked for: a bind is tried again only before its time passes.
+    requested_awake_ns: u64,
     port_finished: bool,
 };
 
@@ -66,15 +83,15 @@ pub const Work = union(enum(u8)) {
     fork: effects.ForkComputer = 2,
     control: Controlling = 3,
     restore: Restoring = 4,
-    set_mode: api.SetMode = 5,
-    allow_host: api.HostChange = 6,
-    revoke_host: api.HostChange = 7,
-    attach_secret: api.Attach = 8,
-    detach_secret: api.Detach = 9,
-    delete_secret: api.SecretRef = 10,
+    set_mode: effects.Policy(api.SetMode) = 5,
+    allow_host: effects.Policy(api.HostChange) = 6,
+    revoke_host: effects.Policy(api.HostChange) = 7,
+    attach_secret: effects.Policy(api.Attach) = 8,
+    detach_secret: effects.Policy(api.Detach) = 9,
+    delete_secret: effects.DeleteSecret = 10,
     create_checkpoint: effects.CreateCheckpoint = 11,
     open_link: effects.OpenLink = 12,
-    open_link_and_callback: OpeningLinkPort = 13,
+    bind_callback: Binding = 13,
     open_port: OpeningPort = 14,
     close_port: ClosingPort = 15,
 };
@@ -105,8 +122,8 @@ pub const Operation = struct {
             .detach_secret => .detach_secret,
             .delete_secret => .delete_secret,
             .create_checkpoint => .create_checkpoint,
-            .open_link, .open_link_and_callback => .open_link,
-            .open_port => .open_port,
+            .open_link => .open_link,
+            .bind_callback, .open_port => .open_port,
             .close_port => .close_port,
         };
     }
@@ -118,14 +135,14 @@ pub const Operation = struct {
             .fork => |*w| w.fork,
             .control => |w| w.computer,
             .restore => |w| w.computer,
-            .set_mode => |w| w.computer,
-            .allow_host, .revoke_host => |*w| w.computer,
-            .attach_secret => |*w| w.computer,
-            .detach_secret => |w| w.computer,
+            .set_mode => |w| w.change.computer,
+            .allow_host, .revoke_host => |*w| w.change.computer,
+            .attach_secret => |*w| w.change.computer,
+            .detach_secret => |w| w.change.computer,
             .delete_secret => null,
             .create_checkpoint => |*w| w.computer,
             .open_link => |*w| w.computer,
-            .open_link_and_callback => |*w| w.link.computer,
+            .bind_callback => |*w| w.port.computer,
             .open_port => |*w| w.port.computer,
             .close_port => |w| w.computer,
         };
@@ -141,7 +158,19 @@ pub const Operation = struct {
             .restore => |w| w.computer,
             .create_checkpoint => |*w| w.computer,
             .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => null,
-            .open_link, .open_link_and_callback, .open_port, .close_port => null,
+            .open_link, .bind_callback, .open_port, .close_port => null,
+        };
+    }
+
+    /// The checkpoint this operation is making, while it makes one: one asked for, or the save a
+    /// restore or a drop takes first.
+    pub fn making(self: *const Operation) ?ids.CheckpointId {
+        return switch (self.work) {
+            .create_checkpoint => |*w| w.checkpoint,
+            .restore => |*w| if (w.save.taken) null else w.save.checkpoint,
+            .control => |*w| if (w.save) |save| (if (save.taken) null else save.checkpoint) else null,
+            .setup, .fork, .set_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => null,
+            .open_link, .bind_callback, .open_port, .close_port => null,
         };
     }
 
@@ -155,8 +184,14 @@ fn effectOf(work: *const Work) effects.Effect {
     return switch (work.*) {
         .setup => |w| .{ .setup_computer = w },
         .fork => |w| .{ .fork_computer = w },
-        .control => |w| controlEffect(w.control, .{ .computer = w.computer }),
-        .restore => |w| .{ .restore_checkpoint = .{ .computer = w.computer, .checkpoint = w.checkpoint } },
+        .control => |w| if (w.save) |save| (if (save.taken)
+            controlEffect(w)
+        else
+            .{ .create_checkpoint = .{ .computer = w.computer, .checkpoint = save.checkpoint, .label = null, .trigger = .before_drop } }) else controlEffect(w),
+        .restore => |w| if (w.save.taken)
+            .{ .restore_checkpoint = .{ .computer = w.computer, .checkpoint = w.checkpoint, .save = w.save.checkpoint } }
+        else
+            .{ .create_checkpoint = .{ .computer = w.computer, .checkpoint = w.save.checkpoint, .label = null, .trigger = .before_restore } },
         .set_mode => |w| .{ .update_network_mode = w },
         .allow_host => |w| .{ .allow_host = w },
         .revoke_host => |w| .{ .revoke_host = w },
@@ -165,15 +200,16 @@ fn effectOf(work: *const Work) effects.Effect {
         .delete_secret => |w| .{ .delete_secret = w },
         .create_checkpoint => |w| .{ .create_checkpoint = w },
         .open_link => |w| .{ .open_link = w },
-        .open_link_and_callback => |w| .{ .open_link_and_callback = .{ .link = w.link, .port = w.port } },
+        .bind_callback => |w| .{ .open_port = w.port },
         .open_port => |w| .{ .open_port = w.port },
         .close_port => |w| .{ .close_port = .{ .port = w.port } },
     };
 }
 
-fn controlEffect(control: moves.Control, ref: api.ComputerRef) effects.Effect {
-    return switch (control) {
-        .start => .{ .start_computer = ref },
+fn controlEffect(w: Controlling) effects.Effect {
+    const ref: api.ComputerRef = .{ .computer = w.computer };
+    return switch (w.control) {
+        .start => .{ .start_computer = .{ .computer = w.computer, .helper_gen = w.helper_gen } },
         .stop => .{ .stop_computer = ref },
         .pause => .{ .pause_computer = ref },
         .@"resume" => .{ .resume_computer = ref },
@@ -215,19 +251,25 @@ pub fn touches(work: *const Work) Touch {
         .fork => |*w| .{ .fork = .{ .fork = w.fork, .source = w.source } },
         .control => |w| .{ .computer = w.computer },
         .restore => |w| .{ .restore = w.computer },
-        .set_mode => |w| .{ .network_mode = w.computer },
-        .allow_host => |*w| .{ .host = .{ .computer = w.computer, .host = &w.host, .allows = true } },
-        .revoke_host => |*w| .{ .host = .{ .computer = w.computer, .host = &w.host, .allows = false } },
-        .attach_secret => |*w| .{ .attach = .{ .computer = w.computer, .secret = w.secret, .env_var = &w.env_var } },
-        .detach_secret => |w| .{ .detach = .{ .computer = w.computer, .secret = w.secret } },
+        .set_mode => |w| .{ .network_mode = w.change.computer },
+        .allow_host => |*w| .{ .host = .{ .computer = w.change.computer, .host = &w.change.host, .allows = true } },
+        .revoke_host => |*w| .{ .host = .{ .computer = w.change.computer, .host = &w.change.host, .allows = false } },
+        .attach_secret => |*w| .{ .attach = .{ .computer = w.change.computer, .secret = w.change.secret, .env_var = &w.change.env_var } },
+        .detach_secret => |w| .{ .detach = .{ .computer = w.change.computer, .secret = w.change.secret } },
         .delete_secret => |w| .{ .secret = w.secret },
         .create_checkpoint => |*w| .{ .checkpoint_being_made = .{ .computer = w.computer, .checkpoint = w.checkpoint } },
         .open_link => |*w| .{ .link = w.computer },
-        .open_link_and_callback => |*w| .{ .port = .{ .computer = w.port.computer, .port = w.port.port } },
+        .bind_callback => |*w| .{ .port = .{ .computer = w.port.computer, .port = w.port.port } },
         .open_port => |*w| .{ .port = .{ .computer = w.port.computer, .port = w.port.port } },
         .close_port => |w| .{ .port = .{ .computer = w.computer, .port = w.port } },
     };
 }
+
+/// The digest of a secret's value (`api.secretValueDigest`), kept by the secret's id.
+pub const SecretDigest = struct {
+    id: ids.SecretId,
+    value_digest: [32]u8,
+};
 
 /// The next id of each kind. Counters only grow.
 pub const Counters = struct {
@@ -259,6 +301,9 @@ pub const State = struct {
     /// Checkpoints whose creation failed lately, so a restore or a fork of one is refused. The
     /// catalog on disk is the authority for older ones.
     failed_checkpoints: api.List(ids.CheckpointId, limits.failed_checkpoints),
+    /// The digest of each secret's value, in the order of `secrets`: the engine checks the values
+    /// its store gives back at start against them. Clients never see them.
+    secret_digests: api.List(SecretDigest, limits.secrets),
     ring: events.Ring,
 
     /// Sets up the state of a new history, in place: the state is too large for the stack.
@@ -275,6 +320,7 @@ pub const State = struct {
         self.ports.len = 0;
         self.operations.len = 0;
         self.failed_checkpoints.len = 0;
+        self.secret_digests.len = 0;
         self.ring.last = 0;
     }
 

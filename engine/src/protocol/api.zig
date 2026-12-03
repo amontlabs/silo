@@ -369,10 +369,15 @@ pub const ComputerState = enum(u8) {
     resuming = 8,
     dropping = 9,
     restoring = 10,
+    /// The engine does not know whether the computer runs: a start or a stop gave up on its
+    /// deadline. It stays so until its helper is seen gone, or a stop proves it.
+    not_observed = 11,
 };
 pub const PortKind = enum(u8) { oneshot_callback = 1, forward = 2 };
 pub const PortState = enum(u8) { opening = 1, open = 2, closing = 3 };
-pub const LinkOutcome = enum(u8) { approved = 1, denied = 2, expired = 3 };
+/// `cancelled`: the computer that asked stopped, was restored, exited or was closed before the
+/// link was answered.
+pub const LinkOutcome = enum(u8) { approved = 1, denied = 2, expired = 3, cancelled = 4 };
 /// How an operation ended. A failure carries its name.
 pub const OperationOutcome = union(enum(u8)) { done: void = 1, failed: ErrorCode = 2 };
 pub const OperationKind = enum(u8) {
@@ -412,6 +417,14 @@ pub const ComputerRow = struct {
     /// The operation that holds this computer, if any.
     op: ?OperationId,
     hosts: List(Host, 64),
+    /// The generation of the helper last launched for this computer: each start launches the
+    /// next. What a helper of another generation says of the computer changes nothing.
+    helper_gen: u32,
+    /// The number of the last policy you asked for: its network mode, hosts and attached
+    /// secrets. Each change takes the next.
+    policy_epoch: u64,
+    /// The number of the last policy the computer's helper confirmed it applies.
+    acked_epoch: u64,
 };
 
 pub const SecretRow = struct {
@@ -797,6 +810,8 @@ pub const SecretHost = struct { secret: SecretId, host: Host };
 pub const LinkResolved = struct { link: LinkId, outcome: LinkOutcome, computer: ComputerId };
 pub const PortStateChanged = struct { port: PortId, state: PortState, computer: ComputerId };
 pub const PortClosed = struct { port: PortId, computer: ComputerId };
+/// A computer's helper generation or policy numbers changed.
+pub const ComputerEpochs = struct { computer: ComputerId, helper_gen: u32, policy_epoch: u64, acked_epoch: u64 };
 pub const OperationStarted = struct {
     op: OperationId,
     computer: ?ComputerId,
@@ -831,6 +846,7 @@ pub const Event = union(enum(u8)) {
     port_closed: PortClosed = 20,
     operation_started: OperationStarted = 21,
     operation_finished: OperationFinished = 22,
+    computer_epochs: ComputerEpochs = 23,
 };
 
 /// An event with its number. `ends_input` marks the last event of one input: a client applies

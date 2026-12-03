@@ -3,6 +3,7 @@
 
 const api = @import("../protocol/api.zig");
 const ids = @import("ids.zig");
+const limits = @import("limits.zig");
 
 pub const SetupComputer = struct {
     computer: ids.ComputerId,
@@ -13,6 +14,28 @@ pub const CreateCheckpoint = struct {
     computer: ids.ComputerId,
     checkpoint: ids.CheckpointId,
     label: ?api.Label,
+    /// Why it is taken: asked for, or the save a restore or a drop takes first.
+    trigger: api.CheckpointTrigger,
+};
+/// A start launches the helper of generation `helper_gen`.
+pub const StartComputer = struct { computer: ids.ComputerId, helper_gen: u32 };
+/// A restore swaps the computer's disk for `checkpoint`'s, once `save` holds where it was. The
+/// swap is this effect's own: its id marks it on disk, so it runs once.
+pub const RestoreCheckpoint = struct {
+    computer: ids.ComputerId,
+    checkpoint: ids.CheckpointId,
+    save: ids.CheckpointId,
+};
+/// A change of a computer's policy, and the number it takes. The helper confirms the number
+/// once it applies it.
+pub fn Policy(comptime Change: type) type {
+    return struct { change: Change, epoch: u64 };
+}
+/// The secret is wiped from every helper that held it: the effect ends once each of `holders`
+/// confirmed.
+pub const DeleteSecret = struct {
+    secret: ids.SecretId,
+    holders: api.List(ids.ComputerId, limits.computers),
 };
 pub const ForkComputer = struct {
     source: ids.ComputerId,
@@ -28,26 +51,25 @@ pub const OpenPort = struct {
     host_port: u16,
     kind: api.PortKind,
 };
-pub const OpenLinkAndCallback = struct { link: OpenLink, port: OpenPort };
-
 pub const Effect = union(enum(u8)) {
     setup_computer: SetupComputer = 1,
-    start_computer: api.ComputerRef = 2,
+    start_computer: StartComputer = 2,
     stop_computer: api.ComputerRef = 3,
     pause_computer: api.ComputerRef = 4,
     resume_computer: api.ComputerRef = 5,
     drop_computer: api.ComputerRef = 6,
-    update_network_mode: api.SetMode = 7,
-    allow_host: api.HostChange = 8,
-    revoke_host: api.HostChange = 9,
-    attach_secret: api.Attach = 10,
-    detach_secret: api.Detach = 11,
-    delete_secret: api.SecretRef = 12,
+    update_network_mode: Policy(api.SetMode) = 7,
+    allow_host: Policy(api.HostChange) = 8,
+    revoke_host: Policy(api.HostChange) = 9,
+    attach_secret: Policy(api.Attach) = 10,
+    detach_secret: Policy(api.Detach) = 11,
+    delete_secret: DeleteSecret = 12,
     create_checkpoint: CreateCheckpoint = 13,
-    restore_checkpoint: api.Restore = 14,
+    restore_checkpoint: RestoreCheckpoint = 14,
     fork_computer: ForkComputer = 15,
     open_link: OpenLink = 16,
-    open_link_and_callback: OpenLinkAndCallback = 17,
+    // 17 named an effect that opened a link and its callback port together: the port is now
+    // bound first, by `open_port`, and the link opened only once it is.
     open_port: OpenPort = 18,
     close_port: api.PortRef = 19,
 };
@@ -79,6 +101,8 @@ pub const DriverFailure = enum(u8) {
 pub const DriverOutcome = union(enum(u8)) {
     ok: void = 1,
     failed: DriverFailure = 2,
+    /// The driver gave up on its deadline and cannot tell whether the effect took place.
+    gave_up: void = 3,
 };
 
 /// What a driver says about one effect. A result for an effect that is no longer under way, or

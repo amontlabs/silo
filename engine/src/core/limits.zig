@@ -16,7 +16,9 @@ const Sizes = struct {
     secrets: comptime_int,
     secret_attachments: comptime_int,
     links: comptime_int,
+    links_per_computer: comptime_int,
     ports: comptime_int,
+    ports_per_computer: comptime_int,
     operations: comptime_int,
     events: comptime_int,
     link_expiries_per_tick: comptime_int,
@@ -32,7 +34,9 @@ const sizes: Sizes = switch (api.limits_profile) {
         .secrets = 128,
         .secret_attachments = 256,
         .links = 64,
+        .links_per_computer = 8,
         .ports = 128,
+        .ports_per_computer = 8,
         .operations = 128,
         .events = 4096,
         .link_expiries_per_tick = 32,
@@ -46,7 +50,9 @@ const sizes: Sizes = switch (api.limits_profile) {
         .secrets = 4,
         .secret_attachments = 6,
         .links = 4,
+        .links_per_computer = 3,
         .ports = 4,
+        .ports_per_computer = 3,
         .operations = 6,
         .events = 32,
         .link_expiries_per_tick = 2,
@@ -64,6 +70,10 @@ pub const secrets: comptime_int = sizes.secrets;
 pub const secret_attachments: comptime_int = sizes.secret_attachments;
 pub const links: comptime_int = sizes.links;
 pub const ports: comptime_int = sizes.ports;
+/// The most links one computer has pending, and ports it holds: a computer that stops cancels
+/// and closes all of them in the one input that stops it.
+pub const links_per_computer: comptime_int = sizes.links_per_computer;
+pub const ports_per_computer: comptime_int = sizes.ports_per_computer;
 /// Operations under way. Each holds the one effect it issued, so there are as many effects.
 pub const operations: comptime_int = sizes.operations;
 /// The ring of recent events.
@@ -98,6 +108,9 @@ comptime {
     if (events_per_input_max > api.events_per_message_max) @compileError("one input's events must fit in one message");
     if (events_per_input_max < 2 + api.secret_hosts_max) @compileError("a secret and its hosts must fit in one input");
     if (read_events_max < events_per_input_max) @compileError("a read must hold one whole input");
+    // A stop: its state, each link cancelled and port closed, its epochs and its operation.
+    if (events_per_input_max < 3 + links_per_computer + ports_per_computer) @compileError("a stop's events must fit in one input");
+    if (links_per_computer > links or ports_per_computer > ports) @compileError("a computer cannot hold more than the table");
     if (read_events_max > events) @compileError("a read cannot hold more than the ring");
     if (@as(u32, host_port_first) + ports > std.math.maxInt(u16)) @compileError("host ports overflow");
     if (secret_attachments < secrets) @compileError("every secret needs room for one attachment");

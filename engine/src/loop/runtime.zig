@@ -691,7 +691,7 @@ test "a secret whose value is already in text the state holds is refused" {
     const s4 = (try c.accepted(try addSecret("name-hunter4", &.{"hunter5.example.com"}, "first-value"))).secret.secret;
     _ = try c.accepted(.{ .secrets = .{ .attach = .{ .secret = s4, .computer = main, .env_var = try api.EnvVar.init("HUNTER_SIX") } } });
     try c.drive();
-    try c.rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = main, .url = try api.Url.init("https://login.example.com/?code=hunter7"), .callback_port = null } } }, c.sink());
+    try askToOpen(c, main, "https://login.example.com/?code=hunter7");
     try testing.expectEqual(@as(usize, 1), c.rt.state().links.len);
     // A host allowed and revoked since: gone from the computer, still in the ring's events.
     _ = try c.accepted(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("hunter9.example.com") } } });
@@ -924,8 +924,9 @@ test "once the engine runs, writing an input's record lines allocates nothing, a
     }
     _ = try c.accepted(.{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("pypi.org") } } });
     try testing.expect(!c.rt.record_behind);
-    try testing.expectEqual(before + registers + 1, c.rt.recording.engine_scope.head().?.seq);
-    try testing.expectEqual(main_before + 1, c.rt.recording.existingScope(@backingInt(main)).?.head().?.seq);
+    // The host's call puts out two events: the computer's next policy number, and the operation.
+    try testing.expectEqual(before + registers + 2, c.rt.recording.engine_scope.head().?.seq);
+    try testing.expectEqual(main_before + 2, c.rt.recording.existingScope(@backingInt(main)).?.head().?.seq);
     try testing.expectEqual(c.rt.state().ring.last, c.rt.recording.engine_scope.last_engine_event);
 
     // A new computer's scope is made when its first line is written, which takes memory: with
@@ -987,8 +988,21 @@ test "a secret value present only in a stored record is refused" {
 }
 
 /// A program inside `computer` asks to open `url`.
+/// The computer is started first when it does not run: only a computer that runs asks.
 fn askToOpen(c: *Caller, computer: api.ComputerId, url: []const u8) !void {
-    try c.rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = computer, .url = try api.Url.init(url), .callback_port = null } } }, c.sink());
+    if (!core.moves.listens(callerRow(c, computer).state)) {
+        _ = try c.accepted(.{ .computers = .{ .start = .{ .computer = computer } } });
+        try c.drive();
+    }
+    const gen = callerRow(c, computer).helper_gen;
+    try c.rt.fromDriver(.{ .observation = .{ .link_requested = .{ .computer = computer, .helper_gen = gen, .url = try api.Url.init(url) } } }, c.sink());
+}
+
+fn callerRow(c: *Caller, computer: api.ComputerId) *const api.ComputerRow {
+    for (c.rt.state().computers.constSlice()) |*row| {
+        if (row.id == computer) return row;
+    }
+    unreachable;
 }
 
 /// The item of `id` in the Caller's history, read back.

@@ -198,8 +198,9 @@ pub const StaleResult = struct {
 };
 
 pub const Observe = struct {
-    /// Its id fields hold picks.
-    observation: input.Observation,
+    /// Its id fields hold picks, and its helper generations how many generations before the
+    /// computer's current helper the one that reports is, from 0 to 2.
+    observation: input.RawObservation,
     around: Around,
 };
 

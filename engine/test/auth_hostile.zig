@@ -359,7 +359,10 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
     }
     // A program inside asks to open a link holding the canary: the URL enters the state with
     // the secret's placeholder in its place.
-    try mock.observe(.{ .link_requested = .{ .computer = main, .url = try api.Url.init("https://example.com/cb?token=" ++ canary), .callback_port = null } });
+    // Only a computer that runs asks: it is started first, its helper of generation 1.
+    _ = try accepted(try cl.call(&.{ .computers = .{ .start = .{ .computer = main } } }));
+    try support.waitIdle(tmp.path());
+    try mock.observe(.{ .link_requested = .{ .computer = main, .helper_gen = 1, .url = try api.Url.init("https://example.com/cb?token=" ++ canary) } });
     try support.waitIdle(tmp.path());
     const pending_links = try cl.readReply(&.{ .links = .{ .list_pending = .{ .after = null } } });
     defer gpa.destroy(pending_links);

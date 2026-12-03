@@ -257,7 +257,7 @@ pub fn dropWhileGated(raw: *input.Raw) bool {
                 _ = wipeAndDrop(&l.url);
                 return true;
             },
-            .port_finished => return false,
+            .port_finished, .computer_exited => return false,
         },
         .frame, .driver, .clock => return false,
     }
@@ -294,7 +294,7 @@ pub fn redactObservation(gpa: std.mem.Allocator, vault: *const Vault, raw: *inpu
                 if (escapedHoldsValue(vault, l.url.slice())) return wipeAndDrop(&l.url);
                 return taken;
             },
-            .port_finished => {},
+            .port_finished, .computer_exited => {},
         },
         .frame, .driver, .clock => {},
     }
@@ -401,6 +401,7 @@ pub fn followAndRecord(
             .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked => {},
             .secret_host, .secret_attached, .secret_detached, .link_requested => {},
             .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
+            .computer_epochs => {},
         }
     }
     recording.record(state, range, wall_ns) catch |err| switch (err) {
@@ -442,7 +443,7 @@ const testing = std.testing;
 
 /// An observation that a program inside computer 1 asked to open `url`.
 fn linkRequested(url: []const u8) !input.Raw {
-    return .{ .observation = .{ .link_requested = .{ .computer = @fromBackingInt(1), .url = try api.Url.init(url), .callback_port = null } } };
+    return .{ .observation = .{ .link_requested = .{ .computer = @fromBackingInt(1), .helper_gen = 1, .url = try api.Url.init(url) } } };
 }
 
 test "AUDIT-L: a URL that grows past its bound once a value is taken out is dropped, never cut" {

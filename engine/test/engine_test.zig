@@ -307,8 +307,9 @@ test "a record ahead of the engine's log stops the start" {
 
 test "a saved state of a later or an earlier format is refused by name" {
     // 2 is the layout of before computers were peers, which held a role; 3 is the one whose
-    // events did not name their computer; 5 is a later one.
-    for ([_]u16{ 2, 3, 5 }) |format| {
+    // events did not name their computer; 4 the one with no helper generation, policy number or
+    // secret digest; 6 is a later one.
+    for ([_]u16{ 2, 3, 4, 6 }) |format| {
         var mock: drivers.MockDriver = .{};
         var tmp = try support.TmpDir.make("eng-format");
         defer tmp.remove();
@@ -740,7 +741,12 @@ const World = struct {
             },
             12 => {
                 // A program inside asks to open a link; the user answers it.
-                w.mock.observe(.{ .link_requested = .{ .computer = computer, .url = try api.Url.init("https://example.com/auth"), .callback_port = null } }) catch |err| switch (err) {
+                // Its helper is the computer's current one; one that does not run asks nothing.
+                var gen: u32 = 0;
+                for (snap.computers.constSlice()) |*row| {
+                    if (row.id == computer) gen = row.helper_gen;
+                }
+                w.mock.observe(.{ .link_requested = .{ .computer = computer, .helper_gen = gen, .url = try api.Url.init("https://example.com/auth") } }) catch |err| switch (err) {
                     error.NoSink, error.Full => {},
                 };
                 try w.check();

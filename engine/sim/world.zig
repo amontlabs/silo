@@ -77,14 +77,14 @@ pub const Catalog = struct {
                 if (c.made.contains(ids.raw(e.checkpoint))) return .ok;
                 switch (wanted) {
                     .ok => try c.made.put(gpa, ids.raw(e.checkpoint), {}),
-                    .failed => {},
+                    .failed, .gave_up => {},
                 }
             },
             .restore_checkpoint => |e| if (!c.made.contains(ids.raw(e.checkpoint))) return .{ .failed = .unknown_checkpoint },
             .fork_computer => |e| if (!c.made.contains(ids.raw(e.checkpoint))) return .{ .failed = .unknown_checkpoint },
             .setup_computer, .start_computer, .stop_computer, .pause_computer, .resume_computer, .drop_computer => {},
             .update_network_mode, .allow_host, .revoke_host, .attach_secret, .detach_secret, .delete_secret => {},
-            .open_link, .open_link_and_callback, .open_port, .close_port => {},
+            .open_link, .open_port, .close_port => {},
         }
         return wanted;
     }
@@ -813,9 +813,19 @@ pub fn World(comptime core_fault: core.Planted) type {
 
         fn doObserve(w: *Self, a: *const actions.Observe) !void {
             var observation = a.observation;
-            w.resolve(input.Observation, &observation);
+            w.resolve(input.RawObservation, &observation);
             switch (observation) {
-                .link_requested => |*l| if (laws.rowOf(&w.state.computers, l.computer) == null) w.cov.fault(.observation_of_nothing),
+                .link_requested => |*l| {
+                    // A program asks from a computer that runs: when the one picked does not and
+                    // another does, the link is that one's.
+                    l.computer = w.running(l.computer, l.helper_gen);
+                    l.helper_gen = w.helperGen(l.computer, l.helper_gen);
+                    if (laws.rowOf(&w.state.computers, l.computer) == null) w.cov.fault(.observation_of_nothing);
+                },
+                .computer_exited => |*e| {
+                    e.helper_gen = w.helperGen(e.computer, e.helper_gen);
+                    if (laws.rowOf(&w.state.computers, e.computer) == null) w.cov.fault(.observation_of_nothing);
+                },
                 .port_finished => |ref| if (laws.rowOf(&w.state.ports, ref.port)) |port| {
                     switch (port.state) {
                         .opening, .closing => w.cov.fault(.port_finished_early),
@@ -827,6 +837,32 @@ pub fn World(comptime core_fault: core.Planted) type {
                 .refused => w.fail(.refused_input_never_reaches_the_core, "an observation was refused by validation"),
                 .lost, .applied => {},
             }
+        }
+
+        /// `computer` when it listens or is no computer the state holds; else the computer that
+        /// listens at the place `index` picks among those that do, when one does.
+        fn running(w: *const Self, computer: ids.ComputerId, index: u32) ids.ComputerId {
+            const row = laws.rowOf(&w.state.computers, computer) orelse return computer;
+            if (core.moves.listens(row.state)) return computer;
+            var count: u32 = 0;
+            for (w.state.computers.constSlice()) |*c| {
+                if (core.moves.listens(c.state)) count += 1;
+            }
+            if (count == 0) return computer;
+            var at = index % count;
+            for (w.state.computers.constSlice()) |*c| {
+                if (!core.moves.listens(c.state)) continue;
+                if (at == 0) return c.id;
+                at -= 1;
+            }
+            return computer;
+        }
+
+        /// The generation of the helper that reports of `computer`: its current one, or one up
+        /// to two before, as the action's `back` says.
+        fn helperGen(w: *const Self, computer: ids.ComputerId, back: u32) u32 {
+            const row = laws.rowOf(&w.state.computers, computer) orelse return back % 3;
+            return row.helper_gen -| (back % 3);
         }
 
         fn doClock(w: *Self, a: actions.Clock) !void {
@@ -938,10 +974,10 @@ pub fn World(comptime core_fault: core.Planted) type {
                 .url_longer_than_its_bound => blk: {
                     var long = textOf(api.Url, "https://example.com");
                     long.len = api.Url.capacity + 1;
-                    break :blk try w.feed(&.{ .observation = .{ .link_requested = .{ .computer = computer, .url = long, .callback_port = null } } }, actions.calm);
+                    break :blk try w.feed(&.{ .observation = .{ .link_requested = .{ .computer = computer, .helper_gen = 0, .url = long } } }, actions.calm);
                 },
-                .url_not_http => try w.feed(&.{ .observation = .{ .link_requested = .{ .computer = computer, .url = textOf(api.Url, "file:///etc/passwd"), .callback_port = null } } }, actions.calm),
-                .callback_port_zero => try w.feed(&.{ .observation = .{ .link_requested = .{ .computer = computer, .url = textOf(api.Url, gen.url), .callback_port = 0 } } }, actions.calm),
+                .url_not_http => try w.feed(&.{ .observation = .{ .link_requested = .{ .computer = computer, .helper_gen = 0, .url = textOf(api.Url, "file:///etc/passwd") } } }, actions.calm),
+                .callback_port_zero => try w.feed(&.{ .observation = .{ .link_requested = .{ .computer = computer, .helper_gen = 0, .url = textOf(api.Url, "https://a.example/?redirect_uri=http://localhost:0/") } } }, actions.calm),
                 .private_host, .computer_name_uppercase, .variable_lowercase, .guest_port_zero, .checkpoint_zero => .lost,
                 .secret_host_twice, .label_not_printable => .lost,
             };

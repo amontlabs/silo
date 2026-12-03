@@ -655,9 +655,12 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     const cp3 = int(dataOf(try live.one("checkpoints", "create", &.{m})), "checkpoint");
     try support.waitIdle(d);
     const checkpoints = try live.lines("checkpoints", "list", &.{m});
-    try testing.expectEqual(@as(usize, 3), checkpoints.len);
+    // The restore saved where main was first: 3 descends from the second.
+    try testing.expectEqual(@as(usize, 4), checkpoints.len);
     try testing.expectEqualStrings("first", str(checkpoints[0], "label"));
-    try testing.expectEqual(cp1, int(checkpoints[2], "parent"));
+    try testing.expectEqual(cp2, int(checkpoints[2], "parent"));
+    try testing.expectEqual(cp3, int(checkpoints[3], "id"));
+    try testing.expectEqual(cp1, int(checkpoints[3], "parent"));
     for (checkpoints) |row| try expectTimeText(row, "created_at");
     try expectHolds(try live.text("checkpoints", "list", &.{m}), "first");
     const forked = try live.one("checkpoints", "fork", &.{ m, num(&b2, cp2), "fork" });
@@ -687,9 +690,12 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     try live.refused("receipts", "get", &.{ "--computer", num(&b2, fork), "--from", num(&b3, cp3), "--to", num(&b5, fork_cp) }, .unknown_checkpoint);
     try live.refused("receipts", "export", &.{ "--computer", num(&b2, fork), "--from", num(&b3, cp3), "--to", num(&b5, fork_cp) }, .unknown_checkpoint);
 
-    // links
-    for ([_]?u16{ null, null, 50946 }) |callback| {
-        try mock.observe(.{ .link_requested = .{ .computer = @fromBackingInt(@intCast(main)), .url = try api.Url.init("https://example.com/auth"), .callback_port = callback } });
+    // links: only a computer that runs and is not closed asks; main's second helper does.
+    _ = try live.one("network", "set_mode", &.{ m, "limited" });
+    _ = try live.one("computers", "start", &.{m});
+    try support.waitIdle(d);
+    for ([_][]const u8{ "https://example.com/auth", "https://example.com/auth", "https://example.com/auth?redirect_uri=http://localhost:50946/cb" }) |url| {
+        try mock.observe(.{ .link_requested = .{ .computer = @fromBackingInt(@intCast(main)), .helper_gen = 2, .url = try api.Url.init(url) } });
     }
     var links: []ObjectMap = &.{};
     var tries: u32 = 0;
@@ -791,9 +797,9 @@ test "every action of the nine groups, as JSON lines and as text, with its exit 
     try badArgument(&live, "record", "query", &.{"0"}, "0");
     try badArgument(&live, "record", "verify", &.{"0"}, "0");
 
-    // receipts: each is named by the checkpoint that ends it.
+    // receipts: each is named by the checkpoint that ends it, the restore's save among them.
     const receipt_rows = try live.lines("receipts", "list", &.{m});
-    try testing.expectEqual(@as(usize, 3), receipt_rows.len);
+    try testing.expectEqual(@as(usize, 4), receipt_rows.len);
     for (receipt_rows) |row| {
         try expectTimeText(row, "started");
         try expectTimeText(row, "ended");
