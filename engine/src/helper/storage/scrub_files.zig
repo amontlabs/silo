@@ -446,22 +446,41 @@ pub const Fs = struct {
                 if (!f.inode.inUse()) continue;
                 stream.n = 0;
                 stream.carry = .{};
-                var next: u64 = 0;
-                for (try self.extentsOf(&f.inode)) |e| {
-                    for (0..e.len) |k| {
-                        const lblk = @as(u64, e.lblk) + k;
-                        // A hole ends what reads on: the bytes before it are scanned to their end.
-                        if (stream.n > 0 and lblk != next) try self.flush(stream, tokens, true);
-                        if (stream.n == stream_blocks) try self.flush(stream, tokens, false);
-                        try self.reader.get(e.pblk + k, stream.block(stream.n));
-                        stream.pblk[stream.n] = e.pblk + k;
-                        stream.n += 1;
-                        next = lblk + 1;
+                stream.next = 0;
+                if (f.inode.flags & (ext4.extents_flag | ext4.inline_flag) == 0) {
+                    try self.blockMapPass(stream, tokens, &f.inode.iblock);
+                } else {
+                    for (try self.extentsOf(&f.inode)) |e| {
+                        for (0..e.len) |k| try self.feed(stream, tokens, @as(u64, e.lblk) + k, e.pblk + k);
                     }
                 }
                 try self.flush(stream, tokens, true);
             }
         }
+    }
+
+    /// Puts block `pblk`, the file's logical block `lblk`, in `stream`, after the blocks before it
+    /// in the file's order. A hole ends what reads on: the bytes before it are scanned to their
+    /// end.
+    fn feed(self: *Fs, stream: *Stream, tokens: []const []const u8, lblk: u64, pblk: u64) Error!void {
+        if (stream.n > 0 and lblk != stream.next) try self.flush(stream, tokens, true);
+        if (stream.n == stream_blocks) try self.flush(stream, tokens, false);
+        try self.reader.get(pblk, stream.block(stream.n));
+        stream.pblk[stream.n] = pblk;
+        stream.n += 1;
+        stream.next = lblk + 1;
+    }
+
+    /// Feeds a file mapped by ext2's block map, not extents (the resize inode mke2fs makes, or a
+    /// file the guest turned back): its twelve direct blocks, then its single, double and triple
+    /// indirect trees, in the file's order. Only data blocks are fed, never an index block. Every
+    /// pointer is the guest's: one past the filesystem fails, and a walk that reads more than
+    /// `block_map_max` blocks, index and data, fails, so a tree that loops or is forged huge ends.
+    fn blockMapPass(self: *Fs, stream: *Stream, tokens: []const []const u8, iblock: *const [60]u8) Error!void {
+        var map: BlockMap = .{ .fs = self, .stream = stream, .tokens = tokens };
+        for (0..12) |i| try map.data(i, ext4.le32(iblock, 4 * i));
+        var lblk: u64 = 12;
+        for (1..4) |depth| try map.index(ext4.le32(iblock, 44 + 4 * depth), @intCast(depth), &lblk);
     }
 
     /// Scans the blocks of `stream` for what starts in them, all of them when `all`, else all but
@@ -508,9 +527,59 @@ const Stream = struct {
     pblk: [stream_blocks]u64,
     n: usize,
     carry: Carry,
+    /// The logical block that follows the last one put in.
+    next: u64,
 
     fn block(self: *Stream, i: usize) *Block {
         return self.bytes[i * block_size ..][0..block_size];
+    }
+};
+
+/// The most blocks, index and data, read of one file mapped by ext2's block map. The resize inode
+/// of a 512 GiB filesystem reads under 4096.
+const block_map_max = 65536;
+/// The pointers in one index block.
+const pointers = block_size / 4;
+
+/// One walk of a block map, and its count of blocks read.
+const BlockMap = struct {
+    fs: *Fs,
+    stream: *Stream,
+    tokens: []const []const u8,
+    read: u32 = 0,
+
+    fn take(w: *BlockMap, blk: u32) Error!void {
+        if (!w.fs.geo.within(blk, 1)) return error.Extent;
+        w.read += 1;
+        if (w.read > block_map_max) return error.Extent;
+    }
+
+    /// Logical block `lblk` at `blk`; 0 is a hole.
+    fn data(w: *BlockMap, lblk: u64, blk: u32) Error!void {
+        if (blk == 0) return;
+        try w.take(blk);
+        try w.fs.feed(w.stream, w.tokens, lblk, blk);
+    }
+
+    /// The tree of index block `blk`, `depth` levels above the data, from logical block `lblk`.
+    fn index(w: *BlockMap, blk: u32, depth: u8, lblk: *u64) Error!void {
+        const span = std.math.pow(u64, pointers, depth);
+        if (blk == 0) {
+            lblk.* += span;
+            return;
+        }
+        try w.take(blk);
+        var ib: Block = undefined;
+        try w.fs.reader.get(blk, &ib);
+        for (0..pointers) |i| {
+            const p = ext4.le32(&ib, 4 * i);
+            if (depth == 1) {
+                try w.data(lblk.*, p);
+                lblk.* += 1;
+            } else {
+                try w.index(p, depth - 1, lblk);
+            }
+        }
     }
 };
 

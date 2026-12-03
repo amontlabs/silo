@@ -922,3 +922,96 @@ test "a key's end line across the edge of a window is read whole, and the text a
         }
     }
 }
+
+/// Makes file `ino` a regular file mapped by ext2's block map, not extents, as mke2fs makes the
+/// resize inode: `direct` its first twelve blocks (0 a hole), then single, double and triple
+/// indirect blocks.
+fn blockMapFile(d: []u8, ino: u32, size: u64, direct: []const u32, ind: u32, dind: u32, tind: u32) void {
+    image.writeInode(d, ino, 0x8180, size, 1, 0, 0, 1);
+    const b = inodeBytes(d, ino);
+    std.mem.writeInt(u32, b[32..36], 0, .little);
+    @memset(b[40..100], 0);
+    for (direct, 0..) |p, i| std.mem.writeInt(u32, b[40 + 4 * i ..][0..4], p, .little);
+    std.mem.writeInt(u32, b[40 + 48 ..][0..4], ind, .little);
+    std.mem.writeInt(u32, b[40 + 52 ..][0..4], dind, .little);
+    std.mem.writeInt(u32, b[40 + 56 ..][0..4], tind, .little);
+    image.setInodeUsed(d, ino, true);
+}
+
+/// Writes pointer `i` of the index block `b`.
+fn pointTo(d: []u8, b: u64, i: usize, to: u32) void {
+    std.mem.writeInt(u32, d[b * block_size + 4 * i ..][0..4], to, .little);
+}
+
+test "a file mapped by indirect blocks, as the resize inode, is read in its own order and left as it is" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    // Inode 7: one double indirect block (40), one indirect block (41), three leaves out of order.
+    blockMapFile(d, 7, 4299210752, &.{}, 0, 40, 0);
+    pointTo(d, 40, 0, 41);
+    for ([_]u32{ 44, 42, 43 }, 0..) |leaf, i| pointTo(d, 41, i, leaf);
+    for (40..45) |b| image.setBlockUsed(d, b, true);
+    for (42..45) |b| @memset(d[b * block_size ..][0..block_size], @intCast(b));
+    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    try testing.expectEqualSlices(u8, d[40 * block_size .. 45 * block_size], out[40 * block_size .. 45 * block_size]);
+}
+
+test "a token split between a direct block and the first indirect one is overwritten" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    // Logical block 11 at 45, logical block 12 through the indirect block 46 at 47.
+    var direct: [12]u32 = @splat(0);
+    direct[11] = 45;
+    blockMapFile(d, 26, 13 * block_size, &direct, 46, 0, 0);
+    pointTo(d, 46, 0, 47);
+    for (45..48) |b| image.setBlockUsed(d, b, true);
+    try image.addEntry(d, image.root_block, 26, "chat.log", 1);
+    @memset(d[45 * block_size ..][0..block_size], 'x');
+    @memcpy(d[46 * block_size - 7 ..][0..7], "SILOTOK");
+    @memcpy(d[47 * block_size ..][0..15], "EN-v1fragsecret");
+    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    try testing.expect(std.mem.indexOf(u8, out, "fragsecret") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "SILOTOK") == null);
+    // The indirect block keeps its pointer.
+    try testing.expectEqual(@as(u32, 47), ext4.le32(out, 46 * block_size));
+}
+
+test "a hole between two blocks of a block-mapped file ends what reads on" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    blockMapFile(d, 26, 3 * block_size, &.{ 45, 0, 47 }, 0, 0, 0);
+    for ([_]u64{ 45, 47 }) |b| image.setBlockUsed(d, b, true);
+    try image.addEntry(d, image.root_block, 26, "chat.log", 1);
+    @memset(d[45 * block_size ..][0..block_size], 'x');
+    @memcpy(d[46 * block_size - 7 ..][0..7], "SILOTOK");
+    @memcpy(d[47 * block_size ..][0..12], "EN-v1keepers");
+    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    try testing.expect(std.mem.indexOf(u8, out, "EN-v1keepers") != null);
+}
+
+test "a block-mapped file with a pointer past the disk, or a tree that loops, fails the scrub" {
+    const Case = enum { leaf_past, index_past, loop };
+    for (std.enums.values(Case)) |case| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        switch (case) {
+            .leaf_past => blockMapFile(d, 26, block_size, &.{9999}, 0, 0, 0),
+            .index_past => blockMapFile(d, 26, 13 * block_size, &.{}, 9999, 0, 0),
+            // A double indirect block whose every pointer is itself: read over and over.
+            .loop => {
+                blockMapFile(d, 26, 1 << 40, &.{}, 0, 40, 0);
+                for (0..block_size / 4) |i| pointTo(d, 40, i, 40);
+                image.setBlockUsed(d, 40, true);
+            },
+        }
+        try testing.expectError(error.Extent, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+    }
+}
