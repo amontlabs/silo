@@ -2345,3 +2345,52 @@ test "a computer whose stop ran while a close of its port waited is dropped at o
     _ = try acceptedOf(try h.call(s, m.next + 2, .{ .computers = .{ .drop = .{ .computer = m.base } } }));
     try h.follow();
 }
+
+test "a tick that expires every link while binds waiting for them are due tells no more than one input holds" {
+    var h = try Harness.init();
+    defer h.deinit();
+    const s = try h.register();
+    var number: u64 = 1;
+    // Computers that run, enough to hold every link the table has.
+    const count = (limits.links + limits.links_per_computer - 1) / limits.links_per_computer;
+    var computers: [limits.computers]ids.ComputerId = undefined;
+    for (0..count) |c| {
+        var name_buf: [8]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "c{d}", .{c});
+        computers[c] = (try acceptedOf(try h.call(s, number, try setupCall(name)))).computer.computer;
+        number += 1;
+        try h.driverOk();
+        _ = try acceptedOf(try h.call(s, number, .{ .computers = .{ .start = .{ .computer = computers[c] } } }));
+        number += 1;
+        try h.driverOk();
+    }
+    // Binds waiting to be asked again, each for a link, and links that only wait: every link
+    // the table holds.
+    const binds = @min(9, limits.links / 2, limits.ports_per_computer);
+    for (0..limits.links) |i| {
+        const computer = computers[i % count];
+        var url_buf: [128]u8 = undefined;
+        const url = if (i < binds)
+            try std.fmt.bufPrint(&url_buf, "https://accounts.example.com/auth?redirect_uri=http://localhost:{d}/cb", .{8085 + i})
+        else
+            "https://accounts.example.com/auth";
+        try h.run(try asked(computer, url));
+        if (i < binds) {
+            _ = try acceptedOf(try h.call(s, number, .{ .links = .{ .approve = .{ .link = h.state.links.items[h.state.links.len - 1].id } } }));
+            number += 1;
+            try h.finish(h.lastEffect(), .{ .failed = .port_busy });
+        }
+    }
+    try testing.expectEqual(@as(u16, limits.links), h.state.links.len);
+    // Every link's time passes, and every bind's wait: the core takes as many ticks as it asks.
+    try h.run(.{ .clock = .{ .awake_ns = limits.link_ttl_ns + 1 } });
+    var ticks: usize = 0;
+    while (h.out.deadline_awake_ns) |due| : (ticks += 1) {
+        if (ticks > 64) return error.TestUnexpectedResult;
+        try h.run(.{ .clock = .{ .awake_ns = @max(due, h.state.awake_ns) } });
+    }
+    try testing.expectEqual(@as(u16, 0), h.state.links.len);
+    try testing.expectEqual(@as(u16, 0), h.state.operations.len);
+    try testing.expectEqual(@as(u16, 0), h.state.ports.len);
+    try h.follow();
+}

@@ -85,8 +85,12 @@ pub const link_expiries_per_tick: comptime_int = sizes.link_expiries_per_tick;
 /// The events of the inputs that put out the most, each at its worst. One input's events
 /// always fit in one `events` message.
 pub const events_worst = struct {
-    /// A tick of the clock: the links it expires, and what else one tick tells.
-    pub const tick = link_expiries_per_tick + 8;
+    /// A tick of the clock, loop by loop: the links it expires, one event each; the binds and
+    /// closes it ends whose wait passed and that are no longer wanted, at most four events each
+    /// (the bind's link expired, its port closed or its close started, and its end); and the
+    /// one-shot ports it closes, two events each (the port closing, its close started), no more
+    /// than the effects one input puts out. Effects asked again tell nothing.
+    pub const tick = link_expiries_per_tick + 4 * waits_ended_per_tick + 2 * effects_per_input_max;
     /// A `secrets.add`: the secret and each of its hosts, and its operation.
     pub const secret_added = 2 + api.secret_hosts_max;
     /// The end of a run, as the end of the operation that held its computer, or its helper's
@@ -105,6 +109,9 @@ pub const failed_checkpoints: comptime_int = sizes.failed_checkpoints;
 /// The most effects one input can put out: a tick of the clock asks again for what waited, and
 /// closes ports whose time passed, up to this many.
 pub const effects_per_input_max = 2;
+/// The most binds and closes one tick of the clock ends because their wait passed and they are
+/// no longer wanted. When more are due, the core asks for the clock again at once.
+pub const waits_ended_per_tick = 1;
 /// The most times a failed bind is asked again, and the wait before the first new try of any
 /// effect, which doubles at each one. A narrowing or a deletion is asked until it holds.
 pub const retries_max = 6;

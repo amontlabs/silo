@@ -1895,6 +1895,7 @@ fn clock(ctx: *Ctx, c: input.Clock) Error!void {
     // Effects whose wait passed go out again, and open one-shot ports whose time passed close
     // (`PortTTL`), up to what one input puts out; the deadline asks again for the rest.
     var o: usize = 0;
+    var ended_now: usize = 0;
     while (o < state.operations.len) {
         if (ctx.out.effects.isFull()) break;
         const op = &state.operations.items[o];
@@ -1916,6 +1917,13 @@ fn clock(ctx: *Ctx, c: input.Clock) Error!void {
             .detach_secret, .delete_secret, .create_checkpoint, .open_link, .open_port => null,
         };
         if (unwanted) |outcome| {
+            // At most `limits.waits_ended_per_tick` end per tick: the deadline asks for the clock
+            // again at once for the rest, their wait passed.
+            if (ended_now == limits.waits_ended_per_tick) {
+                o += 1;
+                continue;
+            }
+            ended_now += 1;
             // It ends as its last try did: failed, or not known to have bound its port.
             const finished: api.OperationOutcome = switch (outcome) {
                 .gave_up => .{ .failed = .outcome_unknown },
