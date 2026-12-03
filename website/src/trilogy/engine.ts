@@ -5,6 +5,7 @@ import type {
   RevealOptions,
   SceneMeta,
   SceneUpdate,
+  StageCanvasController,
   StageEngineApi,
   SubtitleCue,
   ThemeColorToken,
@@ -216,6 +217,9 @@ export class TrilogyEngine {
 
   private film: FilmModule | null = null;
   private built: BuiltScene[] = [];
+  private stage: StageCanvasController | null = null;
+  private stageLayer: HTMLDivElement | null = null;
+  private viewScale = 1;
   private posterLayer: HTMLDivElement | null = null;
   private showingPoster = false;
   private prewarmHandle = 0;
@@ -480,8 +484,20 @@ export class TrilogyEngine {
     return b.update;
   }
 
+  private disposeStage() {
+    if (this.stage) {
+      this.stage.dispose();
+      this.stage = null;
+    }
+    if (this.stageLayer) {
+      this.stageLayer.remove();
+      this.stageLayer = null;
+    }
+    this.root.classList.remove('is-canvas');
+  }
+
   private schedulePrewarm() {
-    if (this.exportMode || this.prewarmHandle) return;
+    if (this.exportMode || this.prewarmHandle || this.stage) return;
     const nextUnbuilt = this.built.find((b) => !b.update);
     if (!nextUnbuilt) return;
     const run = () => {
@@ -503,6 +519,7 @@ export class TrilogyEngine {
 
   load(film: FilmModule, initialTime = film.previewTime, options: { showPoster?: boolean } = {}) {
     this.cancelPrewarm();
+    this.disposeStage();
     this.film = film;
     this.theme = activeTheme();
     this.palette = this.readComputedPalette(this.theme);
@@ -520,6 +537,22 @@ export class TrilogyEngine {
     this.styleCache = new WeakMap();
     this.circleCache = new WeakMap();
 
+    if (film.createStage) {
+      const layer = document.createElement('div');
+      layer.className = 'st-canvas-layer';
+      this.stageEl.appendChild(layer);
+      const ctrl = film.createStage(layer, { theme: this.theme, exportMode: this.exportMode });
+      if (ctrl) {
+        this.stage = ctrl;
+        this.stageLayer = layer;
+        this.root.classList.add('is-canvas');
+        ctrl.setReducedMotion(this.reducedMotion);
+        ctrl.setViewScale(this.viewScale);
+      } else {
+        layer.remove();
+      }
+    }
+
     this.built = film.timeline.scenes.map((meta) => {
       const layer = document.createElement('div');
       layer.className = 'st-scene-layer';
@@ -531,7 +564,7 @@ export class TrilogyEngine {
       return { meta, layer, camEl, update: null, visible: false };
     });
 
-    if (!this.exportMode && options.showPoster && film.poster) {
+    if (!this.exportMode && options.showPoster && (film.poster || this.stage)) {
       const layer = document.createElement('div');
       layer.className = 'st-scene-layer is-active';
       layer.dataset.scene = 'poster';
@@ -539,7 +572,11 @@ export class TrilogyEngine {
       camEl.className = 'st-scene-cam';
       layer.appendChild(camEl);
       this.stageEl.appendChild(layer);
-      film.poster(camEl, this.api);
+      if (this.stage) {
+        this.stage.renderPoster(initialTime);
+      } else if (film.poster) {
+        film.poster(camEl, this.api);
+      }
       this.setOp(layer, 1);
       this.setTf(layer, 'translate3d(0, 0, 0)');
       this.posterLayer = layer;
@@ -556,24 +593,61 @@ export class TrilogyEngine {
 
   destroy() {
     this.cancelPrewarm();
+    this.disposeStage();
+  }
+
+  /** Resolves when the active film's canvas stage, if any, has its typefaces and draws final frames. */
+  whenReady(): Promise<void> {
+    return this.stage ? this.stage.ready : Promise.resolve();
+  }
+
+  /** Idle frame before playback: keeps a canvas poster breathing, or animates the preview scene. */
+  renderIdle(motionT: number) {
+    const film = this.film;
+    if (!film) return;
+    if (this.showingPoster) {
+      if (this.stage) this.stage.renderPoster(motionT);
+      this.lastMotionT = motionT;
+      return;
+    }
+    this.renderAt(film.previewTime, motionT);
+  }
+
+  /** Streams pointer position over the idle hero stage so idle particles can respond to the mouse. */
+  setIdlePointer(pt: { x: number; y: number } | null) {
+    if (!this.showingPoster || this.exportMode) {
+      this.stage?.setPointer?.(null);
+      return;
+    }
+    this.stage?.setPointer?.(pt);
   }
 
   setTheme(mode: ThemeMode) {
     if (this.theme === mode) return;
     this.theme = mode;
     this.palette = this.readComputedPalette(mode);
+    if (this.stage) {
+      this.stage.setTheme(mode);
+      return;
+    }
     if (this.film && !this.showingPoster) this.renderAt(this.lastT, this.lastMotionT);
   }
 
   setReducedMotion(reduced: boolean) {
     if (this.reducedMotion === reduced) return;
     this.reducedMotion = reduced;
+    if (this.stage) {
+      this.stage.setReducedMotion(reduced);
+      return;
+    }
     if (this.film && !this.showingPoster) this.renderAt(this.lastT, this.lastMotionT);
   }
 
   setScale(scale: number) {
     const safe = Number.isFinite(scale) && scale > 0 ? scale : 1;
     this.setTf(this.root, `scale(${safe.toFixed(6)})`);
+    this.viewScale = safe;
+    this.stage?.setViewScale(safe);
   }
 
   currentFilm(): FilmModule | null {
@@ -613,6 +687,25 @@ export class TrilogyEngine {
       } else {
         this.setOp(this.exportSubEl, 0);
       }
+    }
+
+    if (this.stage) {
+      this.stage.renderAt(t, motionT);
+      const activeMeta = this.sceneAt(t);
+      for (let i = 0; i < this.built.length; i++) {
+        const b = this.built[i];
+        const isCurrent = activeMeta ? b.meta.id === activeMeta.id : i === 0;
+        if (isCurrent && !b.visible) {
+          b.layer.classList.add('is-active');
+          this.setOp(b.layer, 1);
+          b.visible = true;
+        } else if (!isCurrent && b.visible) {
+          b.layer.classList.remove('is-active');
+          this.setOp(b.layer, 0);
+          b.visible = false;
+        }
+      }
+      return;
     }
 
     const XF = film.xfade;

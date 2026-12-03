@@ -1,7 +1,7 @@
+import { announcementFilm } from './films/announcement';
 import { architectureFilm } from './films/architecture';
 import { overviewFilm } from './films/overview';
-import { teaserFilm } from './films/teaser';
-import type { FilmId, FilmModule } from './types';
+import type { ExportFilmId, FilmId, FilmModule } from './types';
 
 export interface FilmCatalogEntry {
   id: FilmId;
@@ -15,40 +15,35 @@ export interface FilmCatalogEntry {
 }
 
 export const FILMS: Record<FilmId, FilmCatalogEntry> = {
-  teaser: {
-    id: 'teaser',
-    title: 'First sight',
-    duration: '1:31',
-    durationSpoken: '1 minute 31 seconds',
-    playLabel: 'Play first sight',
-    audioSrc: '/audio/silo-teaser.m4a',
-    nextId: 'overview',
-    nextLabel: 'Watch product overview (2:52)',
-  },
   overview: {
     id: 'overview',
     title: 'Product overview',
-    duration: '2:52',
-    durationSpoken: '2 minutes 52 seconds',
+    duration: '2:41',
+    durationSpoken: '2 minutes 41 seconds',
     playLabel: 'Play product overview',
     audioSrc: '/audio/silo-overview.m4a',
     nextId: 'architecture',
-    nextLabel: 'Watch technical overview (3:47)',
+    nextLabel: 'Watch technical overview (4:21)',
   },
   architecture: {
     id: 'architecture',
     title: 'Technical overview',
-    duration: '3:47',
-    durationSpoken: '3 minutes 47 seconds',
+    duration: '4:21',
+    durationSpoken: '4 minutes 21 seconds',
     playLabel: 'Play technical overview',
     audioSrc: '/audio/silo-architecture.m4a',
   },
 };
 
-export const FILM_ORDER: readonly FilmId[] = ['teaser', 'overview', 'architecture'];
+export const FILM_ORDER: readonly FilmId[] = ['overview', 'architecture'];
 
 export const FILM_MODULES: Record<FilmId, FilmModule> = {
-  teaser: teaserFilm,
   overview: overviewFilm,
   architecture: architectureFilm,
+};
+
+export const EXPORT_FILM_MODULES: Record<ExportFilmId, FilmModule> = {
+  overview: overviewFilm,
+  architecture: architectureFilm,
+  announcement: announcementFilm,
 };

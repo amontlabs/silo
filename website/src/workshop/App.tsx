@@ -378,9 +378,9 @@ export function App({ data, loadNotes = noNotes, accountSlot }: AppProps) {
       <div className="ws-bottom">
         <div className="ws-video-links">
           <span>Watch:</span>
-          <a href="/?watch=overview">Product overview (2:52) ↗</a>
+          <a href="/?watch=overview">Product overview (2:41) ↗</a>
           <span>·</span>
-          <a href="/?watch=architecture">Technical overview (3:47) ↗</a>
+          <a href="/?watch=architecture">Technical overview (4:21) ↗</a>
         </div>
         <a href={`${repoUrl}/tree/main/plan`} target="_blank" rel="noopener noreferrer">
           Full plan &amp; vocabulary on GitHub ↗
