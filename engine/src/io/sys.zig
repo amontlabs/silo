@@ -495,6 +495,50 @@ pub fn writeFileAtomic(dir: [:0]const u8, name: []const u8, bytes: []const u8) (
     return real.writeFileAtomic(dir, name, bytes);
 }
 
+/// What `writeFileNew` did: wrote the file, or found one there and left it.
+pub const Created = enum { written, kept };
+
+/// Writes a whole file at `dir/name` only when none is there, in one step that never replaces
+/// one: a new file beside it, under a random name made with `O_EXCL`, flushed, then linked to
+/// `name`, which fails when `name` exists, then the new name removed and the directory flushed. A
+/// file another writer put there first, even after any check of the caller, is `kept`.
+pub fn writeFileNew(dir: [:0]const u8, name: []const u8, bytes: []const u8) (WriteError || error{NameTooLong})!Created {
+    var name_buf: [96]u8 = undefined;
+    var tmp_buf: PathBuf = undefined;
+    var dst_buf: PathBuf = undefined;
+    const tmp_name = uniqueName(&name_buf, new_file_prefix) catch |err| switch (err) {
+        error.EntropyFailed => return error.WriteFailed,
+        error.NameTooLong => return error.NameTooLong,
+    };
+    const tmp = try pathZ(&tmp_buf, "{s}/{s}", .{ dir, tmp_name });
+    const dst = try pathZ(&dst_buf, "{s}/{s}", .{ dir, name });
+    const fd = open(tmp, .create_exclusive) catch |err| switch (err) {
+        error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+        error.NameTooLong => return error.NameTooLong,
+    };
+    // A failure before the new name is removed below removes it here. `unlink` takes a name
+    // already gone, so a failure after it changes nothing.
+    errdefer unlink(tmp) catch |err| switch (err) {
+        // The call already failed and says so. A new file left beside the target is never read:
+        // readers open only `name`.
+        error.WriteFailed => {},
+    };
+    {
+        defer close(fd);
+        try writeAll(fd, bytes);
+        try flush(fd);
+    }
+    const made: Created = if (c.link(tmp.ptr, dst.ptr) == 0) .written else switch (errnoOf(@as(c_int, -1))) {
+        .EXIST => .kept,
+        else => return error.WriteFailed,
+    };
+    // The new name goes before the directory is flushed, so no crash leaves it on the disk:
+    // `name` is the file's only name, or the file is gone.
+    try unlink(tmp);
+    try flushDir(dir);
+    return made;
+}
+
 /// How `renameOrSwap` put a file in place.
 pub const Placed = enum { renamed, swapped };
 
@@ -1457,4 +1501,28 @@ test "a descriptor that cannot be set not to wait is a failure, never left as it
     close(fds[0]);
     // Closed: neither read nor set.
     try std.testing.expectError(error.NonBlockingFailed, setNonBlocking(fds[0]));
+}
+
+test "a file written only when none is there never replaces one, and leaves no new file beside it" {
+    var dir_buf: PathBuf = undefined;
+    var bytes: [8]u8 = undefined;
+    try randomBytes(&bytes);
+    const dir = try pathZ(&dir_buf, "/tmp/silo-sys-{x}", .{std.mem.readInt(u64, &bytes, .little)});
+    try mkdirPrivate(dir);
+    defer _ = c.rmdir(dir.ptr);
+    var f_buf: PathBuf = undefined;
+    const f = try pathZ(&f_buf, "{s}/pin", .{dir});
+    defer unlink(f) catch |err| switch (err) {
+        error.WriteFailed => @panic("the test file cannot be removed"),
+    };
+    try std.testing.expectEqual(Created.written, try writeFileNew(dir, "pin", "first"));
+    try std.testing.expectEqual(@as(u32, 0o600), (try stat(f)).mode & 0o777);
+    // No check of the caller first: the second write finds the first and leaves it.
+    try std.testing.expectEqual(Created.kept, try writeFileNew(dir, "pin", "second"));
+    const back = try readFileAlloc(std.testing.allocator, f, 100);
+    defer std.testing.allocator.free(back);
+    try std.testing.expectEqualStrings("first", back);
+    const names = try listDir(std.testing.allocator, dir);
+    defer freeNames(std.testing.allocator, names);
+    try std.testing.expectEqual(@as(usize, 1), names.len);
 }

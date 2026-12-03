@@ -164,9 +164,42 @@ pub fn MatcherOf(comptime planted: Planted) type {
         /// The computer stopped for good: what is still open gets no opinion.
         finished: bool = false,
 
-        /// Sets up a matcher in place, with the boot's count open.
+        /// Sets up a matcher in place, with the boot's count open. Field by field: the matcher
+        /// takes megabytes, and a literal of the whole would be built on the stack first in a
+        /// debug build. The tables keep their bytes undefined; their lengths say what is held.
         pub fn init(self: *Self, root_dev: u32, partition_offset: u64) Error!void {
-            self.* = .{ .root_dev = root_dev, .partition_offset = partition_offset };
+            // A field added to any of these is set here too, or this stops compiling.
+            comptime std.debug.assert(@typeInfo(Self).@"struct".field_names.len == 20);
+            comptime std.debug.assert(@typeInfo(Counts).@"struct".field_names.len == 8);
+            comptime std.debug.assert(@typeInfo(Procs).@"struct".field_names.len == 9);
+            comptime std.debug.assert(@typeInfo(Names).@"struct".field_names.len == 4);
+            comptime std.debug.assert(@typeInfo(Opinions).@"struct".field_names.len == 3);
+            self.root_dev = root_dev;
+            self.partition_offset = partition_offset;
+            self.counts.len = 0;
+            self.counts.gap_len = 0;
+            self.counts.disk_gap_len = 0;
+            self.counts.moment_len = 0;
+            self.procs.fork_len = 0;
+            self.procs.root_len = 0;
+            self.procs.launch_len = 0;
+            self.procs.touch_len = 0;
+            self.procs.forged = 0;
+            self.names.known_len = 0;
+            self.names.step_len = 0;
+            self.report_len = 0;
+            self.fact_len = 0;
+            self.commit_len = 0;
+            self.mark_len = 0;
+            @memset(&self.opinions.facts, null);
+            @memset(&self.opinions.reports, null);
+            self.opinions.decided_facts = 0;
+            @memset(&self.raw_only, false);
+            @memset(&self.accounted, false);
+            self.open_reports = 0;
+            self.unsettled = false;
+            self.current = 0;
+            self.finished = false;
             self.current = try self.counts.open(null, 0, 0);
         }
 

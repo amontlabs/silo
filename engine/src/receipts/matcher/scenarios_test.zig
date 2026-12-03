@@ -755,7 +755,7 @@ test "tables near their limits decide in one pass" {
     var w = try W.init();
     defer w.deinit();
     var tid: types.Tid = 100;
-    while (w.m.report_len + 2 < types.limits.reports and w.m.fact_len + 1 < types.limits.facts) : (tid += 1) {
+    while (w.m.report_len + 2 < types.limits.reports and w.m.fact_len + 1 < types.limits.facts and w.m.commit_len + 1 < types.limits.commits) : (tid += 1) {
         const key: FileKey = .{ .dev = root_dev, .ino = tid, .gen = 1 };
         try w.rep(100, write(key, tid));
         try w.rep(100, .{ .exit = {} });

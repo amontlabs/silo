@@ -50,6 +50,17 @@ pub const incompat_inline = 0x8000;
 pub const compat_has_journal = 0x4;
 pub const compat_sparse_super2 = 0x200;
 pub const compat_fast_commit = 0x400;
+/// The orphan file: an inode whose blocks list the orphans, beside or in place of the superblock's
+/// list.
+pub const compat_orphan_file = 0x1000;
+/// The orphan file may hold entries; the kernel sets it while mounted read-write.
+pub const ro_orphan_present = 0x10000;
+/// The magic at byte `orphan_block_magic_at` of each block of the orphan file.
+pub const orphan_block_magic = 0x0b10ca04;
+/// The inode numbers in one block of the orphan file: all of it but its 8-byte tail, the magic
+/// and the block's checksum.
+pub const orphan_block_slots = (block_size - 8) / 4;
+pub const orphan_block_magic_at = orphan_block_slots * 4;
 pub const ro_sparse_super = 0x1;
 pub const incompat_flex_bg = 0x200;
 pub const incompat_csum_seed = 0x2000;
@@ -57,10 +68,11 @@ pub const incompat_csum_seed = 0x2000;
 /// The incompatible features the reader follows; any other bit could move what it reads.
 pub const incompat_read: u32 = incompat_filetype | incompat_recover | incompat_extents | incompat_64bit | incompat_flex_bg | incompat_csum_seed;
 /// The read-only features it follows: sparse_super, large_file, huge_file, gdt_csum, dir_nlink,
-/// extra_isize, metadata_csum. bigalloc (0x200) counts extents in clusters and is refused, as is
-/// orphan_present (0x10000): the orphan file's entries are not read, and a fork's scrub must
-/// reach every orphan. Any bit not named here is refused.
-pub const ro_read: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400;
+/// extra_isize, metadata_csum, and orphan_present on a filesystem with an orphan file, whose
+/// entries the scrub reads. bigalloc (0x200) counts extents in clusters and is refused, as is
+/// orphan_present without an orphan file: a fork's scrub must reach every orphan. Any bit not
+/// named here is refused.
+pub const ro_read: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400 | ro_orphan_present;
 
 /// Group flags.
 pub const bg_inode_uninit = 0x1;
@@ -89,7 +101,13 @@ pub const Geo = struct {
     desc_size: u32,
     first_data: u64,
     journal_ino: u32,
+    feature_compat: u32,
     feature_incompat: u32,
+    feature_ro: u32,
+    /// The orphan file's inode, from `s_orphan_file_inum`, or 0 when there is none.
+    orphan_ino: u32,
+    /// The orphan file may hold entries.
+    orphan_present: bool,
     gdt_blocks: u64,
     reserved_gdt: u64,
     sparse_super: bool,
@@ -112,6 +130,7 @@ pub const Geo = struct {
         if (incompat & ~incompat_read != 0) return error.Feature;
         if (ro & ~ro_read != 0) return error.Feature;
         if (compat & (compat_fast_commit | compat_sparse_super2) != 0) return error.Feature;
+        if (ro & ro_orphan_present != 0 and compat & compat_orphan_file == 0) return error.Feature;
         const is64 = incompat & incompat_64bit != 0;
         const blocks_count = @as(u64, le32(sb, 4)) | if (is64) @as(u64, le32(sb, 0x150)) << 32 else 0;
         const ipg = le32(sb, 40);
@@ -131,6 +150,8 @@ pub const Geo = struct {
         if (@as(u64, inodes_count) != @as(u64, ipg) * ngroups) return error.Superblock;
         const gdt_blocks = std.math.divCeil(u64, ngroups64 * desc_size, block_size) catch return error.Superblock;
         const itable_blocks = std.math.divCeil(u64, @as(u64, ipg) * inode_size, block_size) catch return error.Superblock;
+        const orphan_ino: u32 = if (compat & compat_orphan_file != 0) le32(sb, 0x280) else 0;
+        if (compat & compat_orphan_file != 0 and (orphan_ino == 0 or orphan_ino > inodes_count)) return error.Superblock;
         var geo: Geo = .{
             .blocks_count = blocks_count,
             .inodes_count = inodes_count,
@@ -141,7 +162,11 @@ pub const Geo = struct {
             .desc_size = desc_size,
             .first_data = first_data,
             .journal_ino = if (compat & compat_has_journal != 0) le32(sb, 0xE0) else 0,
+            .feature_compat = compat,
             .feature_incompat = incompat,
+            .feature_ro = ro,
+            .orphan_ino = orphan_ino,
+            .orphan_present = ro & ro_orphan_present != 0,
             .gdt_blocks = gdt_blocks,
             .reserved_gdt = le16(sb, 0xCE),
             .sparse_super = ro & ro_sparse_super != 0,
@@ -432,7 +457,7 @@ test "a filesystem with a feature the reader does not follow is refused" {
     var r: R = .{ .img = img };
     const reader: Reader = .{ .ctx = &r, .read = R.read };
     // bigalloc counts blocks in clusters; an unknown incompat bit could change any layout.
-    for ([_]struct { at: usize, bit: u32 }{ .{ .at = 0x64, .bit = 0x200 }, .{ .at = 0x64, .bit = 0x1000 }, .{ .at = 0x60, .bit = 0x10000 }, .{ .at = 0x60, .bit = 0x1 } }) |c| {
+    for ([_]struct { at: usize, bit: u32 }{ .{ .at = 0x64, .bit = 0x200 }, .{ .at = 0x64, .bit = 0x1000 }, .{ .at = 0x64, .bit = 0x10000 }, .{ .at = 0x60, .bit = 0x10000 }, .{ .at = 0x60, .bit = 0x1 } }) |c| {
         try image.format(img, true);
         const sb = img[1024..2048];
         std.mem.writeInt(u32, sb[c.at..][0..4], le32(sb, c.at) | c.bit, .little);
@@ -446,4 +471,15 @@ test "a filesystem with a feature the reader does not follow is refused" {
     std.mem.writeInt(u32, sb[0x5C..0x60], le32(sb, 0x5C) | 0x38, .little);
     var geo = try Geo.parse(gpa, sb, reader);
     geo.deinit(gpa);
+    // An orphan file, as Ubuntu 26.04's mke2fs makes it, with entries while mounted: read.
+    std.mem.writeInt(u32, sb[0x5C..0x60], le32(sb, 0x5C) | compat_orphan_file, .little);
+    std.mem.writeInt(u32, sb[0x64..0x68], le32(sb, 0x64) | ro_orphan_present, .little);
+    std.mem.writeInt(u32, sb[0x280..0x284], 12, .little);
+    var with = try Geo.parse(gpa, sb, reader);
+    defer with.deinit(gpa);
+    try testing.expect(with.orphan_present);
+    try testing.expectEqual(@as(u32, 12), with.orphan_ino);
+    // An orphan file that names no inode is refused.
+    std.mem.writeInt(u32, sb[0x280..0x284], 0, .little);
+    try testing.expectError(error.Superblock, Geo.parse(gpa, sb, reader));
 }

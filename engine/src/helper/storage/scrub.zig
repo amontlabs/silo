@@ -60,6 +60,13 @@ const DiskReader = struct {
     }
 };
 
+/// The prefixes of the login tokens a fork's disk is scrubbed of (`KScrub`): the tokens of the
+/// programs agents sign in with, which a fork must not carry from its source. A fork of a stopped
+/// computer and one of a running computer are scrubbed of the same.
+pub const login_token_prefixes = [_][]const u8{
+    "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "sk-ant-", "xoxb-", "xoxp-", "ya29.",
+};
+
 pub fn scrub(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, tokens: []const []const u8) Error!void {
     for (tokens) |t| if (t.len == 0 or t.len > prefix_max) return error.Journal;
     const size = try s.size(h);
@@ -295,7 +302,8 @@ fn punchFree(s: StorageIo, h: io_mod.Handle, geo: *const ext4.Geo) Error!void {
 /// The pass over the whole disk in its own order: what the file-order pass cannot reach, free
 /// blocks before their punch, metadata, and blocks no file names.
 fn overwriteTokens(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, size: u64, tokens: []const []const u8) Error!void {
-    const chunk = 16 * block_size;
+    // 1 MiB a read: the bytes read twice for what runs past a chunk are 1.5% of the disk.
+    const chunk = 256 * block_size;
     const buf = try gpa.alloc(u8, chunk + pem_max);
     defer gpa.free(buf);
     var dirty: [(chunk + pem_max) / block_size]bool = undefined;
@@ -306,9 +314,29 @@ fn overwriteTokens(gpa: std.mem.Allocator, s: StorageIo, h: io_mod.Handle, size:
         @memset(&dirty, false);
         const final = at + got >= size;
         // A token or key is found where it starts: in this chunk, read whole with what follows.
-        if (try files.scrubWindow(buf[0..got], @min(got, chunk), tokens, &dirty, &carry, final)) try s.pwrite(h, buf[0..got], at);
+        if (try files.scrubWindow(buf[0..got], @min(got, chunk), tokens, &dirty, &carry, final)) try writeDirty(s, h, buf[0..got], at, &dirty);
         // A key that runs on goes on in the next window, `chunk` bytes later.
         if (carry.active) carry.at -= chunk;
+    }
+}
+
+/// Writes back the blocks of `buf`, read at `at`, that `dirty` marks, each run of them in one
+/// write: a block left as it was is not written, and stays shared with the disk it was cloned
+/// from.
+fn writeDirty(s: StorageIo, h: io_mod.Handle, buf: []const u8, at: u64, dirty: []const bool) Error!void {
+    var b: usize = 0;
+    while (b < dirty.len) {
+        if (!dirty[b]) {
+            b += 1;
+            continue;
+        }
+        var e = b;
+        while (e < dirty.len and dirty[e]) e += 1;
+        const lo = b * block_size;
+        if (lo >= buf.len) return;
+        const hi = @min(buf.len, e * block_size);
+        try s.pwrite(h, buf[lo..hi], at + lo);
+        b = e;
     }
 }
 
@@ -505,13 +533,146 @@ test "an orphan list that loops or names no inode fails the scrub" {
     }
 }
 
-test "a filesystem with an orphan file the scrub does not read is refused" {
+test "orphan_present on a filesystem with no orphan file is refused" {
     var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
     defer sim.deinit();
     const d = try testImage();
     defer testing.allocator.free(d);
-    std.mem.writeInt(u32, d[1024 + 0x64 ..][0..4], ext4.le32(d[1024..2048], 0x64) | 0x10000, .little);
+    std.mem.writeInt(u32, d[1024 + 0x64 ..][0..4], ext4.le32(d[1024..2048], 0x64) | ext4.ro_orphan_present, .little);
     try testing.expectError(error.Feature, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+}
+
+/// The orphan file's inode and its one block, as mke2fs places them: inode 12 of generation 5.
+const orphan_ino = 12;
+const orphan_gen = 5;
+const orphan_block = 57;
+
+/// A disk with an orphan file whose entries are `slots`, its block's magic `magic`, and, when
+/// `csum`, metadata checksums with the block's own, which is broken when `bad_sum`. Inode 27, a
+/// login file renamed over while a program held it open, is on the orphan file alone.
+fn orphanFileDisk(d: []u8, slots: []const u32, magic: u32, csum: bool, bad_sum: bool) void {
+    orphanFileDiskWith(d, slots, magic, csum, bad_sum, true);
+}
+
+/// As `orphanFileDisk`, with orphan_present set when `present`.
+fn orphanFileDiskWith(d: []u8, slots: []const u32, magic: u32, csum: bool, bad_sum: bool, present: bool) void {
+    const sb = d[1024..2048];
+    std.mem.writeInt(u32, sb[0x5C..0x60], ext4.le32(sb, 0x5C) | ext4.compat_orphan_file, .little);
+    if (present) std.mem.writeInt(u32, sb[0x64..0x68], ext4.le32(sb, 0x64) | ext4.ro_orphan_present, .little);
+    std.mem.writeInt(u32, sb[0x280..0x284], orphan_ino, .little);
+    image.writeInode(d, orphan_ino, 0x8180, block_size, 1, orphan_block, 1, orphan_gen);
+    image.setInodeUsed(d, orphan_ino, true);
+    image.setBlockUsed(d, orphan_block, true);
+    image.writeInode(d, 27, 0x8180, 20, 0, 56, 1, 1);
+    image.setInodeUsed(d, 27, true);
+    image.setBlockUsed(d, 56, true);
+    @memcpy(d[56 * block_size ..][0..20], "{\"r\":\"orphansecret\"}");
+    const ob = d[orphan_block * block_size ..][0..block_size];
+    @memset(ob, 0);
+    for (slots, 0..) |ino, i| std.mem.writeInt(u32, ob[i * 4 ..][0..4], ino, .little);
+    std.mem.writeInt(u32, ob[ext4.orphan_block_magic_at..][0..4], magic, .little);
+    if (csum) {
+        image.sealChecksums(d);
+        meta_csum.sealOrphanBlock(meta_csum.seed(sb), orphan_ino, orphan_gen, orphan_block, ob);
+        if (bad_sum) ob[block_size - 1] ^= 1;
+        meta_csum.sealSuper(sb);
+    }
+}
+
+test "the scrub empties the blocks of files on the orphan file alone, and its checksums hold" {
+    for ([_]bool{ false, true }) |csum| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        // Slot 3 names 30, a free inode: the orphan file is written outside the journal and can
+        // still name a file whose deletion the journal replayed.
+        orphanFileDisk(d, &.{ 0, 0, 27, 30 }, ext4.orphan_block_magic, csum, false);
+        const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+        try testing.expect(std.mem.indexOf(u8, out, "orphansecret") == null);
+        try testing.expect(!image.blockUsed(out, 56) or std.mem.allEqual(u8, out[56 * block_size ..][0..block_size], 0));
+        // The orphan file is left for the fork's kernel, as it was.
+        try testing.expectEqualSlices(u8, d[orphan_block * block_size ..][0..block_size], out[orphan_block * block_size ..][0..block_size]);
+        if (csum) {
+            const sb = out[1024..2048];
+            try testing.expect(meta_csum.superOk(sb));
+            try testing.expect(meta_csum.orphanBlockOk(meta_csum.seed(sb), orphan_ino, orphan_gen, orphan_block, out[orphan_block * block_size ..][0..block_size]));
+        }
+    }
+}
+
+test "an orphan file with a wrong magic, a wrong checksum or an inode past the filesystem fails the scrub" {
+    const Case = struct { slots: []const u32, magic: u32, csum: bool, bad_sum: bool, err: anyerror };
+    const cases = [_]Case{
+        .{ .slots = &.{27}, .magic = 0x0b10ca05, .csum = false, .bad_sum = false, .err = error.Orphans },
+        .{ .slots = &.{27}, .magic = ext4.orphan_block_magic, .csum = true, .bad_sum = true, .err = error.Checksum },
+        .{ .slots = &.{ 27, 9999 }, .magic = ext4.orphan_block_magic, .csum = false, .bad_sum = false, .err = error.Orphans },
+    };
+    for (cases) |c| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        orphanFileDisk(d, c.slots, c.magic, c.csum, c.bad_sum);
+        try testing.expectError(c.err, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+    }
+}
+
+test "an orphan file that is empty, has a hole, no link, or whose size is not its blocks fails the scrub" {
+    const Shape = enum { empty, part_block, hole, short_map, past_size, no_link };
+    for (std.enums.values(Shape)) |shape| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        orphanFileDisk(d, &.{27}, ext4.orphan_block_magic, false, false);
+        image.setBlockUsed(d, orphan_block + 1, true);
+        switch (shape) {
+            .empty => image.writeInode(d, orphan_ino, 0x8180, 0, 1, 0, 0, orphan_gen),
+            .part_block => image.writeInode(d, orphan_ino, 0x8180, block_size - 8, 1, orphan_block, 1, orphan_gen),
+            // Its one block mapped at logical block 1: block 0 is a hole.
+            .hole => {
+                image.writeInode(d, orphan_ino, 0x8180, 2 * block_size, 1, orphan_block, 1, orphan_gen);
+                std.mem.writeInt(u32, inodeBytes(d, orphan_ino)[40 + 12 ..][0..4], 1, .little);
+            },
+            .short_map => image.writeInode(d, orphan_ino, 0x8180, 2 * block_size, 1, orphan_block, 1, orphan_gen),
+            // mke2fs gives the orphan file one link; one with none is a deleted file.
+            .no_link => image.writeInode(d, orphan_ino, 0x8180, block_size, 0, orphan_block, 1, orphan_gen),
+            .past_size => {
+                @memcpy(d[(orphan_block + 1) * block_size ..][0..block_size], d[orphan_block * block_size ..][0..block_size]);
+                image.writeInode(d, orphan_ino, 0x8180, block_size, 1, orphan_block, 2, orphan_gen);
+            },
+        }
+        if (scrubbed(&sim, d, &.{"SILOTOKEN-"})) |_| {
+            std.debug.print("shape {t}\n", .{shape});
+            return error.TestUnexpectedResult;
+        } else |err| try testing.expectEqual(error.Orphans, err);
+    }
+}
+
+test "an orphan file is checked even with no orphan in it, and a forged one fails the scrub" {
+    // A sound orphan file with orphan_present clear: read, and the scrub goes on.
+    {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        orphanFileDiskWith(d, &.{}, ext4.orphan_block_magic, true, false, false);
+        _ = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    }
+    // The inode the superblock names, a file of anything else: its blocks have no magic, or
+    // its checksums fail. Never passed over as an orphan file.
+    for ([_]struct { magic: u32, bad_sum: bool, err: anyerror }{
+        .{ .magic = 0, .bad_sum = false, .err = error.Orphans },
+        .{ .magic = ext4.orphan_block_magic, .bad_sum = true, .err = error.Checksum },
+    }) |c| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        orphanFileDiskWith(d, &.{}, c.magic, true, c.bad_sum, false);
+        try testing.expectError(c.err, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+    }
 }
 
 /// A file of two blocks, 53 and 55, with block 54 between them another file's.
@@ -780,5 +941,233 @@ test "a key's end line across the edge of a window is read whole, and the text a
             std.debug.print("text after the key lost with its end line {d} bytes before the edge\n", .{k});
             return error.TestUnexpectedResult;
         }
+    }
+}
+
+/// Makes file `ino` a regular file mapped by ext2's block map, not extents, as mke2fs makes the
+/// resize inode: `direct` its first twelve blocks (0 a hole), then single, double and triple
+/// indirect blocks.
+fn blockMapFile(d: []u8, ino: u32, size: u64, direct: []const u32, ind: u32, dind: u32, tind: u32) void {
+    image.writeInode(d, ino, 0x8180, size, 1, 0, 0, 1);
+    const b = inodeBytes(d, ino);
+    std.mem.writeInt(u32, b[32..36], 0, .little);
+    @memset(b[40..100], 0);
+    for (direct, 0..) |p, i| std.mem.writeInt(u32, b[40 + 4 * i ..][0..4], p, .little);
+    std.mem.writeInt(u32, b[40 + 48 ..][0..4], ind, .little);
+    std.mem.writeInt(u32, b[40 + 52 ..][0..4], dind, .little);
+    std.mem.writeInt(u32, b[40 + 56 ..][0..4], tind, .little);
+    image.setInodeUsed(d, ino, true);
+}
+
+/// Writes pointer `i` of the index block `b`.
+fn pointTo(d: []u8, b: u64, i: usize, to: u32) void {
+    std.mem.writeInt(u32, d[b * block_size + 4 * i ..][0..4], to, .little);
+}
+
+test "a file mapped by indirect blocks, as the resize inode, is read in its own order and left as it is" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    // Inode 7: one double indirect block (40), one indirect block (41), three leaves out of order.
+    blockMapFile(d, 7, 4299210752, &.{}, 0, 40, 0);
+    pointTo(d, 40, 0, 41);
+    for ([_]u32{ 44, 42, 43 }, 0..) |leaf, i| pointTo(d, 41, i, leaf);
+    for (40..45) |b| image.setBlockUsed(d, b, true);
+    for (42..45) |b| @memset(d[b * block_size ..][0..block_size], @intCast(b));
+    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    try testing.expectEqualSlices(u8, d[40 * block_size .. 45 * block_size], out[40 * block_size .. 45 * block_size]);
+}
+
+test "a token split between a direct block and the first indirect one is overwritten" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    // Logical block 11 at 45, logical block 12 through the indirect block 46 at 47.
+    var direct: [12]u32 = @splat(0);
+    direct[11] = 45;
+    blockMapFile(d, 26, 13 * block_size, &direct, 46, 0, 0);
+    pointTo(d, 46, 0, 47);
+    for (45..48) |b| image.setBlockUsed(d, b, true);
+    try image.addEntry(d, image.root_block, 26, "chat.log", 1);
+    @memset(d[45 * block_size ..][0..block_size], 'x');
+    @memcpy(d[46 * block_size - 7 ..][0..7], "SILOTOK");
+    @memcpy(d[47 * block_size ..][0..15], "EN-v1fragsecret");
+    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    try testing.expect(std.mem.indexOf(u8, out, "fragsecret") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "SILOTOK") == null);
+    // The indirect block keeps its pointer.
+    try testing.expectEqual(@as(u32, 47), ext4.le32(out, 46 * block_size));
+}
+
+test "a hole between two blocks of a block-mapped file ends what reads on" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const d = try testImage();
+    defer testing.allocator.free(d);
+    blockMapFile(d, 26, 3 * block_size, &.{ 45, 0, 47 }, 0, 0, 0);
+    for ([_]u64{ 45, 47 }) |b| image.setBlockUsed(d, b, true);
+    try image.addEntry(d, image.root_block, 26, "chat.log", 1);
+    @memset(d[45 * block_size ..][0..block_size], 'x');
+    @memcpy(d[46 * block_size - 7 ..][0..7], "SILOTOK");
+    @memcpy(d[47 * block_size ..][0..12], "EN-v1keepers");
+    const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+    try testing.expect(std.mem.indexOf(u8, out, "EN-v1keepers") != null);
+}
+
+test "a block-mapped file with a pointer past the disk, or a tree that loops, fails the scrub" {
+    const Case = enum { leaf_past, index_past, loop };
+    for (std.enums.values(Case)) |case| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        switch (case) {
+            .leaf_past => blockMapFile(d, 26, block_size, &.{9999}, 0, 0, 0),
+            .index_past => blockMapFile(d, 26, 13 * block_size, &.{}, 9999, 0, 0),
+            // A double indirect block whose every pointer is itself: read over and over.
+            .loop => {
+                blockMapFile(d, 26, 1 << 40, &.{}, 0, 40, 0);
+                for (0..block_size / 4) |i| pointTo(d, 40, i, 40);
+                image.setBlockUsed(d, 40, true);
+            },
+        }
+        try testing.expectError(error.Extent, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+    }
+}
+
+/// A disk of 112 blocks with file 26 of `bytes` at block 30: `head`, then binary bytes, no `-`
+/// among them, to `len`.
+fn binaryDisk(head: []const u8, len: usize) ![]u8 {
+    const d = try testing.allocator.alloc(u8, 112 * block_size);
+    errdefer testing.allocator.free(d);
+    try image.format(d, true);
+    const bytes = try testing.allocator.alloc(u8, len);
+    defer testing.allocator.free(bytes);
+    for (bytes, 0..) |*b, i| {
+        const v: u8 = @truncate(i *% 37 +% (i >> 9));
+        b.* = if (v == '-') 0 else v;
+    }
+    @memcpy(bytes[0..head.len], head);
+    try bigFile(d, bytes);
+    return d;
+}
+
+test "a private key's markers in a program's bytes, with no key after them, are left as they are" {
+    const heads = [_][]const u8{
+        // libcrypto's .rodata: no end of line after the header, then no end line at all.
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----\x00\x00\x00Cannot decrypt PEM-encoded private key\x00",
+        // sshd's and ssh-keygen's .rodata: the two markers, NUL bytes between.
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n\x00\x00\x00\x00-----END OPENSSH PRIVATE KEY-----\n\x00",
+        "-----BEGIN OPENSSH PRIVATE KEY-------END OPENSSH PRIVATE KEY----\x00",
+        // A .pyc: the header and its end of line, then marshaled bytes and no end line.
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nr\xa6\x00\x00\x00",
+        // Python source: the marker as a literal.
+        "    b\"-----BEGIN OPENSSH PRIVATE KEY-----\",\n",
+    };
+    for (heads) |head| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try binaryDisk(head, 76 * block_size);
+        defer testing.allocator.free(d);
+        const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+        try testing.expectEqualSlices(u8, d[30 * block_size ..][0 .. 76 * block_size], out[30 * block_size ..][0 .. 76 * block_size]);
+    }
+}
+
+test "a private key goes whole with CR LF, a blank line, a header line, or a NUL on a later line" {
+    const keys = [_][]const u8{
+        "-----BEGIN RSA PRIVATE KEY-----\r\nTUlJRXBRSUJBQUtD\r\nZm9vYmFy\r\n-----END RSA PRIVATE KEY-----\r\n",
+        "-----BEGIN PRIVATE KEY-----\n\nTUlJRXBRSUJBQUtD\n-----END PRIVATE KEY-----\n",
+        "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00FF\n\nTUlJRXBRSUJBQUtD\n-----END RSA PRIVATE KEY-----\n",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk+/AAA=\nTUlJ\x00RXBRSUJBQUtD\n-----END OPENSSH PRIVATE KEY-----\n",
+    };
+    for (keys) |key| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        var text: [512]u8 = undefined;
+        const body = try std.fmt.bufPrint(&text, "before {s}after", .{key});
+        try image.makeFile(d, 26, 30, image.root_block, "key.pem", body);
+        const out = try scrubbed(&sim, d, &.{"SILOTOKEN-"});
+        for ([_][]const u8{ "BEGIN", "TUlJ", "PRIVATE KEY", "Proc-Type" }) |gone| {
+            if (std.mem.indexOf(u8, out, gone) != null) {
+                std.debug.print("still there: {s} of {s}\n", .{ gone, key[0..20] });
+                return error.TestUnexpectedResult;
+            }
+        }
+        try testing.expect(std.mem.indexOf(u8, out, "before ") != null);
+        try testing.expect(std.mem.indexOf(u8, out, "after") != null);
+    }
+}
+
+test "the pass over the disk writes back only the blocks it changed" {
+    var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+    defer sim.deinit();
+    const s = sim.storage();
+    const h = try s.create("fork.tmp", true);
+    defer s.close(h);
+    const size = 3 * 1024 * 1024;
+    const bytes = try testing.allocator.alloc(u8, size);
+    defer testing.allocator.free(bytes);
+    @memset(bytes, 'x');
+    // A token across the edge of two blocks, and one in the last block.
+    const at = 1536 * 1024 - 6;
+    @memcpy(bytes[at..][0..21], "ghp_0123456789abcdef ");
+    @memcpy(bytes[size - 30 ..][0..21], "ghp_fedcba9876543210 ");
+    try s.pwrite(h, bytes, 0);
+    try s.fullsync(h);
+    try overwriteTokens(testing.allocator, s, h, size, &.{"ghp_"});
+    var written: usize = 0;
+    for (sim.pending.items) |ch| switch (ch) {
+        .write => |w| {
+            try testing.expect(w.off % block_size == 0 and w.bytes.len % block_size == 0);
+            written += w.bytes.len;
+        },
+        .entry => {},
+    };
+    try testing.expectEqual(@as(usize, 3 * block_size), written);
+    const out = sim.contents("fork.tmp").?;
+    try testing.expect(!holdsToken(out, &.{"ghp_"}));
+    try testing.expectEqual(@as(usize, size - 42), std.mem.count(u8, out, "x"));
+}
+
+test "a block-mapped file whose data names one of its own index blocks fails the scrub, the block untouched" {
+    const Case = enum { direct_names_indirect, leaf_names_double };
+    for (std.enums.values(Case)) |case| {
+        var sim = io_mod.SimStorageIo.init(testing.allocator, 1);
+        defer sim.deinit();
+        const d = try testImage();
+        defer testing.allocator.free(d);
+        const index_block: u64 = switch (case) {
+            // Logical block 0 is the single indirect block itself.
+            .direct_names_indirect => blk: {
+                blockMapFile(d, 26, 13 * block_size, &.{46}, 46, 0, 0);
+                pointTo(d, 46, 0, 47);
+                image.setBlockUsed(d, 47, true);
+                break :blk 46;
+            },
+            // A leaf of the double indirect block's tree is that block.
+            .leaf_names_double => blk: {
+                blockMapFile(d, 26, 1 << 30, &.{}, 0, 40, 0);
+                pointTo(d, 40, 0, 41);
+                pointTo(d, 41, 0, 40);
+                image.setBlockUsed(d, 41, true);
+                break :blk 40;
+            },
+        };
+        image.setBlockUsed(d, index_block, true);
+        @memcpy(d[index_block * block_size + 2048 ..][0..17], "SILOTOKEN-v1inner");
+        try image.addEntry(d, image.root_block, 26, "chat.log", 1);
+        const before = d[index_block * block_size ..][0..block_size].*;
+        try testing.expectError(error.Extent, scrubbed(&sim, d, &.{"SILOTOKEN-"}));
+        const s = sim.storage();
+        const h = try s.open("fork.tmp");
+        defer s.close(h);
+        var after: [block_size]u8 = undefined;
+        try s.preadExact(h, &after, index_block * block_size);
+        try testing.expectEqualSlices(u8, &before, &after);
     }
 }

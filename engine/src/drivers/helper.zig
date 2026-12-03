@@ -117,11 +117,8 @@ const stripes_len = 64;
 const line_max = 16 * 1024;
 const secret_value_max = @typeInfo(@FieldType(api.SecretValue, "bytes")).array.len;
 
-/// The prefixes of login tokens a fork's disk is scrubbed of (`KScrub`): the tokens of the
-/// programs agents sign in with, which a fork must not carry from its source.
-pub const scrub_tokens = [_][]const u8{
-    "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "sk-ant-", "xoxb-", "xoxp-",
-};
+/// The prefixes of login tokens a fork's disk is scrubbed of: the storage's one list.
+pub const scrub_tokens = storage.scrub.login_token_prefixes;
 
 /// A computer's mode and hosts, as the engine holds them with an effect's change in.
 const PolicyCopy = struct {
@@ -759,8 +756,49 @@ pub const HelperDriver = struct {
             },
             error.Damaged => return failed,
         }
+        self.provideSsh(dir, null, id) catch return failed;
         self.refreshSsh(job);
         return .ok;
+    }
+
+    /// Gives the computer in `dir` what its managed SSH entry names: `ssh/id_ed25519`, the key
+    /// `ssh` signs in with, copied from `from` (a source's folder) or else from beside the base
+    /// disk; and, for a computer set up from the base (`from` null), `ssh/known_hosts` pinning
+    /// the host key `prep-base.sh` saved beside it, as `silo-<id>`, the entry's HostKeyAlias. A
+    /// fork pins nothing here: it makes its own host keys at its first boot, and the helper pins
+    /// them at the first SSH connection. A file already there is kept, also one another writer
+    /// puts there between the check and the write, and a file missing beside the base, as on a
+    /// disk made for tests, gives nothing.
+    fn provideSsh(self: *const HelperDriver, dir: [:0]const u8, from: ?[:0]const u8, id: u64) error{Failed}!void {
+        var ssh_buf: sys.PathBuf = undefined;
+        const ssh_dir = sys.pathZ(&ssh_buf, "{s}/ssh", .{dir}) catch return error.Failed;
+        sys.mkdirPrivate(ssh_dir) catch return error.Failed;
+        var have_buf: sys.PathBuf = undefined;
+        if (!exists(sys.pathZ(&have_buf, "{s}/{s}", .{ ssh_dir, ssh_identity }) catch return error.Failed)) {
+            var src_buf: sys.PathBuf = undefined;
+            const key = if (from) |f| blk: {
+                const p = sys.pathZ(&src_buf, "{s}/ssh/{s}", .{ f, ssh_identity }) catch return error.Failed;
+                break :blk try readOptional(self.gpa, p) orelse try self.readBeside(ssh_identity);
+            } else try self.readBeside(ssh_identity);
+            if (key) |k| {
+                defer self.gpa.free(k);
+                _ = sys.writeFileNew(ssh_dir, ssh_identity, k) catch return error.Failed;
+            }
+        }
+        if (from != null) return;
+        if (exists(sys.pathZ(&have_buf, "{s}/known_hosts", .{ssh_dir}) catch return error.Failed)) return;
+        const text = try self.readBeside(base_host_key) orelse return;
+        defer self.gpa.free(text);
+        var line: [ssh_file_max + 64]u8 = undefined;
+        const pinned = knownHostsLine(&line, id, text) orelse return;
+        _ = sys.writeFileNew(ssh_dir, "known_hosts", pinned) catch return error.Failed;
+    }
+
+    /// The file `name` beside the base disk, or null when there is none.
+    fn readBeside(self: *const HelperDriver, name: []const u8) error{Failed}!?[]u8 {
+        const base_dir = std.fs.path.dirname(self.config.base_disk_path) orelse ".";
+        var buf: sys.PathBuf = undefined;
+        return readOptional(self.gpa, sys.pathZ(&buf, "{s}/{s}", .{ base_dir, name }) catch return error.Failed);
     }
 
     fn drop(self: *HelperDriver, client: *control.Client, job: *Job, id: u64) Stopping!Outcome {
@@ -1303,6 +1341,7 @@ pub const HelperDriver = struct {
                 .failed, .gave_up => return made,
             };
         }
+        self.provideSsh(dst, src, fork) catch return failed;
         if (readLease(dst)) |_| {} else |err| switch (err) {
             error.NotFound => {
                 var l: Lease = .{ .computer = fork, .effect = @backingInt(job.row.id) };
@@ -2032,6 +2071,44 @@ fn unleaseSecret(l: *Lease, secret: u64) void {
 fn exists(path: [:0]const u8) bool {
     _ = sys.stat(path) catch return false;
     return true;
+}
+
+/// The key `ssh` signs in to a computer with, in `{computer}/ssh/` and beside the base disk.
+const ssh_identity = "id_ed25519";
+/// The base image's SSH host key, saved beside the base disk by `prep-base.sh`.
+const base_host_key = "ssh_host_ed25519_key.pub";
+/// The longest SSH key file read.
+const ssh_file_max = 16 * 1024;
+
+/// The file at `path`, or null when there is none.
+fn readOptional(gpa: std.mem.Allocator, path: [:0]const u8) error{Failed}!?[]u8 {
+    return sys.readFileAlloc(gpa, path, ssh_file_max) catch |err| switch (err) {
+        error.NotFound => null,
+        else => error.Failed,
+    };
+}
+
+/// An `ssh-ed25519` public key blob: its type and its 32 bytes, each as an SSH string (RFC 8709).
+const ed25519_blob_prefix = "\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20";
+const ed25519_blob_len = ed25519_blob_prefix.len + 32;
+
+/// The line of `known_hosts` that pins the host key `text` (an OpenSSH `.pub`: `ssh-ed25519`,
+/// the key's blob in base64 and maybe a comment, on one line) for `silo-<id>`; null when `text`
+/// is not one such line or its blob is not one `ssh-ed25519` key.
+fn knownHostsLine(out: []u8, id: u64, text: []const u8) ?[]const u8 {
+    const line = if (std.mem.endsWith(u8, text, "\n")) text[0 .. text.len - 1] else text;
+    for (line) |ch| if (ch < 0x20 or ch > 0x7e) return null;
+    var parts = std.mem.splitScalar(u8, line, ' ');
+    const kind = parts.next() orelse return null;
+    const key = parts.next() orelse return null;
+    if (!std.mem.eql(u8, kind, "ssh-ed25519")) return null;
+    const dec = std.base64.standard.Decoder;
+    const n = dec.calcSizeForSlice(key) catch return null;
+    if (n != ed25519_blob_len) return null;
+    var blob: [ed25519_blob_len]u8 = undefined;
+    dec.decode(&blob, key) catch return null;
+    if (!std.mem.eql(u8, blob[0..ed25519_blob_prefix.len], ed25519_blob_prefix)) return null;
+    return std.fmt.bufPrint(out, "silo-{d} ssh-ed25519 {s}\n", .{ id, key }) catch null;
 }
 
 /// The awake time `ms` from now; null when the clock does not read.

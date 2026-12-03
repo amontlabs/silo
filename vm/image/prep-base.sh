@@ -2,6 +2,8 @@
 # Makes OUT/disk.raw, the prepared base disk every computer starts from as an APFS clone: the
 # whole-disk ext4 of fetch-image.sh, grown to SIZE, booted once with Silo's kernel so cloud-init
 # creates the user and grows the filesystem, then set up and stopped in order through the helper.
+# Beside it: OUT/id_ed25519, the key the user signs in with, and OUT/ssh_host_ed25519_key.pub,
+# the guest's host key, which a computer set up from the disk is pinned to.
 #
 #   prep-base.sh IMGDIR OUT
 #
@@ -110,6 +112,14 @@ df -h / | tail -1
 [ $fail -eq 0 ] && echo "layout ok: / on the whole of /dev/vda, writes to it refused"
 exit $fail
 G
+
+# The host key guest-setup.sh made, saved beside the disk: the engine pins it in each computer's
+# known_hosts at setup, for the managed SSH entry's strict check.
+guest 'cat /etc/ssh/ssh_host_ed25519_key.pub' < /dev/null > "$W/host.pub"
+case "$(head -c 12 "$W/host.pub")" in
+  "ssh-ed25519 ") mv "$W/host.pub" "$OUT/ssh_host_ed25519_key.pub" ;;
+  *) echo "the guest's host key is not an ssh-ed25519 key" >&2; exit 1 ;;
+esac
 
 guest 'sudo sync' < /dev/null
 python3 -I -c 'import socket, sys

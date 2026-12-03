@@ -197,8 +197,9 @@ const Batch = struct {
     closed: bool = false,
 };
 
-/// The root disk, as the kernel names it in a raw write: the block devices of the whole disk and
-/// of its partitions (`new_encode_dev`), and its size in bytes, past which no raw write lands.
+/// The root disk, as the kernel names it (`new_encode_dev`): every device number its kernel may
+/// give the disk the root filesystem lies on, and its size in bytes, past which no raw write
+/// lands. A file report on any of them names a file of the filesystem the disk source reads.
 pub const Disk = struct {
     devs: []const u32,
     bytes: u64,
@@ -264,6 +265,13 @@ pub const Bridge = struct {
             if (d == dev) return true;
         }
         return false;
+    }
+
+    /// The file a report names. A file on the root disk is named by the device the disk source
+    /// names its facts by, whichever of the disk's numbers the guest's kernel gave it at boot.
+    fn fileOf(self: *const Bridge, r: *const ring_drain.Record) types.FileKey {
+        const dev = if (self.onRootDisk(r.dev)) self.m.root_dev else r.dev;
+        return .{ .dev = dev, .ino = r.ino, .gen = r.gen };
     }
 
     /// The number the next record gets: the kernel's next number, as a checkpoint's moment and
@@ -396,23 +404,23 @@ pub const Bridge = struct {
             .rename => return self.renamed(r),
             .tmpfile => return .{ .report = .{ .pser = pser, .body = .{ .name = .{
                 .op = .tmpfile,
-                .file = fileOf(r),
+                .file = self.fileOf(r),
                 .tid = r.tid,
                 .entry = .{ .parent = r.aux, .name = .{} },
             } } } },
             .setattr => {
                 const size = r.aux >> 16;
                 return .{ .report = .{ .pser = pser, .body = .{ .setattr = .{
-                    .file = fileOf(r),
+                    .file = self.fileOf(r),
                     .tid = r.tid,
                     .mode = @intCast(r.aux & 0xffff),
                     .size = if (size == size_limit) null else size,
                 } } } };
             },
-            .write => return .{ .report = .{ .pser = pser, .body = .{ .write = .{ .file = fileOf(r), .tid = r.tid } } } },
-            .mmap_write, .mmap_shared => return .{ .report = .{ .pser = pser, .body = .{ .write = .{ .file = fileOf(r), .tid = r.tid, .mapped = true } } } },
+            .write => return .{ .report = .{ .pser = pser, .body = .{ .write = .{ .file = self.fileOf(r), .tid = r.tid } } } },
+            .mmap_write, .mmap_shared => return .{ .report = .{ .pser = pser, .body = .{ .write = .{ .file = self.fileOf(r), .tid = r.tid, .mapped = true } } } },
             .sync => return .{ .report = .{ .pser = pser, .body = .{ .sync = .{
-                .file = fileOf(r),
+                .file = self.fileOf(r),
                 .next_tid = r.aux32,
                 .head = self.seqs.below(@truncate(r.aux)) orelse self.start,
             } } } },
@@ -505,7 +513,7 @@ pub const Bridge = struct {
         };
         return .{ .report = .{ .pser = r.pser, .body = .{ .name = .{
             .op = op,
-            .file = fileOf(r),
+            .file = self.fileOf(r),
             .tid = r.tid,
             .entry = .{ .parent = r.aux, .name = name },
         } } } };
@@ -518,7 +526,7 @@ pub const Bridge = struct {
         };
         return .{ .report = .{ .pser = r.pser, .body = .{ .name = .{
             .op = .rename,
-            .file = fileOf(r),
+            .file = self.fileOf(r),
             .tid = r.tid,
             .entry = .{ .parent = r.aux, .name = parts.new },
             .old = .{ .parent = parts.old_dir, .name = parts.old },
@@ -779,10 +787,6 @@ const af_inet = 2;
 const af_inet6 = 10;
 const sock_stream = 1;
 const sock_dgram = 2;
-
-fn fileOf(r: *const ring_drain.Record) types.FileKey {
-    return .{ .dev = r.dev, .ino = r.ino, .gen = r.gen };
-}
 
 /// An IPv4 address the kernel copied in network order into a 32-bit field, IPv4 mapped.
 pub fn v4Of(raw: u32) u128 {

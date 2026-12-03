@@ -39,6 +39,8 @@ const serve = @import("serve.zig");
 const process = @import("process.zig");
 const net_mod = @import("managed_net.zig");
 const signin_mod = @import("managed_signin.zig");
+const ssh_mod = @import("managed_ssh.zig");
+const ring_map = @import("ring_map.zig");
 const record_mod = @import("managed_record.zig");
 
 const c = std.c;
@@ -58,13 +60,18 @@ pub const Net = net_mod.Net;
 
 /// The report ring's size.
 pub const ring_bytes: usize = 2 * 1024 * 1024;
-/// The guest's root disk as its kernel names it in a raw write (`new_encode_dev`): virtio-blk's
-/// major is given out at boot, 254 or 253, minor 0.
-pub const root_devs = [_]u32{ 254 << 8, 253 << 8 };
+/// The guest's root disk as its kernel names it (`new_encode_dev`): virtio-blk's major is given
+/// out at boot, 253 or 254, minor 0. The first is the device the disk source names its facts by;
+/// the bridge names a file report on either by it. Linux 6.12 on Silo's image gives 253.
+pub const root_devs = [_]u32{ 253 << 8, 254 << 8 };
+/// The slots of each ring one drain reads, and the drains one call makes while each fills it.
+const drain_slots = 1024;
+const drain_batches = 64;
 /// How long a waited pause or resume may take.
 pub const pause_timeout_ms: u32 = 5000;
-/// Login tokens a fork's scrub overwrites, by the prefix each program gives them.
-pub const login_token_prefixes = [_][]const u8{ "sk-ant-oat01-", "sk-ant-ort01-", "ya29." };
+/// Login tokens a fork's scrub overwrites, by the prefix each program gives them: the storage's
+/// one list, which a fork of a stopped computer is scrubbed of too.
+pub const login_token_prefixes = storage.scrub.login_token_prefixes;
 
 pub const Options = struct {
     computer: u64,
@@ -168,6 +175,12 @@ pub const Runner = struct {
     bridge: ring_matcher.Bridge = undefined,
     bridge_ready: bool = false,
     bridge_mutex: sys.Mutex = .{},
+    /// Held while the guest's SSH host key is pinned: one pin at a time, and never `mutex`, so a
+    /// pause or a stop never waits on the guest's SSH.
+    ssh_pin_mutex: sys.Mutex = .{},
+    /// Times the matcher refused to decide or finish, its tables full or a count unknown: the
+    /// facts it held then get no opinion in `opinions.jsonl`.
+    undecided: u64 = 0,
     hook: block_hook.Hook = undefined,
     hook_ready: bool = false,
     block: krun.BlockHook = undefined,
@@ -197,8 +210,12 @@ pub const Runner = struct {
     krun_log: Fd = -1,
     pty: ?process.Pty = null,
     console_log: Fd = -1,
+    /// The report rings and their reader. Once the threads run, read and set under
+    /// `bridge_mutex` only.
     reader: ?ring_drain.Reader = null,
     region: ?ring_drain.Region = null,
+    /// On macOS, the helper's own mapping of the rings, which `region` is in: unmapped at its end.
+    ring_alias: ?ring_map.Alias = null,
 
     // Threads and sockets.
     wake: ?sys.Wake = null,
@@ -334,13 +351,27 @@ pub const Runner = struct {
         defer r.bridge_mutex.unlock();
         if (r.link) |l| l.diskEvent(ev, r.obs);
         r.bridge.onDiskEvent(ev);
+        switch (ev) {
+            // libkrun ends the process when the guest powers off, and nothing of the helper runs
+            // after: a commit or a gap, which the guest's last writes give before it can power
+            // off, drains the rings and gives the facts here, while the guest waits on the write.
+            .commit, .gap => {
+                r.drainRingsLocked();
+                r.bridge.flushFacts();
+            },
+            .fact => {},
+        }
         r.noteOpinions();
     }
 
-    /// Appends the opinions the matcher decided since the last time; under `bridge_mutex`.
+    /// Decides what the matcher can and appends the opinions decided since the last time; under
+    /// `bridge_mutex`. A fact the matcher cannot decide yet waits for a later call.
     fn noteOpinions(r: *Runner) void {
         const o = if (r.opinions) |*x| x else return;
         const m = r.matcher orelse return;
+        _ = m.decide() catch {
+            r.undecided += 1;
+        };
         o.catchUp(m);
     }
 
@@ -414,7 +445,16 @@ pub const Runner = struct {
         const vm = if (r.vm) |*v| v else return error.NoMachine;
         r.handle = try vm.handle(null);
         if (vm.ringSlice()) |region| {
-            r.region = region;
+            if (ring_map.owned) {
+                // The helper's own mapping of the rings, or none: never libkrun's, which goes
+                // when its loop ends while the helper's loops may still read it.
+                if (ring_map.alias(region)) |a| {
+                    r.ring_alias = a;
+                    r.region = a.region;
+                }
+            } else {
+                r.region = region;
+            }
         } else |err| switch (err) {
             // A machine with no ring reports nothing: the matcher hears only the disk.
             error.NoRing, error.Unaligned, error.TooSmall, error.TooLarge => {},
@@ -467,6 +507,14 @@ pub const Runner = struct {
         vm.run() catch |err| switch (err) {
             error.EventLoopExited, error.AlreadyRun => {},
         };
+        // libkrun has unmapped the guest's memory, and the rings in it. The helper's own mapping
+        // stays until its end; with none, nothing reads the rings again.
+        if (!ring_map.owned) {
+            r.bridge_mutex.lock();
+            r.region = null;
+            r.reader = null;
+            r.bridge_mutex.unlock();
+        }
         r.stopping.store(true, .release);
         r.mutex.lock();
         r.phase = .exited;
@@ -507,6 +555,17 @@ pub const Runner = struct {
             if (t.*) |th| th.join();
             t.* = null;
         }
+        // The machine has stopped and the rings' loop with it: what is left in the rings and the
+        // bridge reaches the matcher, the matcher finishes, and what that decides is written,
+        // while the rings' memory, the link and the opinions are all still there.
+        r.lastOpinions();
+        // Nothing reads the rings any more: the helper's own mapping of them goes.
+        r.bridge_mutex.lock();
+        r.region = null;
+        r.reader = null;
+        r.bridge_mutex.unlock();
+        if (r.ring_alias) |a| ring_map.unmap(a);
+        r.ring_alias = null;
         if (r.signals_caught) process.releaseStopSignals();
         if (r.net_started) r.net.stop();
         r.net_started = false;
@@ -524,10 +583,7 @@ pub const Runner = struct {
         // Every source has stopped: each count ends with its final number.
         if (r.link) |l| l.destroy();
         r.link = null;
-        if (r.opinions) |*o| {
-            if (r.matcher) |m| o.catchUp(m);
-            o.close();
-        }
+        if (r.opinions) |*o| o.close();
         r.opinions = null;
         if (r.store) |*s| s.deinit();
         r.store = null;
@@ -615,20 +671,56 @@ pub const Runner = struct {
     fn ringLoop(r: *Runner) void {
         while (!r.stopping.load(.acquire)) {
             r.sleepOrWake(20);
-            if (r.stopping.load(.acquire)) return;
+            if (r.stopping.load(.acquire)) break;
             r.drain();
         }
+        // Once more as the machine stops: the guest's last reports, from the helper's own
+        // mapping of the rings where there is one.
+        r.drain();
+    }
+
+    /// At the end, once nothing writes to the rings or the disk: the rings drained, the bridge's
+    /// facts given, then the matcher finished, so no report still in a ring or fact still held is
+    /// settled without them, and every opinion that leaves written.
+    fn lastOpinions(r: *Runner) void {
+        if (!r.bridge_ready) return;
+        r.bridge_mutex.lock();
+        defer r.bridge_mutex.unlock();
+        // The rings are read from the helper's own mapping on macOS, which stays until the end;
+        // elsewhere only when the machine never ran, as `run` drops them when libkrun's loop ends.
+        r.drainRingsLocked();
+        r.bridge.flushFacts();
+        r.noteOpinions();
+        const m = r.matcher orelse return;
+        m.finish() catch {
+            r.undecided += 1;
+        };
+        r.noteOpinions();
     }
 
     fn drain(r: *Runner) void {
-        const region = r.region orelse return;
         r.bridge_mutex.lock();
         defer r.bridge_mutex.unlock();
-        if (r.reader == null) r.reader = ring_drain.Reader.init(region) catch return;
-        const reader = if (r.reader) |*x| x else return;
-        _ = r.bridge.drainRings(reader, region, 1024);
+        r.drainRingsLocked();
         r.bridge.flushFacts();
         r.noteOpinions();
+    }
+
+    /// Drains the rings while a drain fills its budget, `drain_slots` slots of each ring a
+    /// time and at most `drain_batches` times: a burst is read whole, and a guest that writes
+    /// without end holds `bridge_mutex` no longer than that. Under `bridge_mutex`.
+    fn drainRingsLocked(r: *Runner) void {
+        const region = r.region orelse return;
+        if (r.reader == null) r.reader = ring_drain.Reader.init(region) catch return;
+        const reader = if (r.reader) |*x| x else return;
+        for (0..drain_batches) |_| {
+            const stops = r.bridge.drainRings(reader, region, drain_slots);
+            const more = for (stops) |st| switch (st) {
+                .budget => break true,
+                .empty, .pieces_pending => {},
+            } else false;
+            if (!more) return;
+        }
     }
 
     /// hvc0's bytes, escaped and budgeted, into `console.log`.
@@ -745,6 +837,11 @@ pub const Runner = struct {
         if (port != 22) return null;
         var buf: sys.PathBuf = undefined;
         const path = r.pathIn(&buf, "ssh.sock") catch return null;
+        // A computer with no host key pinned, a fork at its first boot, has the guest's pinned
+        // first, so the managed entry's strict check passes; one pinned is never read again.
+        r.ssh_pin_mutex.lock();
+        ssh_mod.ensureKnownHosts(r.dir(), r.opts.computer, path);
+        r.ssh_pin_mutex.unlock();
         return io.socket.connect(path) catch null;
     }
 
@@ -1080,6 +1177,8 @@ test "a computer's MAC address is locally administered, unicast, and its own" {
 }
 
 test {
+    _ = ring_map;
+    _ = ssh_mod;
     _ = net_mod;
     _ = signin_mod;
     _ = record_mod;
