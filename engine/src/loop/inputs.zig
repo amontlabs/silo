@@ -91,7 +91,7 @@ pub fn refused(state: *const core.State, vault: *const Vault, in: *const input.I
     return false;
 }
 
-fn isFreshRequest(state: *const core.State, in: *const input.Input) bool {
+pub fn isFreshRequest(state: *const core.State, in: *const input.Input) bool {
     const r = switch (in.body) {
         .request => |*req| req,
         .register, .driver, .clock, .observation => return false,
@@ -247,6 +247,22 @@ fn holdsText(comptime T: type) bool {
 /// taken out, or dropped.
 pub const Taken = enum { keep, redacted, drop };
 
+/// Whether `raw` brings text a program inside a computer chose, which is dropped, its text wiped,
+/// while a secret of the state has no value in the vault to take out of it (`VaultGate`): a URL
+/// a program asked to open. Results of effects and the clock carry none, and pass.
+pub fn dropWhileGated(raw: *input.Raw) bool {
+    switch (raw.*) {
+        .observation => |*o| switch (o.*) {
+            .link_requested => |*l| {
+                _ = wipeAndDrop(&l.url);
+                return true;
+            },
+            .port_finished => return false,
+        },
+        .frame, .driver, .clock => return false,
+    }
+}
+
 /// Replaces a secret's value in a URL a program inside asked to open by the secret's placeholder,
 /// before it enters the state, the log or an event: the URL is text the program chose. The
 /// observation is dropped when there is no memory to take the value out, when the URL with its
@@ -342,6 +358,13 @@ fn wipeAndDrop(url: *api.Url) Taken {
 
 pub const RecordError = error{ WriteFailed, OutOfMemory };
 
+/// The secrets an input deleted, each with the value its tombstone holds, valid until the
+/// tombstone is erased: what the runtime writes to the Keychain once the input is durable.
+pub const Buried = struct {
+    items: [core.limits.events_per_input_max]struct { id: api.SecretId, value: []const u8 } = undefined,
+    len: usize = 0,
+};
+
 /// After `core.apply` changed the state and the input's slot is flushed at `wall_ns`: the vault
 /// follows the secrets the input added and deleted, then the input's record lines are written and
 /// made durable. `secret_value` is the value of a `secrets.add`: it goes into the vault before the
@@ -354,6 +377,7 @@ pub fn followAndRecord(
     events: ?core.EventRange,
     secret_value: ?[]const u8,
     wall_ns: i64,
+    buried: *Buried,
 ) RecordError!void {
     const range = events orelse return;
     var seq = range.first;
@@ -368,7 +392,11 @@ pub fn followAndRecord(
                     error.Full, error.TooLong => return error.WriteFailed,
                 };
             },
-            .secret_deleted => |e| vault.remove(e.secret),
+            // The value stays, searched for only, until you say the secret is revoked.
+            .secret_deleted => |e| if (vault.bury(e.secret)) |v| {
+                buried.items[buried.len] = .{ .id = e.secret, .value = v };
+                buried.len += 1;
+            },
             .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state => {},
             .computer_dropped, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked => {},
             .secret_host, .secret_attached, .secret_detached, .link_requested => {},

@@ -15,6 +15,7 @@ const builtin = @import("builtin");
 const c = std.c;
 /// This file, so that the functions of `real` can call the free functions they share names with.
 const file = @This();
+const peer_auth = @import("peer_auth.zig");
 
 pub const Fd = c.fd_t;
 pub const Uid = c.uid_t;
@@ -795,7 +796,18 @@ pub const Sys = struct {
         wallNs: *const fn (ctx: *anyopaque) ClockError!i64,
         awakeNs: *const fn (ctx: *anyopaque) ClockError!u64,
         randomBytes: *const fn (ctx: *anyopaque, buf: []u8) EntropyError!void,
+        /// Fills its last argument with who the peer of a Unix socket is (`peer_auth`). A machine
+        /// that cannot tell leaves it unknown.
+        peerIdentity: *const fn (ctx: *anyopaque, fd: Fd, out: *peer_auth.Identity) void = unknownPeer,
     };
+
+    fn unknownPeer(_: *anyopaque, _: Fd, out: *peer_auth.Identity) void {
+        out.* = .{};
+    }
+
+    pub fn peerIdentity(s: *const Sys, fd: Fd, out: *peer_auth.Identity) void {
+        s.vtable.peerIdentity(s.ctx, fd, out);
+    }
 
     pub fn open(s: *const Sys, path: [:0]const u8, mode: OpenMode) OpenError!Fd {
         return s.vtable.open(s.ctx, path, mode);
@@ -956,6 +968,38 @@ pub const Sys = struct {
         try s.flushDir(dir);
     }
 
+    /// `writeFileAtomic`, its bytes made by `write(ctx, writer)` and written as they are made,
+    /// through a buffer of 64 KiB: a file of any size is never held whole.
+    pub fn writeFileAtomicWith(s: *const Sys, dir: [:0]const u8, name: []const u8, ctx: anytype, comptime write: anytype) !void {
+        var name_buf: [96]u8 = undefined;
+        var tmp_buf: PathBuf = undefined;
+        var dst_buf: PathBuf = undefined;
+        const tmp_name = s.uniqueName(&name_buf, new_file_prefix) catch |err| switch (err) {
+            error.EntropyFailed => return error.WriteFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
+        const tmp = try pathZ(&tmp_buf, "{s}/{s}", .{ dir, tmp_name });
+        const dst = try pathZ(&dst_buf, "{s}/{s}", .{ dir, name });
+        const fd = s.open(tmp, .create_exclusive) catch |err| switch (err) {
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
+        errdefer s.unlink(tmp) catch |err| switch (err) {
+            // The write already failed and says so; a new file left is never read.
+            error.WriteFailed => {},
+        };
+        {
+            defer s.close(fd);
+            var buf: [64 << 10]u8 = undefined;
+            var fw: FdWriter = .{ .sys = s, .fd = fd, .interface = .{ .vtable = &.{ .drain = FdWriter.drain }, .buffer = &buf } };
+            try write(ctx, &fw.interface);
+            try fw.interface.flush();
+            try s.flush(fd);
+        }
+        try s.rename(tmp, dst);
+        try s.flushDir(dir);
+    }
+
     /// Removes from `dir` every new file `writeFileAtomic` wrote there and a stop left before its
     /// rename. Nothing reads one, and it holds a copy of what was to replace its target: the seal
     /// key, the log or a segment. Only the one process that writes in `dir` calls it, before it
@@ -1019,10 +1063,46 @@ const real_vtable: Sys.VTable = .{
     .wallNs = Real.wallNs,
     .awakeNs = Real.awakeNs,
     .randomBytes = Real.randomBytes,
+    .peerIdentity = Real.peerIdentity,
+};
+
+/// A writer to a descriptor of a machine, through a buffer: what `writeFileAtomicWith` writes
+/// through.
+const FdWriter = struct {
+    sys: *const Sys,
+    fd: Fd,
+    interface: std.Io.Writer,
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *FdWriter = @alignCast(@fieldParentPtr("interface", w));
+        try self.put(w.buffer[0..w.end]);
+        w.end = 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |bytes| {
+            try self.put(bytes);
+            n += bytes.len;
+        }
+        const pattern = data[data.len - 1];
+        for (0..splat) |_| {
+            try self.put(pattern);
+            n += pattern.len;
+        }
+        return n;
+    }
+
+    fn put(self: *FdWriter, bytes: []const u8) std.Io.Writer.Error!void {
+        if (bytes.len == 0) return;
+        self.sys.writeAll(self.fd, bytes) catch |err| switch (err) {
+            error.WriteFailed => return error.WriteFailed,
+        };
+    }
 };
 
 /// The free functions of this file, as the table takes them.
 const Real = struct {
+    fn peerIdentity(_: *anyopaque, fd: Fd, out: *peer_auth.Identity) void {
+        peer_auth.identify(fd, out);
+    }
     fn open(_: *anyopaque, path: [:0]const u8, mode: OpenMode) OpenError!Fd {
         return file.open(path, mode);
     }

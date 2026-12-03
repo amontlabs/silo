@@ -64,10 +64,12 @@ const Spec = struct {
 const kinds = [_][]const u8{ "tool_call", "model_call", "file_change", "host_reached", "gap", "computer_note" };
 
 /// Appends `count` lines to the scope at `dir`, numbered from `first` among the lines the test
-/// writes to it: every 17th a checkpoint (every 5th of those restored, not taken; the first
-/// names no parent and the 2nd none at all, as lines written before they named one), every 7th
-/// a report, the others facts of each kind, at times that mostly go on and sometimes go back.
-/// The checkpoints are numbered from `cp_base`. Line `secret_at` holds `secret`.
+/// writes to it: every 17th a checkpoint, every 7th a report, the others facts of each kind, at
+/// times that mostly go on and sometimes go back. The checkpoints are numbered from `cp_base`:
+/// the `j`th is taken with the one before as its parent (the first names no parent and the 2nd
+/// none at all, as lines written before they named one), but every 5th, which is a line that
+/// says the computer went back to the `j-2`th from the `j-1`th; the checkpoint after it is taken
+/// with the `j-2`th as its parent. Line `secret_at` holds `secret`.
 fn writeLines(dir: [:0]const u8, computer: u64, first: u64, count: u64, cp_base: u64, segment_size_max: u64, secret_at: ?u64, secret: []const u8) !void {
     var scope = try recorder.Scope.open(gpa, dir, computer);
     defer scope.close();
@@ -82,16 +84,18 @@ fn writeLines(dir: [:0]const u8, computer: u64, first: u64, count: u64, cp_base:
         else
             try std.fmt.bufPrint(&text_buf, "line {d} of computer {d}: {s}", .{ n, computer, "some words of text from outside, long enough to fill a block" });
         if (n % 17 == 0) {
-            const id = cp_base + n / 17;
-            const parent: Spec.Parent = if (n / 17 == 2) .not_written else if (n / 17 == 1) .none else .{ .id = id - 1 };
+            const j = n / 17;
+            const restore = j % 5 == 0;
+            const id = cp_base + if (restore) j - 2 else j;
+            const parent: Spec.Parent = if (j == 2) .not_written else if (j == 1) .none else if (restore) .{ .id = cp_base + j - 1 } else if (j % 5 == 1) .{ .id = cp_base + j - 3 } else .{ .id = id - 1 };
             var label_buf: [32]u8 = undefined;
             const label: ?[]const u8 = if (n % 3 == 0) null else try std.fmt.bufPrint(&label_buf, "label {d}", .{id});
-            try scope.append(time, .fact, "computer_checkpoint", .{ .outside = "test" }, Spec{ .is = .fact, .kind = "computer_checkpoint", .checkpoint = .{ .id = id, .parent = parent, .taken = n % 85 != 0, .label = label } });
+            try scope.append(time, "computer_checkpoint", .{ .outside_fact = .recorder }, Spec{ .is = .fact, .kind = "computer_checkpoint", .checkpoint = .{ .id = id, .parent = parent, .taken = !restore, .label = label } });
         } else if (n % 7 == 0) {
-            try scope.append(time, .report, "agent_summary", .{ .outside = "probe" }, Spec{ .is = .report, .kind = "agent_summary", .text = text });
+            try scope.append(time, "agent_summary", .{ .inside_report = .probe }, Spec{ .is = .report, .kind = "agent_summary", .text = text });
         } else {
             const kind = kinds[n % kinds.len];
-            try scope.append(time, .fact, kind, .{ .outside = "boundary" }, Spec{ .is = .fact, .kind = kind, .text = text });
+            try scope.append(time, kind, .{ .outside_fact = .boundary }, Spec{ .is = .fact, .kind = kind, .text = text });
         }
         // A commit flushes, which takes long on a Mac: one every 5,000 lines.
         if (n % 5000 == 0) try scope.commit();
@@ -99,15 +103,19 @@ fn writeLines(dir: [:0]const u8, computer: u64, first: u64, count: u64, cp_base:
     try scope.commit();
 }
 
-/// An engine on a directory of the test, stopped and started again as the test needs.
+/// An engine on a directory of the test, stopped and started again as the test needs, with a
+/// Keychain in memory that it keeps the values of secrets in across its restarts.
 const Bench = struct {
     tmp: support.TmpDir,
     mock: drivers.MockDriver = .{},
+    kc: io.keychain.Memory = .init(gpa),
+    kc_iface: io.keychain.Keychain = undefined,
     running: ?*support.Running = null,
     history: u128 = 0,
     reads: ?*client.ReadClient = null,
 
     fn make(self: *Bench, name: []const u8) !void {
+        self.kc_iface = self.kc.keychain();
         self.tmp = try support.TmpDir.make(name);
         errdefer self.tmp.remove();
         try self.start();
@@ -116,7 +124,7 @@ const Bench = struct {
     }
 
     fn start(self: *Bench) !void {
-        self.running = try support.Running.start(gpa, .{ .data = self.tmp.path(), .driver = self.mock.driver(), .clock_interval_ms = 3_600_000 });
+        self.running = try support.Running.start(gpa, .{ .data = self.tmp.path(), .driver = self.mock.driver(), .clock_interval_ms = 3_600_000, .keychain = &self.kc_iface });
         self.reads = try client.ReadClient.open(gpa, self.tmp.path(), .{});
     }
 
@@ -130,6 +138,18 @@ const Bench = struct {
     fn deinit(self: *Bench) void {
         self.stop() catch |err| std.debug.print("stop: {t}\n", .{err});
         self.tmp.remove();
+        self.kc.deinit();
+    }
+
+    /// Adds the secret `token` of `value`, which no line of the record holds yet.
+    fn addSecret(self: *Bench, value: []const u8) !void {
+        const cl = try client.Client.open(gpa, self.tmp.path(), .{});
+        defer cl.close();
+        var hosts: api.SecretHosts = .{};
+        try hosts.append(try api.Host.init("api.github.com"));
+        const added = try cl.call(&.{ .secrets = .{ .add = .{ .name = try api.SecretName.init("token"), .allowed_hosts = hosts, .value = try api.SecretValue.init(value) } } });
+        try testing.expect(added == .accepted);
+        try support.waitIdle(self.tmp.path());
     }
 
     /// The directory of the scope of `computer`, 0 for the engine's.
@@ -304,24 +324,20 @@ test "every page of a record the engine hands out is the page a reading of the w
 // ---------------------------------------------------------------------------------------------
 
 /// The record of `computer` read whole, as the receipts module reads it: its lines and the
-/// checkpoints it shows taken.
+/// checkpoints it shows taken, each with its parent.
 const Whole = struct {
     lines: []receipts.Line,
+    causal: []receipts.Causal,
     taken: []receipts.Mark,
 
     fn read(arena: std.mem.Allocator, dir: [:0]const u8, computer: u64) !Whole {
         var out: std.ArrayList(u8) = .empty;
         _ = try recorder.query(arena, dir, computer, .{}, &out);
         const lines = try receipts.parseLines(arena, out.items);
-        var taken: std.ArrayList(receipts.Mark) = .empty;
-        for (try receipts.marks(arena, lines)) |m| {
-            const v = lines[m.index].object.get("taken") orelse continue;
-            switch (v) {
-                .bool => |t| if (t) try taken.append(arena, m),
-                .null, .integer, .float, .number_string, .string, .array, .object => {},
-            }
-        }
-        return .{ .lines = lines, .taken = try taken.toOwnedSlice(arena) };
+        const causal = try receipts.causalMarks(arena, lines);
+        const taken = try arena.alloc(receipts.Mark, causal.len);
+        for (causal, taken) |c, *t| t.* = c.mark;
+        return .{ .lines = lines, .causal = causal, .taken = taken };
     }
 };
 
@@ -363,7 +379,7 @@ fn expectCheckpointsAndReceipts(b: *Bench, computer: u64) !void {
                     .integer => |n| @intCast(n),
                     .null => null,
                     .bool, .float, .number_string, .string, .array, .object => return error.TestUnexpectedResult,
-                } else if (at == 0) null else whole.taken[at - 1].checkpoint;
+                } else whole.causal[at].parent;
                 try testing.expectEqual(parent, if (row.parent) |pc| @backingInt(pc) else null);
                 at += 1;
             }
@@ -377,7 +393,7 @@ fn expectCheckpointsAndReceipts(b: *Bench, computer: u64) !void {
         defer pages.deinit();
         var want: std.ArrayList(receipts.Receipt) = .empty;
         for (whole.taken) |m| {
-            const r = try receipts.receiptEndingAt(name, whole.lines, whole.taken, m.checkpoint);
+            const r = try receipts.receiptAlong(arena, name, whole.lines, whole.causal, null, m.checkpoint);
             if (span[0]) |since| if (r.to_time_ns < since) continue;
             if (span[1]) |until| if (r.to_time_ns >= until) continue;
             try want.append(arena, r);
@@ -409,7 +425,7 @@ fn expectCheckpointsAndReceipts(b: *Bench, computer: u64) !void {
 
     // Each receipt, and its export as text, which is the receipts module's rendering of it.
     for (whole.taken) |m| {
-        const r = try receipts.receiptEndingAt(name, whole.lines, whole.taken, m.checkpoint);
+        const r = try receipts.receiptAlong(arena, name, whole.lines, whole.causal, null, m.checkpoint);
         const got = try reads.readReply(&.{ .receipts = .{ .get = .{ .by_id = @fromBackingInt(m.checkpoint) } } });
         defer reads.gpa.destroy(got);
         const receipt = switch (client.replyAs(.receipts_get, got)) {
@@ -432,7 +448,7 @@ fn expectCheckpointsAndReceipts(b: *Bench, computer: u64) !void {
     if (whole.taken.len >= 2) {
         const first = whole.taken[0].checkpoint;
         const last = whole.taken[whole.taken.len - 1].checkpoint;
-        const r = try receipts.receiptBetween(name, whole.lines, whole.taken, first, last);
+        const r = try receipts.receiptAlong(arena, name, whole.lines, whole.causal, first, last);
         try expectExport(reads, .{ .between = .{ .computer = id, .from = @fromBackingInt(first), .to = @fromBackingInt(last) } }, try receipts.render(arena, &r, .markdown, true, false));
     }
 }
@@ -481,17 +497,15 @@ test "a page or a receipt that holds a secret's value is refused, and the others
     try b.make("reads-secret");
     defer b.deinit();
     const value = "s3cr3t-T0KEN-of-the-test-0123456789";
+    // `secrets.add` refuses a value the record already holds (`secret-values-v2`), so the
+    // secret comes first. Its value is kept in the Keychain across the stop.
+    try b.start();
+    try b.addSecret(value);
+    try b.stop();
+    // Line 400 of 600 holds the value: written past the engine, as a bug would put it there.
     var dir_buf: sys.PathBuf = undefined;
-    // Line 400 of 600 holds the value: it was written before the secret was added.
     try writeLines(try b.dir(&dir_buf, 1), 1, 1, 600, 0, 4096, 400, value);
     try b.start();
-    const cl = try client.Client.open(gpa, b.tmp.path(), .{});
-    defer cl.close();
-    var hosts: api.SecretHosts = .{};
-    try hosts.append(try api.Host.init("api.github.com"));
-    const added = try cl.call(&.{ .secrets = .{ .add = .{ .name = try api.SecretName.init("token"), .allowed_hosts = hosts, .value = try api.SecretValue.init(value) } } });
-    try testing.expect(added == .accepted);
-    try support.waitIdle(b.tmp.path());
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -513,7 +527,7 @@ test "a page or a receipt that holds a secret's value is refused, and the others
         }
     }
     // The receipt that holds line 400 ends at checkpoint 24 (line 408); the one before does not,
-    // nor the one after, 26: checkpoint 25 was restored, not taken.
+    // nor the one after, 26: the computer went back to 23 at line 425, and 26 starts there.
     for ([_]struct { id: u64, holds: bool }{ .{ .id = 24, .holds = true }, .{ .id = 23, .holds = false }, .{ .id = 26, .holds = false } }) |case| {
         const r = try reads.readReply(&.{ .receipts = .{ .get = .{ .by_id = @fromBackingInt(case.id) } } });
         defer reads.gpa.destroy(r);
@@ -528,35 +542,32 @@ test "a page or a receipt that holds a secret's value is refused, and the others
     }
 }
 
-test "a checkpoint's label that holds a secret's value added after it is refused by the lists of checkpoints and receipts" {
+test "a checkpoint's label that holds a secret's value is refused by the lists of checkpoints and receipts" {
     var b: Bench = .{ .tmp = undefined };
     try b.make("reads-label");
     defer b.deinit();
     const value = "s3cr3t-T0KEN-in-a-label-42";
+    // The secret first, as `secrets.add` refuses a value the record holds; then, with the
+    // engine stopped, three checkpoints each after a line of its own, the second's label
+    // holding the value, written past the engine, as a bug would put it there.
+    try b.start();
+    try b.addSecret(value);
+    try b.stop();
     var dir_buf: sys.PathBuf = undefined;
     {
-        // Three checkpoints, each after a line of its own; the second's label holds the value,
-        // written before the secret was added.
         var scope = try recorder.Scope.open(gpa, try b.dir(&dir_buf, 1), 1);
         defer scope.close();
         var label_buf: [63]u8 = undefined;
         for (1..4) |id| {
             const at = t0 + @as(i64, @intCast(id)) * 2 * std.time.ns_per_s;
-            try scope.append(at, .fact, "tool_call", .{ .outside = "boundary" }, Spec{ .is = .fact, .kind = "tool_call", .text = "a tool was called" });
+            try scope.append(at, "tool_call", .{ .outside_fact = .boundary }, Spec{ .is = .fact, .kind = "tool_call", .text = "a tool was called" });
             const label = if (id == 2) try std.fmt.bufPrint(&label_buf, "deploy {s}", .{value}) else try std.fmt.bufPrint(&label_buf, "label {d}", .{id});
             const parent: Spec.Parent = if (id == 1) .none else .{ .id = id - 1 };
-            try scope.append(at + 1, .fact, "computer_checkpoint", .{ .outside = "test" }, Spec{ .is = .fact, .kind = "computer_checkpoint", .checkpoint = .{ .id = id, .parent = parent, .taken = true, .label = label } });
+            try scope.append(at + 1, "computer_checkpoint", .{ .outside_fact = .recorder }, Spec{ .is = .fact, .kind = "computer_checkpoint", .checkpoint = .{ .id = id, .parent = parent, .taken = true, .label = label } });
         }
         try scope.commit();
     }
     try b.start();
-    const cl = try client.Client.open(gpa, b.tmp.path(), .{});
-    defer cl.close();
-    var hosts: api.SecretHosts = .{};
-    try hosts.append(try api.Host.init("api.github.com"));
-    const added = try cl.call(&.{ .secrets = .{ .add = .{ .name = try api.SecretName.init("token"), .allowed_hosts = hosts, .value = try api.SecretValue.init(value) } } });
-    try testing.expect(added == .accepted);
-    try support.waitIdle(b.tmp.path());
     const reads = b.reads.?;
     const id: api.ComputerId = @fromBackingInt(1);
     // The receipt that ends at checkpoint 2 holds its line, and is refused.
@@ -696,6 +707,31 @@ test "a page of a long record, its checkpoints and a receipt cost the engine a f
         const peak = counting.peakSince(base);
         if (peak > case.most) {
             std.debug.print("{s}: the engine held {d} bytes at once, more than {d}\n", .{ case.name, peak, case.most });
+            failed = true;
+        }
+    }
+    // An export of nearly the whole record, to a file and as a bundle: written as it is read,
+    // it holds a part of its span, never the 6.5 MiB of it, nor the 22 times that a span read
+    // whole costs.
+    var out_dir = try support.TmpDir.make("reads-cost-out");
+    defer out_dir.remove();
+    for ([_]api.ExportFormat{ .markdown, .jsonl, .bundle }) |format| {
+        var dest_buf: sys.PathBuf = undefined;
+        const dest = try out_dir.sub(&dest_buf, @tagName(format));
+        const base = counting.mark();
+        const got = try reads.readReply(&.{ .receipts = .{ .@"export" = .{ .target = .{ .between = .{ .computer = id, .from = @fromBackingInt(1), .to = @fromBackingInt(1176) } }, .format = format, .include_record = true, .include_diffs = true, .dest_path = try api.Path.init(dest) } } });
+        defer reads.gpa.destroy(got);
+        switch (client.replyAs(.receipts_export, got)) {
+            .answer => {},
+            .refused => |code| {
+                std.debug.print("export {t} refused {t}\n", .{ format, code });
+                return error.TestUnexpectedResult;
+            },
+            .other => return error.TestUnexpectedResult,
+        }
+        const peak = counting.peakSince(base);
+        if (peak > 4 << 20) {
+            std.debug.print("the export as {t}: the engine held {d} bytes at once, more than {d}\n", .{ format, peak, @as(usize, 4 << 20) });
             failed = true;
         }
     }

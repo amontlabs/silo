@@ -179,6 +179,7 @@ enum WorkspaceRecordText {
         switch line.source {
         case .engineEvent(let seq, _): "Engine event \(seq)"
         case .outside(let name): "Outside: \(name)"
+        case .inside(let name): "Inside, unverified: \(name)"
         }
     }
 }

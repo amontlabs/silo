@@ -304,7 +304,10 @@ extension SiloE2ETests {
                 #expect(lines.map(\.seq) == lines.indices.map { UInt64($0 + 1) })
 
                 // Each line shown as what Silo knows of it.
-                let fromOutside = lines.filter { $0.source == .outside("e2e") }
+                // The mock engine writes a fact as the boundary sees it, and a report as a probe
+                // inside the computer tells it: the source alone makes a line one or the other.
+                let fromOutside = lines.filter { $0.source == .outside("boundary") || $0.source == .inside("probe") }
+                #expect(fromOutside.allSatisfy { ($0.source == .inside("probe")) == ($0.is == .report) })
                 #expect(fromOutside.count == outside.count)
                 for line in fromOutside {
                     let shown = PresentedRecordLine(line)
@@ -391,7 +394,7 @@ extension SiloE2ETests {
                 let raws = lines.map(\.raw)
                 let start = try #require(raws.firstIndex(of: bundleLines.first ?? ""), "the bundle's first line is not in the record")
                 #expect(Array(raws[start..<min(start + bundleLines.count, raws.count)]) == bundleLines)
-                #expect(bundleLines.filter { $0.contains(#""outside":"e2e""#) }.count == outside.count)
+                #expect(bundleLines.filter { $0.contains(#""outside":"boundary""#) || $0.contains(#""inside":"probe""#) }.count == outside.count)
                 let jsonlLines = jsonl.split(separator: "\n", omittingEmptySubsequences: false).dropLast().map(String.init)
                 #expect(jsonl.hasSuffix("\n"))
                 #expect(jsonlLines.count == bundleLines.count + 2)

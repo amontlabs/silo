@@ -20,6 +20,7 @@ const engine = @import("engine");
 const io = @import("io");
 
 pub const segment = @import("segment.zig");
+pub const counts = @import("counts.zig");
 
 const sys = io.sys;
 const json = io.json;
@@ -30,12 +31,38 @@ pub const segment_size_max_default: u64 = 64 << 20;
 
 pub const Is = enum { fact, report };
 
-/// Where a line comes from.
+/// Where a line comes from (`kinds-of-lines`). The source alone says whether the line is a fact or
+/// a report: the caller never says it, so no caller can write a fact whose source is a program
+/// inside the computer.
 pub const Source = union(enum) {
-    /// An event of the engine, by its number in its history.
+    /// An event of the engine, by its number in its history: a fact.
     engine_event: struct { seq: u64, history: u128 },
-    /// Something outside the engine, by name: a driver, a probe.
-    outside: []const u8,
+    /// Something Silo sees from outside the computer: a fact.
+    outside_fact: Outside,
+    /// Something a program inside the computer told Silo: a report, never a fact.
+    inside_report: Inside,
+
+    /// Who sees from outside the computer.
+    pub const Outside = enum(u8) { boundary, disk_tap, comparer, recorder };
+    /// Who reports from inside the computer.
+    pub const Inside = enum(u8) { kernel_ring, probe, cli_report };
+
+    /// Whether a line from this source is a fact or a report.
+    pub fn is(source: Source) Is {
+        return switch (source) {
+            .engine_event, .outside_fact => .fact,
+            .inside_report => .report,
+        };
+    }
+
+    /// The version of line the source is written in: version 2 adds sources inside the computer,
+    /// `{"inside":...}`, and every other line stays version 1, as it was.
+    pub fn lineVersion(source: Source) u16 {
+        return switch (source) {
+            .engine_event, .outside_fact => 1,
+            .inside_report => 2,
+        };
+    }
 };
 
 pub const Head = struct {
@@ -114,9 +141,7 @@ pub const Scope = struct {
     size: u64 = 0,
     next_seq: u64 = 1,
     prev: [32]u8 = zero_hash,
-    /// The last line written, for whoever needs to know where the record stopped.
-    last_line: ?[]u8 = null,
-    /// The time of `last_line`, as it was written and as every reader checks it.
+    /// The time of the last line written, as it was written and as every reader checks it.
     last_time_ns: ?i64 = null,
     /// The number of the last engine event a line of this scope holds, 0 for none. A report
     /// written after it does not move it.
@@ -124,6 +149,13 @@ pub const Scope = struct {
     dirty: bool = false,
     /// Where the scope's lines are, in order: every line is in exactly one block.
     blocks: std.ArrayList(Block) = .empty,
+    /// The buffers a line is made in. With them a line's write allocates nothing: the engine
+    /// keeps one for all its scopes, made at its start (`Scratch`). Without them each line is
+    /// made in memory taken for it, as a tool or a test that writes a scope does.
+    scratch: ?*Scratch = null,
+    /// Times the room for one more block could not be made after a line: the next lines go on in
+    /// the last block, past `block_size`, and the segment is not closed until there is room.
+    blocks_unreserved: u64 = 0,
 
     pub fn dirZ(self: *const Scope) [:0]const u8 {
         return self.dir[0..self.dir_len :0];
@@ -168,13 +200,13 @@ pub const Scope = struct {
         };
         errdefer scope.close();
         try scope.recover();
+        // Room for the next blocks is made at the start, so that no line written allocates.
+        try scope.blocks.ensureUnusedCapacity(gpa, blocks_reserve);
         return scope;
     }
 
     pub fn close(self: *Scope) void {
         self.closeFd();
-        if (self.last_line) |l| self.gpa.free(l);
-        self.last_line = null;
         self.blocks.deinit(self.gpa);
         self.blocks = .empty;
     }
@@ -214,9 +246,7 @@ pub const Scope = struct {
         var chain: Chain = .{ .computer = self.computer };
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
-        var last_line: ?[]u8 = null;
         var last_time_ns: ?i64 = null;
-        errdefer if (last_line) |l| self.gpa.free(l);
         // Where the segment read last ends: a segment begun after it and never finished is
         // removed, and the next line goes on at this end, never over its header.
         var prev_end: u64 = 0;
@@ -270,9 +300,6 @@ pub const Scope = struct {
                         good_end = l.offset + segment.frame_header_size + l.bytes.len;
                         last_line_segment = n;
                         if (chain.lines == committed) committed_segment = n;
-                        const copy = try self.gpa.dupe(u8, l.bytes);
-                        if (last_line) |old| self.gpa.free(old);
-                        last_line = copy;
                     },
                     .end => break :walk null,
                     // A frame that does not read is where the cut goes, whatever bytes follow it:
@@ -310,9 +337,7 @@ pub const Scope = struct {
         self.prev = chain.prev;
         self.head_segment = last_line_segment;
         self.last_engine_event = chain.last_engine_event;
-        self.last_line = last_line;
         self.last_time_ns = last_time_ns;
-        last_line = null;
         // Lines past the head, or a segment begun after the head's, were written by a run that
         // stopped before its next head: a flush of theirs may have failed and dropped them, the
         // segment's bytes or its entry (`fail_dropping`), while the system's cache still shows
@@ -398,38 +423,57 @@ pub const Scope = struct {
         self.size = segment.header_size;
     }
 
-    /// Appends one line. It is durable once `commit` returns.
+    /// Appends one line. It is durable once `commit` returns. Whether it is a fact or a report
+    /// comes from `source` alone.
     ///
     /// `fields` writes the line's own fields after the ones every line carries, through
     /// `writeFields(self, *json.Stringify)`. It writes text it does not trust through a filter
-    /// that takes out a secret's value: only string values, so the line's JSON stays whole.
-    pub fn append(self: *Scope, time_ns: i64, is: Is, kind: []const u8, source: Source, fields: anytype) AppendError!void {
-        var aw: std.Io.Writer.Allocating = .init(self.gpa);
-        defer {
-            std.crypto.secureZero(u8, aw.writer.buffer);
-            aw.deinit();
+    /// that takes out a secret's value: only string values, so the line's JSON stays whole. With
+    /// `scratch` the line is made in its buffers and nothing is allocated: a filter that takes
+    /// memory takes it from `Scratch.allocator`, and a line that does not fit is `LineTooLong`.
+    pub fn append(self: *Scope, time_ns: i64, kind: []const u8, source: Source, fields: anytype) AppendError!void {
+        const is = source.is();
+        if (self.scratch) |sc| {
+            sc.reset();
+            var w: std.Io.Writer = .fixed(sc.line);
+            defer sc.wipe(w.end);
+            var jw: json.Stringify = .{ .writer = &w };
+            // A line that does not fit in the buffer, or whose filtered text does not fit in
+            // the scratch, is longer than a line may be.
+            writeLine(&jw, self, time_ns, is, kind, source, fields) catch |err| switch (err) {
+                error.WriteFailed => return error.LineTooLong,
+            };
+            try self.appendLine(w.buffered(), @max(time_ns, 0), kindIndex(isReport(is), kind));
+        } else {
+            var aw: std.Io.Writer.Allocating = .init(self.gpa);
+            defer {
+                std.crypto.secureZero(u8, aw.writer.buffer);
+                aw.deinit();
+            }
+            var jw: json.Stringify = .{ .writer = &aw.writer };
+            writeLine(&jw, self, time_ns, is, kind, source, fields) catch |err| switch (err) {
+                error.WriteFailed => return error.OutOfMemory,
+            };
+            try self.appendLine(aw.written(), @max(time_ns, 0), kindIndex(isReport(is), kind));
         }
-        var jw: json.Stringify = .{ .writer = &aw.writer };
-        writeLine(&jw, self, time_ns, is, kind, source, fields) catch |err| switch (err) {
-            error.WriteFailed => return error.OutOfMemory,
-        };
-        try self.appendLine(aw.written(), @max(time_ns, 0), kindIndex(isReport(is), kind));
         // The time as the line holds it: `json.rfc3339` writes one before 1970 as 1970.
         self.last_time_ns = @max(time_ns, 0);
         switch (source) {
             .engine_event => |e| self.last_engine_event = e.seq,
-            .outside => {},
+            .outside_fact, .inside_report => {},
         }
     }
 
+    /// Writes one line's frame. It allocates nothing: the room for a block more is made after a
+    /// line, never before it, and a line with no room goes on in the last block.
     fn appendLine(self: *Scope, line: []const u8, time_ns: i64, kind: KindIndex) AppendError!void {
         if (line.len > segment.line_size_max) return error.LineTooLong;
-        const copy = try self.gpa.dupe(u8, line);
-        errdefer self.gpa.free(copy);
-        // Room to note the line is made before it is written: a line written is always noted.
-        try self.blocks.ensureUnusedCapacity(self.gpa, 1);
         const frame_len = segment.frame_header_size + line.len;
-        if (self.segment == 0 or (self.size > segment.header_size and self.size + frame_len > self.segment_size_max)) {
+        const room = self.blocks.capacity > self.blocks.items.len;
+        const full = self.size > segment.header_size and self.size + frame_len > self.segment_size_max;
+        if (self.segment == 0 or (full and room)) {
+            // The first segment's first line always has room: it is made when the scope opens.
+            std.debug.assert(room);
             try self.beginSegment();
         } else {
             self.openSegment() catch |err| switch (err) {
@@ -445,9 +489,17 @@ pub const Scope = struct {
         self.prev = segment.lineHash(line);
         self.head_segment = self.segment;
         self.next_seq += 1;
-        if (self.last_line) |l| self.gpa.free(l);
-        self.last_line = copy;
         self.dirty = true;
+        self.reserveBlocks();
+    }
+
+    /// Makes room for the next blocks once the last one is used, many at a time so that this is
+    /// rare. A failure is counted and the lines go on without it (`appendLine`).
+    fn reserveBlocks(self: *Scope) void {
+        if (self.blocks.capacity > self.blocks.items.len) return;
+        self.blocks.ensureUnusedCapacity(self.gpa, blocks_reserve) catch |err| switch (err) {
+            error.OutOfMemory => self.blocks_unreserved += 1,
+        };
     }
 
     /// Flushes the lines appended since the last commit, then writes the scope's `head`.
@@ -482,7 +534,8 @@ pub const Scope = struct {
         const bit = kindBit(kind);
         if (self.blocks.items.len > 0) {
             const last = &self.blocks.items[self.blocks.items.len - 1];
-            if (last.segment == n and last.len < block_size) {
+            const room = self.blocks.capacity > self.blocks.items.len;
+            if (last.segment == n and (last.len < block_size or !room)) {
                 std.debug.assert(last.offset + last.len == offset);
                 std.debug.assert(last.seq + last.lines == seq);
                 last.len += frame_len;
@@ -673,6 +726,58 @@ pub const Block = struct {
 };
 
 pub const block_size = 64 << 10;
+/// Blocks a scope makes room for at a time: 64 MiB of lines.
+const blocks_reserve = 1024;
+
+/// The buffers a line is made in, made once (`Scope.scratch`): the line itself, and the memory a
+/// filter takes for the text it changes. One is enough for every scope of one writer, which
+/// writes one line at a time.
+pub const Scratch = struct {
+    gpa: std.mem.Allocator,
+    line: []u8,
+    filter_bytes: []u8,
+    fba: std.heap.FixedBufferAllocator,
+
+    /// A secret's value taken out of a string can make it longer, by its placeholder: room for
+    /// a line of strings each that much longer.
+    const filter_size = 4 * segment.line_size_max;
+
+    pub fn init(gpa: std.mem.Allocator) error{OutOfMemory}!*Scratch {
+        const sc = try gpa.create(Scratch);
+        errdefer gpa.destroy(sc);
+        const line = try gpa.alloc(u8, segment.line_size_max + 1);
+        errdefer gpa.free(line);
+        const filter_bytes = try gpa.alloc(u8, filter_size);
+        sc.* = .{ .gpa = gpa, .line = line, .filter_bytes = filter_bytes, .fba = .init(filter_bytes) };
+        return sc;
+    }
+
+    pub fn deinit(sc: *Scratch) void {
+        sc.wipe(sc.line.len);
+        const gpa = sc.gpa;
+        gpa.free(sc.line);
+        gpa.free(sc.filter_bytes);
+        gpa.destroy(sc);
+    }
+
+    /// The memory a filter takes the text it changes from, for one line: given back when the
+    /// next line begins.
+    pub fn allocator(sc: *Scratch) std.mem.Allocator {
+        return sc.fba.allocator();
+    }
+
+    fn reset(sc: *Scratch) void {
+        sc.fba.reset();
+    }
+
+    /// Wipes what the last line left: text that may have held a secret's value before the
+    /// filter took it out.
+    fn wipe(sc: *Scratch, line_used: usize) void {
+        std.crypto.secureZero(u8, sc.line[0..line_used]);
+        std.crypto.secureZero(u8, sc.filter_bytes[0..sc.fba.end_index]);
+        sc.fba.reset();
+    }
+};
 
 /// Where a line of a scope is, and its hash: what `Scope.readLine` reads it again with.
 pub const Located = struct {
@@ -809,7 +914,7 @@ fn lineHashAt(gpa: std.mem.Allocator, ops: *const sys.Sys, dir: [:0]const u8, co
 fn writeLine(jw: *json.Stringify, scope: *const Scope, time_ns: i64, is: Is, kind: []const u8, source: Source, fields: anytype) json.Error!void {
     try jw.beginObject();
     try jw.objectField("v");
-    try jw.write(@as(u16, 1));
+    try jw.write(source.lineVersion());
     try jw.objectField("seq");
     try jw.write(scope.next_seq);
     try jw.objectField("prev");
@@ -830,9 +935,13 @@ fn writeLine(jw: *json.Stringify, scope: *const Scope, time_ns: i64, is: Is, kin
             try jw.objectField("history");
             try json.writeHistory(jw, @fromBackingInt(e.history));
         },
-        .outside => |name| {
+        .outside_fact => |who| {
             try jw.objectField("outside");
-            try jw.write(name);
+            try jw.write(@tagName(who));
+        },
+        .inside_report => |who| {
+            try jw.objectField("inside");
+            try jw.write(@tagName(who));
         },
     }
     try jw.endObject();
@@ -1171,9 +1280,18 @@ const SimSys = io.sim_sys.SimSys;
 
 test {
     _ = segment;
+    _ = counts;
 }
 
 const t0: i64 = 1_764_288_000_000_000_000;
+
+/// A source that writes lines that are `is`.
+fn sourceOf(is: Is) Source {
+    return switch (is) {
+        .fact => .{ .outside_fact = .recorder },
+        .report => .{ .inside_report = .probe },
+    };
+}
 
 /// A line's own field: its number, so a reader can tell each line apart.
 const Numbered = struct {
@@ -1224,7 +1342,7 @@ const Writer = struct {
         var made: u64 = 0;
         while (scope.next_seq <= lines_total) {
             const n = scope.next_seq;
-            try scope.append(t0 + @as(i64, @intCast(n)), .fact, "gap", .{ .outside = "test" }, Numbered{ .n = n });
+            try scope.append(t0 + @as(i64, @intCast(n)), "gap", .{ .outside_fact = .recorder }, Numbered{ .n = n });
             if (n % 2 == 0) {
                 try scope.commit();
                 w.committed = n;
@@ -1461,7 +1579,7 @@ test "zeros past the head are a tail cut short, and zeros at or before it are da
     {
         var scope = try Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
         defer scope.close();
-        for (1..5) |n| try scope.append(t0 + @as(i64, @intCast(n)), .fact, "gap", .{ .outside = "test" }, Numbered{ .n = n });
+        for (1..5) |n| try scope.append(t0 + @as(i64, @intCast(n)), "gap", .{ .outside_fact = .recorder }, Numbered{ .n = n });
         try scope.commit();
     }
     const committed = try gpa.dupe(u8, sim.contents(seg).?);
@@ -1488,7 +1606,7 @@ test "zeros past the head are a tail cut short, and zeros at or before it are da
         defer scope.close();
         try testing.expectEqual(@as(u64, 4), scope.head().?.seq);
         try testing.expectEqualSlices(u8, committed, sim.contents(seg).?);
-        try scope.append(t0 + 5, .fact, "gap", .{ .outside = "test" }, Numbered{ .n = 5 });
+        try scope.append(t0 + 5, "gap", .{ .outside_fact = .recorder }, Numbered{ .n = 5 });
         try scope.commit();
     }
     try expectLines(&ops, "/rec/c1", 5);
@@ -1543,7 +1661,7 @@ fn writePadded(scope: *Scope, from: u64, to: u64, r: std.Random, odd: ?u64) !voi
         const time = t0 + (@as(i64, @intCast(n)) - back) * std.time.ns_per_s;
         const is: Is = if (n % 7 == 0) .report else .fact;
         const mark: u8 = if (odd != null and odd.? == n) 'y' else 'x';
-        try scope.append(time, is, kinds[n % kinds.len], .{ .outside = "test" }, Padded{ .n = n, .len = r.uintLessThan(usize, 400), .mark = mark });
+        try scope.append(time, kinds[n % kinds.len], sourceOf(is), Padded{ .n = n, .len = r.uintLessThan(usize, 400), .mark = mark });
         if (n % 1000 == 0) try scope.commit();
     }
     try scope.commit();
@@ -1771,7 +1889,7 @@ test "lines longer than a block, up to the longest a line may be, read from the 
         for (0..3) |round| for (sizes, 0..) |len, i| {
             const n = scope.next_seq;
             const is: Is = if (n % 5 == 0) .report else .fact;
-            try scope.append(t0 + @as(i64, @intCast(n)) * std.time.ns_per_s, is, "tool_call", .{ .outside = "test" }, Long{ .n = n, .text = text[0..len] });
+            try scope.append(t0 + @as(i64, @intCast(n)) * std.time.ns_per_s, "tool_call", sourceOf(is), Long{ .n = n, .text = text[0..len] });
             if ((round + i) % 4 == 0) try scope.commit();
         };
         try scope.commit();
@@ -1872,7 +1990,7 @@ test "after a failure or a crash at any call, the blocks a start makes, and the 
         // across a segment's end.
         for (0..4) |_| {
             const n = scope.next_seq;
-            try scope.append(t0 + @as(i64, @intCast(n)), .fact, "gap", .{ .outside = "test" }, Numbered{ .n = n });
+            try scope.append(t0 + @as(i64, @intCast(n)), "gap", .{ .outside_fact = .recorder }, Numbered{ .n = n });
         }
         try scope.commit();
         expectBlocksWhole(&scope) catch |err| {
@@ -1885,4 +2003,54 @@ test "after a failure or a crash at any call, the blocks a start makes, and the 
         runs += 1;
     };
     try testing.expectEqual(total * std.enums.values(io.sim_sys.Effect).len, runs);
+}
+
+test "the source alone makes a line a fact or a report, and a source inside the computer is written as one" {
+    var sim: SimSys = .init(testing.allocator, .{});
+    defer sim.deinit();
+    sim.mkdirDurable("/rec");
+    const ops = sim.ops();
+    var scope = try Scope.openWithSys(testing.allocator, &ops, "/rec/c1", 1);
+    defer scope.close();
+    const sources = [_]Source{
+        .{ .engine_event = .{ .seq = 1, .history = 7 } },
+        .{ .outside_fact = .boundary },
+        .{ .outside_fact = .disk_tap },
+        .{ .outside_fact = .comparer },
+        .{ .outside_fact = .recorder },
+        .{ .inside_report = .kernel_ring },
+        .{ .inside_report = .probe },
+        .{ .inside_report = .cli_report },
+    };
+    for (sources, 1..) |source, n| try scope.append(t0 + @as(i64, @intCast(n)), "tool_call", source, Numbered{ .n = n });
+    try scope.commit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    _ = try queryWithSys(testing.allocator, &ops, "/rec/c1", 1, .{}, &out);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var it = std.mem.splitScalar(u8, out.items, '\n');
+    for (sources) |source| {
+        const l = it.next().?;
+        const lh = try segment.parseLineHead(arena.allocator(), l);
+        try testing.expectEqualStrings(@tagName(source.is()), lh.is);
+        try testing.expectEqual(source.lineVersion(), lh.v);
+        switch (source) {
+            .engine_event => try testing.expect(lh.source.engine_event != null),
+            .outside_fact => |who| {
+                try testing.expectEqualStrings(@tagName(who), lh.source.outside.?);
+                try testing.expect(lh.source.inside == null);
+            },
+            .inside_report => |who| {
+                // A program inside is never named as outside the computer.
+                try testing.expectEqualStrings(@tagName(who), lh.source.inside.?);
+                try testing.expect(lh.source.outside == null);
+            },
+        }
+    }
+    // A query for facts hands out no line from inside, and one for reports only those.
+    out.clearRetainingCapacity();
+    const facts = try queryWithSys(testing.allocator, &ops, "/rec/c1", 1, .{ .is = .fact }, &out);
+    try testing.expectEqual(@as(u64, 5), facts.lines);
+    try testing.expect(std.mem.indexOf(u8, out.items, "\"inside\"") == null);
 }

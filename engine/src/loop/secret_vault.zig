@@ -1,19 +1,38 @@
-//! The real values of secrets, held only in the engine's memory (`secret-values`, `mvp-api`).
+//! The real values of secrets (`secret-values-v2`): in the engine's memory while it runs, and in
+//! the Keychain across restarts, never anywhere else.
 //!
 //! A value arrives only on the host's `secrets.add` call. The server takes it out of the call
-//! before the core sees the call, and keeps it here once the core has accepted the secret. It is
-//! never in the core's state, an event, the log, a saved state, the record, a receipt or an
-//! export. A value is wiped when its secret is deleted and when the engine stops, and every buffer
-//! it passed through is wiped after use.
+//! before the core sees the call, the runtime writes its Keychain item before the call's slot is
+//! flushed, and the vault keeps it once the core has accepted the secret. It is never in the
+//! core's state, an event, the log, a saved state, the record, a receipt or an export.
+//!
+//! The vault holds three kinds of value, each searched for in every text the engine writes or
+//! hands out:
+//!
+//! - `live`: the value of a secret the state holds, handed to the driver for its computers;
+//! - `tombstone`: the value of a secret deleted since, never handed out again, still taken out
+//!   of what the engine writes until it is erased, once you say the secret is revoked;
+//! - `orphan`: a value the Keychain gave back at start with no secret of the state to own it: of
+//!   a lost history, of an add that did not finish, or that is not the value its secret was
+//!   added with (`DigestCheck`). Searched for, never handed out.
+//!
+//! Every entry is wiped when the engine stops, and every buffer a value passed through is wiped
+//! after use.
 
 const std = @import("std");
 const engine = @import("engine");
+const io = @import("io");
 
 const api = engine.api;
 const limits = engine.core.limits;
+const keychain = io.keychain;
+
+pub const Kind = enum { live, tombstone, orphan };
 
 const Entry = struct {
     used: bool,
+    kind: Kind,
+    /// The secret whose value it is; for an orphan, no secret of the state (`orphan_id`).
     id: api.SecretId,
     len: u16,
     bytes: [api.SecretValue.capacity]u8,
@@ -23,23 +42,38 @@ const Entry = struct {
     forms: Forms,
 };
 
+/// The secret an orphan's placeholder names: none, as no secret is numbered 0.
+const orphan_id: api.SecretId = @fromBackingInt(0);
+
 pub const Vault = struct {
     gpa: std.mem.Allocator,
-    entries: *[limits.secrets]Entry,
+    /// Every entry, each allocated once and never moved: `value` hands out slices into them.
+    entries: std.ArrayList(*Entry),
 
+    /// A vault with room for a value of each secret the state can hold.
     pub fn init(gpa: std.mem.Allocator) error{OutOfMemory}!Vault {
-        const entries = try gpa.create([limits.secrets]Entry);
-        for (entries) |*e| {
-            e.used = false;
-            e.len = 0;
-            std.crypto.secureZero(u8, &e.bytes);
-        }
-        return .{ .gpa = gpa, .entries = entries };
+        var v: Vault = .{ .gpa = gpa, .entries = .empty };
+        errdefer v.deinit();
+        try v.entries.ensureTotalCapacity(gpa, limits.secrets);
+        for (0..limits.secrets) |_| try v.addEntry();
+        return v;
+    }
+
+    fn addEntry(self: *Vault) error{OutOfMemory}!void {
+        try self.entries.ensureUnusedCapacity(self.gpa, 1);
+        const e = try self.gpa.create(Entry);
+        e.used = false;
+        e.len = 0;
+        std.crypto.secureZero(u8, &e.bytes);
+        self.entries.appendAssumeCapacity(e);
     }
 
     pub fn deinit(self: *Vault) void {
-        for (self.entries) |*e| wipe(e);
-        self.gpa.destroy(self.entries);
+        for (self.entries.items) |e| {
+            wipe(e);
+            self.gpa.destroy(e);
+        }
+        self.entries.deinit(self.gpa);
     }
 
     fn wipe(e: *Entry) void {
@@ -49,9 +83,38 @@ pub const Vault = struct {
         e.used = false;
     }
 
+    /// Makes sure one more value can be kept without allocating: called before an input that
+    /// may add a secret is applied, so that once it is durable its value always has a place.
+    pub fn reserve(self: *Vault) error{OutOfMemory}!void {
+        for (self.entries.items) |e| if (!e.used) return;
+        try self.addEntry();
+    }
+
+    /// Frees the entries past the vault's first `limits.secrets` that hold no value: a room
+    /// `reserve` made for an add that did not happen. It allocates nothing.
+    pub fn trim(self: *Vault) void {
+        var i = self.entries.items.len;
+        while (i > limits.secrets) {
+            i -= 1;
+            const e = self.entries.items[i];
+            if (e.used) continue;
+            _ = self.entries.swapRemove(i);
+            self.gpa.destroy(e);
+        }
+    }
+
+    fn free(self: *Vault) ?*Entry {
+        for (self.entries.items) |e| if (!e.used) return e;
+        return null;
+    }
+
     fn find(self: *const Vault, id: api.SecretId) ?*Entry {
-        for (self.entries) |*e| {
-            if (e.used and e.id == id) return e;
+        for (self.entries.items) |e| {
+            if (!e.used or e.id != id) continue;
+            switch (e.kind) {
+                .live => return e,
+                .tombstone, .orphan => {},
+            }
         }
         return null;
     }
@@ -60,45 +123,120 @@ pub const Vault = struct {
         return self.find(id) != null;
     }
 
-    /// Keeps `value` for `id`. A value already kept for `id` stays: a repeated `secrets.add`
-    /// does nothing twice.
-    pub fn put(self: *Vault, id: api.SecretId, bytes: []const u8) error{ Full, TooLong }!void {
+    fn keep(self: *Vault, kind: Kind, id: api.SecretId, bytes: []const u8) error{ Full, TooLong }!void {
         if (bytes.len > api.SecretValue.capacity) return error.TooLong;
+        const e = self.free() orelse return error.Full;
+        e.used = true;
+        e.kind = kind;
+        e.id = id;
+        @memcpy(e.bytes[0..bytes.len], bytes);
+        e.len = @intCast(bytes.len);
+        e.forms.fill(e.bytes[0..bytes.len]);
+    }
+
+    /// Keeps `value` as the live value of `id`. A value already kept for `id` stays: a repeated
+    /// `secrets.add` does nothing twice. The vault holds at most `limits.secrets` live values.
+    pub fn put(self: *Vault, id: api.SecretId, bytes: []const u8) error{ Full, TooLong }!void {
         if (self.find(id) != null) return;
-        for (self.entries) |*e| {
-            if (!e.used) {
-                e.used = true;
-                e.id = id;
-                @memcpy(e.bytes[0..bytes.len], bytes);
-                e.len = @intCast(bytes.len);
-                e.forms.fill(e.bytes[0..bytes.len]);
-                return;
+        if (self.count() >= limits.secrets) return error.Full;
+        return self.keep(.live, id, bytes);
+    }
+
+    /// Keeps `value` to search for only: a tombstone of `id`, or an orphan when `id` is null.
+    /// A value already searched for is kept once.
+    pub fn putSearched(self: *Vault, id: ?api.SecretId, bytes: []const u8) error{ OutOfMemory, TooLong }!void {
+        if (bytes.len > api.SecretValue.capacity) return error.TooLong;
+        if (bytes.len == 0) return;
+        for (self.entries.items) |e| {
+            if (e.used and std.mem.eql(u8, e.bytes[0..e.len], bytes)) return;
+        }
+        try self.reserve();
+        self.keep(if (id == null) .orphan else .tombstone, id orelse orphan_id, bytes) catch |err| switch (err) {
+            error.Full => return error.OutOfMemory,
+            error.TooLong => return error.TooLong,
+        };
+    }
+
+    /// The secret `id` was deleted: its value is never handed out again, and stays searched for
+    /// as a tombstone until it is erased (`secret-values-v2`).
+    /// A value another entry already holds is searched for once: the tombstone is not kept twice,
+    /// so a value added and deleted again and again holds one entry.
+    /// Returns the value of the tombstone made, valid until it is erased: null when `id` had no
+    /// live value, or when another entry already searches for it.
+    pub fn bury(self: *Vault, id: api.SecretId) ?[]const u8 {
+        const e = self.find(id) orelse return null;
+        for (self.entries.items) |other| {
+            if (other == e or !other.used) continue;
+            if (std.mem.eql(u8, other.bytes[0..other.len], e.bytes[0..e.len])) {
+                wipe(e);
+                return null;
             }
         }
-        return error.Full;
+        e.kind = .tombstone;
+        return e.bytes[0..e.len];
     }
 
+    /// Wipes every value kept for `id`, live or a tombstone.
     pub fn remove(self: *Vault, id: api.SecretId) void {
-        if (self.find(id)) |e| wipe(e);
+        for (self.entries.items) |e| {
+            if (!e.used or e.id != id) continue;
+            switch (e.kind) {
+                .live, .tombstone => wipe(e),
+                .orphan => {},
+            }
+        }
     }
 
-    /// The value kept for `id`, for the driver that hands it to a computer's boundary. Valid
-    /// until the secret is removed.
+    /// Wipes the tombstone of `id`: you said its secret is revoked, so the value is no longer
+    /// searched for. A live value is never erased this way.
+    pub fn erase(self: *Vault, id: api.SecretId) void {
+        for (self.entries.items) |e| {
+            if (!e.used or e.id != id) continue;
+            switch (e.kind) {
+                .tombstone => wipe(e),
+                .live, .orphan => {},
+            }
+        }
+    }
+
+    /// The live value kept for `id`, for the driver that hands it to a computer's boundary.
+    /// Valid until the secret is deleted.
     pub fn value(self: *const Vault, id: api.SecretId) ?[]const u8 {
         const e = self.find(id) orelse return null;
         return e.bytes[0..e.len];
     }
 
+    /// The live values held.
     pub fn count(self: *const Vault) usize {
         var n: usize = 0;
-        for (self.entries) |*e| n += @intFromBool(e.used);
+        for (self.entries.items) |e| {
+            if (!e.used) continue;
+            switch (e.kind) {
+                .live => n += 1,
+                .tombstone, .orphan => {},
+            }
+        }
         return n;
     }
 
-    /// Whether any value kept here appears in `text`: as it is, as JSON writes it inside a
+    /// Every value searched for: live, tombstones and orphans.
+    pub fn searched(self: *const Vault) usize {
+        var n: usize = 0;
+        for (self.entries.items) |e| n += @intFromBool(e.used);
+        return n;
+    }
+
+    /// Whether every secret of `secrets` has its live value here (`VaultGate`). While one has
+    /// none, the engine cannot tell what to take out of text from a computer.
+    pub fn completeFor(self: *const Vault, secrets: []const api.SecretRow) bool {
+        for (secrets) |*s| if (!self.has(s.id)) return false;
+        return true;
+    }
+
+    /// Whether any value searched for appears in `text`: as it is, as JSON writes it inside a
     /// string, or in base64, standard or URL-safe, padded or not.
     pub fn appearsIn(self: *const Vault, text: []const u8) bool {
-        for (self.entries) |*e| {
+        for (self.entries.items) |e| {
             if (!e.used or e.len == 0) continue;
             if (e.forms.foundIn(text)) return true;
         }
@@ -120,7 +258,7 @@ pub const Vault = struct {
             }
             present.deinit(gpa);
         }
-        for (self.entries) |*e| {
+        for (self.entries.items) |e| {
             if (!e.used or e.len == 0) continue;
             for (e.forms.slices()) |form| {
                 if (form.len == 0 or std.mem.indexOf(u8, text, form) == null) continue;
@@ -165,6 +303,90 @@ pub const Vault = struct {
         return out;
     }
 };
+
+// ---------------------------------------------------------------------------------------------
+// Keychain items
+// ---------------------------------------------------------------------------------------------
+
+/// What a Keychain item of Silo's holds: a version byte, the kind, `itemDigest` of its account
+/// and value, then the value.
+pub const ItemKind = enum { live, tombstone };
+const item_version: u8 = 2;
+const item_head = 2 + 32;
+pub const item_max = item_head + api.SecretValue.capacity;
+
+pub fn encodeItem(buf: *[item_max]u8, kind: ItemKind, digest: *const [32]u8, v: []const u8) []const u8 {
+    buf[0] = item_version;
+    buf[1] = switch (kind) {
+        .live => 1,
+        .tombstone => 2,
+    };
+    buf[2..item_head].* = digest.*;
+    @memcpy(buf[item_head..][0..v.len], v);
+    return buf[0 .. item_head + v.len];
+}
+
+pub const Item = struct { kind: ItemKind, digest: [32]u8, value: []const u8 };
+
+/// The digest an item holds: `api.secretValueDigest`, with the data directory's seal key, of
+/// the item's account and its value. A value moved to another account, of another secret or
+/// another history, no longer matches (`DigestCheck`).
+pub fn itemDigest(seal_key: *const [32]u8, account: []const u8, v: []const u8) [32]u8 {
+    var buf: [keychain.account_max + 1 + api.SecretValue.capacity]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buf);
+    @memcpy(buf[0..account.len], account);
+    buf[account.len] = 0;
+    @memcpy(buf[account.len + 1 ..][0..v.len], v);
+    return api.secretValueDigest(seal_key, buf[0 .. account.len + 1 + v.len]);
+}
+
+/// The account an item of `history` is set aside under, once it is known to belong to no
+/// secret: named by a digest of its value, which no secret's account parses as, so it is
+/// searched for at every start and never taken for a secret's.
+pub fn asideAccount(buf: *[keychain.account_max]u8, history: u128, v: []const u8) []const u8 {
+    var h: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(v, &h, .{});
+    defer std.crypto.secureZero(u8, &h);
+    return std.fmt.bufPrint(buf, "h{x:0>32}:q{x}", .{ history, h[0..16] }) catch |err| switch (err) {
+        // Never: 1 + 32 + 2 + 32 bytes.
+        error.NoSpaceLeft => @panic("an account name is longer than keychain.account_max"),
+    };
+}
+
+/// The item `data` holds, or null when it is not one Silo wrote.
+pub fn decodeItem(data: []const u8) ?Item {
+    if (data.len < item_head or data.len > item_max or data[0] != item_version) return null;
+    const kind: ItemKind = switch (data[1]) {
+        1 => .live,
+        2 => .tombstone,
+        else => return null,
+    };
+    return .{ .kind = kind, .digest = data[2..item_head].*, .value = data[item_head..] };
+}
+
+/// The account that names a secret's item: the history's 128-bit id and the secret's number, so
+/// that no two histories ever share an item, even when both number a secret 1 (`KcUnique`).
+pub fn accountOf(buf: *[keychain.account_max]u8, history: u128, id: api.SecretId) []const u8 {
+    return std.fmt.bufPrint(buf, "h{x:0>32}:s{d}", .{ history, @backingInt(id) }) catch |err| switch (err) {
+        // Never: 1 + 32 + 2 + 20 bytes at most.
+        error.NoSpaceLeft => @panic("an account name is longer than keychain.account_max"),
+    };
+}
+
+pub const Account = struct { history: u128, id: api.SecretId };
+
+/// The history and secret an account names, or null when it is not one Silo makes.
+pub fn parseAccount(text: []const u8) ?Account {
+    if (text.len < 1 + 32 + 3 or text[0] != 'h' or text[33] != ':' or text[34] != 's') return null;
+    const history = std.fmt.parseInt(u128, text[1..33], 16) catch |err| switch (err) {
+        error.Overflow, error.InvalidCharacter => return null,
+    };
+    const id = std.fmt.parseInt(u64, text[35..], 10) catch |err| switch (err) {
+        error.Overflow, error.InvalidCharacter => return null,
+    };
+    if (id == 0) return null;
+    return .{ .history = history, .id = @fromBackingInt(id) };
+}
 
 /// A form of a value found in a text, and the secret whose value it is.
 const Present = struct { form: []u8, id: api.SecretId };
@@ -449,4 +671,84 @@ test "every byte of every match is replaced, and no other byte" {
         for (out) |c| kept += @intFromBool(c == 'a' or c == 'b');
         try std.testing.expectEqual(std.mem.count(bool, covered[0..text.len], &.{false}), kept);
     }
+}
+
+test "a deleted secret's value is never handed out again and is still searched for, until it is erased" {
+    var v = try Vault.init(std.testing.allocator);
+    defer v.deinit();
+    const id: api.SecretId = @fromBackingInt(3);
+    try v.put(id, "ghp_tombstoned_value");
+    const rows = [_]api.SecretRow{.{ .id = id, .name = try api.SecretName.init("t"), .hosts = .{} }};
+    try std.testing.expect(v.completeFor(&rows));
+    try std.testing.expectEqualStrings("ghp_tombstoned_value", v.bury(id).?);
+    try std.testing.expect(v.value(id) == null);
+    try std.testing.expect(!v.has(id));
+    try std.testing.expectEqual(@as(usize, 0), v.count());
+    try std.testing.expect(v.appearsIn("sent ghp_tombstoned_value away"));
+    // A state that still held the secret would find its value missing.
+    try std.testing.expect(!v.completeFor(&rows));
+    v.erase(id);
+    try std.testing.expect(!v.appearsIn("sent ghp_tombstoned_value away"));
+    try std.testing.expectEqual(@as(usize, 0), v.searched());
+}
+
+test "an orphan is searched for, named by no secret, kept once, and never erased by a secret's number" {
+    var v = try Vault.init(std.testing.allocator);
+    defer v.deinit();
+    try v.putSearched(null, "of-a-lost-history");
+    try v.putSearched(null, "of-a-lost-history");
+    try std.testing.expectEqual(@as(usize, 1), v.searched());
+    try std.testing.expectEqual(@as(usize, 0), v.count());
+    const r = try v.redact(std.testing.allocator, "a of-a-lost-history b");
+    defer std.testing.allocator.free(r);
+    try std.testing.expectEqualStrings("a silo-secret-0 b", r);
+    v.erase(@fromBackingInt(0));
+    v.remove(@fromBackingInt(0));
+    try std.testing.expectEqual(@as(usize, 1), v.searched());
+    // More values searched for than the state holds secrets: the vault grows.
+    for (0..limits.secrets + 2) |i| {
+        var buf: [16]u8 = undefined;
+        try v.putSearched(@fromBackingInt(i + 1), try std.fmt.bufPrint(&buf, "tomb-{d}", .{i}));
+    }
+    try std.testing.expectEqual(@as(usize, limits.secrets + 3), v.searched());
+    try v.reserve();
+    try v.put(@fromBackingInt(99), "live");
+    try std.testing.expectEqualStrings("live", v.value(@fromBackingInt(99)).?);
+}
+
+test "a Keychain item and its account read back as written, and anything else is not Silo's" {
+    var buf: [item_max]u8 = undefined;
+    const digest: [32]u8 = @splat(7);
+    const data = encodeItem(&buf, .tombstone, &digest, "the-value");
+    const item = decodeItem(data).?;
+    try std.testing.expectEqual(ItemKind.tombstone, item.kind);
+    try std.testing.expectEqualStrings("the-value", item.value);
+    try std.testing.expectEqualSlices(u8, &digest, &item.digest);
+    try std.testing.expect(decodeItem(data[0..10]) == null);
+    var bad = buf;
+    bad[1] = 9;
+    try std.testing.expect(decodeItem(bad[0..data.len]) == null);
+    var acc_buf: [keychain.account_max]u8 = undefined;
+    const acc = accountOf(&acc_buf, 0xabc, @fromBackingInt(12));
+    try std.testing.expectEqualStrings("h00000000000000000000000000000abc:s12", acc);
+    const parsed = parseAccount(acc).?;
+    try std.testing.expectEqual(@as(u128, 0xabc), parsed.history);
+    try std.testing.expectEqual(@as(u64, 12), @backingInt(parsed.id));
+    for ([_][]const u8{ "", "h1:s1", "x00000000000000000000000000000abc:s12", "h00000000000000000000000000000abc:s0", "h00000000000000000000000000000abc:sx" }) |t| {
+        try std.testing.expect(parseAccount(t) == null);
+    }
+}
+
+test "a value added and deleted again and again is searched for in one entry" {
+    var v = try Vault.init(std.testing.allocator);
+    defer v.deinit();
+    for (1..limits.secrets + 3) |i| {
+        try v.reserve();
+        try v.put(@fromBackingInt(i), "same-value-every-time");
+        _ = v.bury(@fromBackingInt(i));
+        v.trim();
+    }
+    try std.testing.expectEqual(@as(usize, 1), v.searched());
+    try std.testing.expectEqual(@as(usize, limits.secrets), v.entries.items.len);
+    try std.testing.expect(v.appearsIn("x same-value-every-time y"));
 }

@@ -14,6 +14,8 @@ const receipts = @import("receipts");
 pub const Taken = struct {
     checkpoint: u64,
     time_ns: i64,
+    parent: ?u64,
+    restored_at: u64,
     at: recorder.Located,
 };
 
@@ -30,6 +32,8 @@ pub const Index = struct {
     /// receipts of the record is refused, as when it was read whole. A line once read and checked
     /// never changes, so neither does this.
     unreadable: bool = false,
+    restored_at: u64 = 0,
+    restored_to: ?u64 = null,
 
     pub fn deinit(self: *Index, gpa: std.mem.Allocator) void {
         self.taken.deinit(gpa);
@@ -81,9 +85,31 @@ const Reader = struct {
             return false;
         }
         const l = &lines[0];
-        if (l.is_fact and std.mem.eql(u8, l.kind, "computer_checkpoint") and takenMark(l)) {
-            // `parseLines` reads no checkpoint's line without its number.
-            index.taken.appendAssumeCapacity(.{ .checkpoint = receipts.intField(l.object, "checkpoint").?, .time_ns = l.time_ns, .at = line.at });
+        if (l.is_fact and std.mem.eql(u8, l.kind, "computer_checkpoint")) {
+            const checkpoint = receipts.intField(l.object, "checkpoint").?;
+            if (takenMark(l)) {
+                const parent = if (l.object.get("parent")) |value| switch (value) {
+                    .null => null,
+                    .integer => |n| if (n > 0) @as(u64, @intCast(n)) else {
+                        index.unreadable = true;
+                        return false;
+                    },
+                    else => {
+                        index.unreadable = true;
+                        return false;
+                    },
+                } else if (index.taken.getLastOrNull()) |previous| previous.checkpoint else null;
+                index.taken.appendAssumeCapacity(.{
+                    .checkpoint = checkpoint,
+                    .time_ns = l.time_ns,
+                    .at = line.at,
+                    .parent = parent,
+                    .restored_at = if (parent != null and parent == index.restored_to) index.restored_at else 0,
+                });
+            } else {
+                index.restored_at = line.at.seq;
+                index.restored_to = checkpoint;
+            }
         }
         if (index.added == null and l.is_fact and std.mem.eql(u8, l.kind, "computer_added")) index.added = line.at;
         if (index.first_time_ns == null) index.first_time_ns = l.time_ns;

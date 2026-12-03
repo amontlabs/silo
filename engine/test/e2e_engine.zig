@@ -50,9 +50,6 @@ pub const line_max = 64 * 1024;
 /// an export reads.
 pub const payload_depth_max = 16;
 
-/// What the record's lines from this harness name as their source.
-pub const source_name = "e2e";
-
 /// Why a command was refused, as its answer names it.
 pub const Refusal = enum {
     unknown_command,
@@ -497,7 +494,10 @@ pub const Harness = struct {
         };
         // A scope's lines never go back in time, even when the wall clock does.
         const time_ns = @max(now, scope.last_time_ns orelse now);
-        scope.append(time_ns, is, kind, .{ .outside = source_name }, fields) catch |err| switch (err) {
+        scope.append(time_ns, kind, switch (is) {
+            .fact => .{ .outside_fact = .boundary },
+            .report => .{ .inside_report = .probe },
+        }, fields) catch |err| switch (err) {
             error.OutOfMemory => return .out_of_memory,
             error.LineTooLong => return .line_too_long,
             error.WriteFailed => return .write_failed,
@@ -1159,12 +1159,13 @@ test "the harness: a real engine on its socket takes link, record and stop from 
     try rig.expect(try std.fmt.bufPrint(&line_buf, "link {d} https://login.example.com/auth 8123\n", .{id}), "ok");
     try support.waitFor(5000, rig.cl, linkCount);
 
-    // A line from outside is written to the computer's record and made durable.
+    // A line from outside, and a report from inside, are written to the computer's record and
+    // made durable: the report names its source inside the computer.
     try rig.expect(try std.fmt.bufPrint(&line_buf, "record {d} fact model_call {{\"model\":\"m-e2e\",\"tokens\":3}}\n", .{id}), "ok");
     try rig.expect(try std.fmt.bufPrint(&line_buf, "record {d} report agent_summary {{\"text\":\"Fixed the tests.\"}}\n", .{id}), "ok");
     var found: sys.PathBuf = undefined;
     try testing.expect(try support.findInFiles(gpa, rig.tmp.path(), "\"kind\":\"model_call\",\"model\":\"m-e2e\",\"tokens\":3", &found) != null);
-    try testing.expect(try support.findInFiles(gpa, rig.tmp.path(), "\"outside\":\"e2e\"},\"is\":\"report\",\"kind\":\"agent_summary\"", &found) != null);
+    try testing.expect(try support.findInFiles(gpa, rig.tmp.path(), "\"inside\":\"probe\"},\"is\":\"report\",\"kind\":\"agent_summary\"", &found) != null);
 
     // What depends on the engine is refused by it; the loop carries on after each command.
     try rig.expect("record 999 fact gap {}\n", "err unknown_computer");

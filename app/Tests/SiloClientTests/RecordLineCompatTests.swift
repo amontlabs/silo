@@ -72,6 +72,29 @@ func onSmallStack<T: Sendable>(_ body: @escaping @Sendable () -> T) -> T? {
         }
     }
 
+    /// A line of version 2: a source inside the computer, whose lines are reports and never
+    /// facts, and are written in version 2 alone (`never-shown-as-a-fact`).
+    @Test func aSourceInsideTheComputerReportsInVersionTwoAlone() throws {
+        func versioned(_ v: Int, source: String, is isText: String) -> String {
+            Self.line(source: source, is: isText, kind: "agent_note", fields: #","text":"done""#)
+                .replacingOccurrences(of: #"{"v":1,"#, with: #"{"v":\#(v),"#)
+        }
+        let report = try RecordLine.decode(line: versioned(2, source: #"{"inside":"probe"}"#, is: "report"))
+        #expect(report.v == 2 && report.source == .inside("probe") && report.is == .report)
+        #expect(report.kind == .other("agent_note"))
+        #expect(try report.engineEvent() == nil)
+        for (v, source, isText) in [
+            (2, #"{"inside":"probe"}"#, "fact"),
+            (1, #"{"inside":"probe"}"#, "report"),
+            (2, #"{"outside":"boundary"}"#, "fact"),
+            (2, #"{"engine_event":3}"#, "fact"),
+            (2, #"{"inside":"probe","outside":"x"}"#, "report"),
+        ] {
+            #expect(throws: SiloError.self, "v\(v) \(source) \(isText)") { try RecordLine.decode(line: versioned(v, source: source, is: isText)) }
+        }
+        #expect(throws: SiloError.self) { try RecordLine.decode(line: versioned(3, source: #"{"inside":"probe"}"#, is: "report")) }
+    }
+
     @Test func onlyTheEngineNamesAnEngineEvent() throws {
         // A line from outside that names an engine event is not read as one.
         let outside = try RecordLine.decode(line: Self.line(source: #"{"outside":"probe"}"#, kind: "computer_state", fields: #","computer_id":2,"state":"running""#))

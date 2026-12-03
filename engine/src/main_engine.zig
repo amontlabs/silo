@@ -2,8 +2,12 @@
 //! the server of its clients and the recorder, in one process, until it is told to stop.
 //!
 //! ```
-//! silo-engine [--data <dir>]
+//! silo-engine [--data <dir>] [--keychain-in-memory]
 //! ```
+//!
+//! The values of secrets are kept in the Mac's Keychain. `--keychain-in-memory` keeps them in the
+//! engine's memory alone, lost when it stops: for tests, which never reach the Keychain of the
+//! Mac they run on.
 //!
 //! The data directory is `--data`, else `$SILO_DATA`, else `~/Library/Application Support/Silo`
 //! on a Mac and `$XDG_DATA_HOME/silo` or `~/.local/share/silo` on Linux; a variable set to nothing
@@ -37,9 +41,10 @@ fn say(comptime fmt: []const u8, args: anytype) void {
 
 /// What the command line asks for.
 const Args = union(enum) {
-    /// Run, on the data directory given with `--data`, or on the default one when null.
-    run: ?[]const u8,
-    /// `--data` with nothing after it.
+    /// Run, on the data directory given with `--data`, or on the default one when null; with
+    /// the values of secrets in memory alone when `--keychain-in-memory` is given.
+    run: struct { data: ?[]const u8 = null, keychain_in_memory: bool = false },
+    /// `--data` with nothing after it, or a flag in its directory's place.
     data_without_dir,
     /// An argument the program does not take.
     unknown: []const u8,
@@ -48,14 +53,21 @@ const Args = union(enum) {
 /// Reads the arguments after the program's name, from `it`, which has `next() ?[]const u8`.
 fn parseArgs(it: anytype) Args {
     var data: ?[]const u8 = null;
+    var in_memory = false;
     while (it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--data")) {
-            data = it.next() orelse return .data_without_dir;
+            const dir = it.next() orelse return .data_without_dir;
+            // A flag in the directory's place is a directory missing: taken as one, it would
+            // drop the flag, as `--data --keychain-in-memory` would the Keychain in memory.
+            if (std.mem.startsWith(u8, dir, "--")) return .data_without_dir;
+            data = dir;
+        } else if (std.mem.eql(u8, arg, "--keychain-in-memory")) {
+            in_memory = true;
         } else {
             return .{ .unknown = arg };
         }
     }
-    return .{ .run = data };
+    return .{ .run = .{ .data = data, .keychain_in_memory = in_memory } };
 }
 
 /// Makes the process safe before it opens a file or holds a secret. Descriptors 0, 1 and 2 are
@@ -79,17 +91,18 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     };
     var it = init.args.iterate();
     _ = it.next();
-    const given = switch (parseArgs(&it)) {
-        .run => |d| d,
+    const run = switch (parseArgs(&it)) {
+        .run => |r| r,
         .data_without_dir => {
             say("silo-engine: --data needs a directory", .{});
             return 2;
         },
         .unknown => |arg| {
-            say("silo-engine: unknown argument {s}\nusage: silo-engine [--data <dir>]", .{arg});
+            say("silo-engine: unknown argument {s}\nusage: silo-engine [--data <dir>] [--keychain-in-memory]", .{arg});
             return 2;
         },
     };
+    const given = run.data;
     var data_buf: sys.PathBuf = undefined;
     const found = if (given) |d| d else default_data.defaultData(&data_buf, default_data.Env.process, sys.is_darwin) catch |err| switch (err) {
         error.NameTooLong => {
@@ -104,7 +117,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
 
     var local: drivers.LocalDriver = .{};
     const gpa = std.heap.c_allocator;
-    const engine = loop.Engine.start(gpa, .{ .data = dir, .driver = local.driver() }) catch |err| {
+    // In memory: null, the engine's own Keychain in its memory.
+    const kc: ?*const io.keychain.Keychain = if (run.keychain_in_memory) null else &io.keychain.system;
+    const engine = loop.Engine.start(gpa, .{ .data = dir, .driver = local.driver(), .keychain = kc }) catch |err| {
         say("silo-engine: {s}", .{failureName(err)});
         return 1;
     };
@@ -163,6 +178,10 @@ fn failureName(err: Failure) []const u8 {
         error.Crashed => "crashed",
         // The data directory was moved or removed while the engine ran.
         error.DataDirectoryGone => "data_directory_gone",
+        // The Keychain did not hand back the values of secrets: locked, which a later start may
+        // pass, or refused.
+        error.KeychainLocked => "keychain_locked",
+        error.KeychainUnavailable => "keychain_unavailable",
     };
 }
 
@@ -189,11 +208,18 @@ fn parsed(args: []const []const u8) Args {
     return parseArgs(&list);
 }
 
-test "the arguments: --data and its directory, nothing, a missing directory, an unknown one" {
-    try testing.expectEqualDeep(Args{ .run = null }, parsed(&.{}));
-    try testing.expectEqualDeep(Args{ .run = "/d" }, parsed(&.{ "--data", "/d" }));
+test "the arguments: --data and its directory, nothing, a missing directory, an unknown one, the Keychain in memory" {
+    try testing.expectEqualDeep(Args{ .run = .{} }, parsed(&.{}));
+    try testing.expectEqualDeep(Args{ .run = .{ .data = "/d" } }, parsed(&.{ "--data", "/d" }));
     // The last `--data` given wins.
-    try testing.expectEqualDeep(Args{ .run = "/e" }, parsed(&.{ "--data", "/d", "--data", "/e" }));
+    try testing.expectEqualDeep(Args{ .run = .{ .data = "/e" } }, parsed(&.{ "--data", "/d", "--data", "/e" }));
+    try testing.expectEqualDeep(Args{ .run = .{ .data = "/d", .keychain_in_memory = true } }, parsed(&.{ "--keychain-in-memory", "--data", "/d" }));
+    try testing.expectEqualDeep(Args{ .run = .{ .keychain_in_memory = true } }, parsed(&.{"--keychain-in-memory"}));
+    // A flag where the directory should be is no directory: refused, never taken as one, so
+    // `--data --keychain-in-memory` cannot run on the Keychain of the Mac.
+    try testing.expectEqualDeep(Args.data_without_dir, parsed(&.{ "--data", "--keychain-in-memory" }));
+    try testing.expectEqualDeep(Args.data_without_dir, parsed(&.{ "--data", "--data", "/d" }));
+    try testing.expectEqualDeep(Args.data_without_dir, parsed(&.{ "--keychain-in-memory", "--data", "--verbose" }));
     try testing.expectEqualDeep(Args.data_without_dir, parsed(&.{"--data"}));
     try testing.expectEqualDeep(Args.data_without_dir, parsed(&.{ "--data", "/d", "--data" }));
     try testing.expectEqualDeep(Args{ .unknown = "--verbose" }, parsed(&.{"--verbose"}));

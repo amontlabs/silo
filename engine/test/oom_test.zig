@@ -173,10 +173,10 @@ fn writtenScope(sim: *SimSys) !void {
     var scope = try recorder.Scope.openWithSys(testing.allocator, &ops, "/r/c1", 1);
     defer scope.close();
     scope.segment_size_max = 400;
-    for (1..9) |n| try scope.append(t0 + @as(i64, @intCast(n)), .fact, "note", .{ .outside = "test" }, Note{ .n = n });
+    for (1..9) |n| try scope.append(t0 + @as(i64, @intCast(n)), "note", .{ .outside_fact = .recorder }, Note{ .n = n });
     try scope.commit();
-    try scope.append(t0 + 10, .fact, "note", .{ .outside = "test" }, Note{ .n = 10 });
-    try scope.append(t0 + 11, .fact, "note", .{ .outside = "test" }, Note{ .n = 11 });
+    try scope.append(t0 + 10, "note", .{ .outside_fact = .recorder }, Note{ .n = 10 });
+    try scope.append(t0 + 11, "note", .{ .outside_fact = .recorder }, Note{ .n = 11 });
     scope.closeFd();
 }
 
@@ -198,7 +198,7 @@ fn scopeWork(gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
         var scope = try recorder.Scope.openWithSys(gpa, ops, "/r/c1", 1);
         defer scope.close();
         scope.segment_size_max = 400;
-        try scope.append(t0 + 12, .fact, "note", .{ .outside = "test" }, Note{ .n = 12 });
+        try scope.append(t0 + 12, "note", .{ .outside_fact = .recorder }, Note{ .n = 12 });
         try scope.commit();
         const report = try scope.verify();
         try testing.expectEqual(recorder.Outcome.intact, report.outcome);

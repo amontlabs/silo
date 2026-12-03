@@ -328,7 +328,9 @@ test "a secret's value is in no file, snapshot, event, record line or export" {
     var tmp = try support.TmpDir.make("auth-canary");
     defer tmp.remove();
     var mock: drivers.MockDriver = .{};
-    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver() });
+    // Every peer is said to be the same program, so that no text of the record hangs on the
+    // path this test was built at, which holds digits that change with every build.
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .peer_auth = .{ .test_identity = &io.sim_sys.sim_peer } });
     var running = true;
     errdefer if (running) r.stop(gpa) catch {};
 
@@ -696,4 +698,41 @@ fn owedPeerKept(side: enum { shut, open }) !void {
         std.debug.print("{d} of {d} reads answered: the engine closed the script ({t}) to make room, with {d} connections owed nothing open\n", .{ answered, reads, side, loop.conns_max - 1 });
         return error.TestUnexpectedResult;
     }
+}
+
+/// How many times the engine asked who a peer is.
+var identities_read: std.atomic.Value(u32) = .init(0);
+
+fn countedPeerIdentity(ctx: *anyopaque, fd: sys.Fd, out: *io.peer_auth.Identity) void {
+    _ = identities_read.fetchAdd(1, .acq_rel);
+    sys.real.vtable.peerIdentity(ctx, fd, out);
+}
+
+test "who a peer is, is read once it first registers or calls: never for a connection that only reads or follows" {
+    var tmp = try support.TmpDir.make("auth-identify");
+    defer tmp.remove();
+    identities_read.store(0, .release);
+    var vtable = sys.real.vtable.*;
+    vtable.peerIdentity = countedPeerIdentity;
+    const ops: sys.Sys = .{ .ctx = sys.real.ctx, .vtable = &vtable };
+    var mock: drivers.MockDriver = .{};
+    const r = try support.Running.start(gpa, .{ .data = tmp.path(), .driver = mock.driver(), .ops = &ops });
+    defer r.stop(gpa) catch |err| std.debug.print("stop: {t}\n", .{err});
+    {
+        const reads = try client_mod.ReadClient.open(gpa, tmp.path(), .{});
+        defer reads.close();
+        for (0..3) |_| {
+            const got = try reads.readReply(&.{ .engine = .status });
+            gpa.destroy(got);
+        }
+        const fl = try client_mod.Follower.open(gpa, tmp.path(), .{});
+        defer fl.close();
+        _ = try fl.poll(10);
+    }
+    try testing.expectEqual(@as(u32, 0), identities_read.load(.acquire));
+    const cl = try client_mod.Client.open(gpa, tmp.path(), .{});
+    defer cl.close();
+    _ = try accepted(try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } }));
+    _ = try accepted(try cl.call(&.{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("other"), .network_mode = .limited } } }));
+    try testing.expectEqual(@as(u32, 1), identities_read.load(.acquire));
 }

@@ -17,7 +17,8 @@ let engineProgram: String = {
     return candidates.first { FileManager.default.isExecutableFile(atPath: $0) } ?? candidates[0]
 }()
 
-/// A `silo-engine` of its own, on a data directory of its own, stopped and removed at the end.
+/// A `silo-engine` of its own, on a data directory of its own, its secrets' values in its memory
+/// alone, stopped and removed at the end.
 final class EngineUnderTest {
     let folder: URL
     let dataDirectory: String
@@ -27,7 +28,8 @@ final class EngineUnderTest {
         folder = try Self.shortFolder()
         dataDirectory = folder.appendingPathComponent("d").path
         process.executableURL = URL(fileURLWithPath: engineProgram)
-        process.arguments = ["--data", dataDirectory]
+        // Secrets' values in the engine's memory: a test never reaches this Mac's Keychain.
+        process.arguments = ["--data", dataDirectory, "--keychain-in-memory"]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try process.run()
@@ -167,7 +169,10 @@ extension FFI {
             let again = SecretBytes(copying: Array("other".utf8))
             #expect(FFI.code { _ = try client.secretsAdd(name: "github", allowedHosts: ["api.github.com"], value: again) } == .duplicateSecretName)
             #expect(SecretBytesTests.allZero(again))
-            let noHosts = SecretBytes(copying: Array("x".utf8))
+            // A value no text of the record holds: `secrets.add` refuses one it holds before it
+            // reads the hosts (`secret-values-v2`), and the record holds the path of the program
+            // that called, whatever letters it has.
+            let noHosts = SecretBytes(copying: Array("Silo-Q7-no-hosts-value".utf8))
             #expect(FFI.code { _ = try client.secretsAdd(name: "npm", allowedHosts: [], value: noHosts) } == .emptyHosts)
             #expect(SecretBytesTests.allZero(noHosts))
             #expect(try client.secretsList().map(\.name) == ["github"])

@@ -16,11 +16,13 @@ const std = @import("std");
 const engine = @import("engine");
 const io = @import("io");
 const recorder = @import("recorder");
+const receipts = @import("receipts");
 const datadir = @import("datadir.zig");
 const secret_vault = @import("secret_vault.zig");
 
 const api = engine.api;
 const core = engine.core;
+const limits = core.limits;
 const sys = io.sys;
 const json = io.json;
 
@@ -45,6 +47,20 @@ pub const Recording = struct {
     segment_size_max: u64 = recorder.segment_size_max_default,
     /// `Options.unlabelled_catch_up`.
     unlabelled_catch_up: bool = false,
+    /// The buffers every scope makes its lines in, made at the start: writing an input's lines
+    /// to a scope that is open allocates nothing.
+    scratch: *recorder.Scratch,
+    /// The counts of the sources that number their lines into a computer's scope, made when the
+    /// first of them says hello (`countsFor`).
+    counts: std.AutoArrayHashMapUnmanaged(u64, *ScopeCounts) = .empty,
+    /// While a secret of the state has no value in the vault, the lines of computers' sources
+    /// are refused (`VaultGate`). The runtime sets it after every start and every input.
+    gated: bool = false,
+    /// The cutoffs of each computer's sources taken when an operation that takes a checkpoint
+    /// started, for the checkpoint's line: its moment is then, not when its line is written.
+    /// Held in place, so writing a line allocates nothing; kept across a catch-up for want of
+    /// memory, lost with the process.
+    pending_cuts: [limits.computers]PendingCut = @splat(.{}),
 
     pub const Options = struct {
         /// A segment is closed and the next one begun past this size: small, for a test that
@@ -78,6 +94,7 @@ pub const Recording = struct {
             .root = undefined,
             .root_len = 0,
             .engine_scope = undefined,
+            .scratch = undefined,
             .segment_size_max = opts.segment_size_max,
             .unlabelled_catch_up = opts.unlabelled_catch_up,
         };
@@ -99,10 +116,17 @@ pub const Recording = struct {
         if (!found) try ops.mkdirPrivate(self.rootZ());
         var rbuf: sys.PathBuf = undefined;
         try datadir.flushNewDir(ops, try dir.sub(&rbuf, "record"), self.rootZ(), !found);
+        self.scratch = try recorder.Scratch.init(gpa);
+        errdefer self.scratch.deinit();
         var buf: sys.PathBuf = undefined;
         self.engine_scope = try recorder.Scope.openWithSys(gpa, ops, try sys.pathZ(&buf, "{s}/engine", .{self.rootZ()}), 0);
         self.engine_scope.segment_size_max = self.segment_size_max;
-        errdefer self.close();
+        self.engine_scope.scratch = self.scratch;
+        errdefer self.closeScopes();
+        // Room for every computer the state can hold, so that writing to their scopes
+        // allocates nothing.
+        try self.computers.ensureTotalCapacity(gpa, limits.computers);
+        try self.used.ensureTotalCapacity(gpa, limits.computers);
         const names = ops.listDir(gpa, self.rootZ()) catch |err| switch (err) {
             error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
             error.NameTooLong => return error.NameTooLong,
@@ -120,6 +144,13 @@ pub const Recording = struct {
     }
 
     pub fn close(self: *Recording) void {
+        self.closeScopes();
+        self.scratch.deinit();
+    }
+
+    fn closeScopes(self: *Recording) void {
+        for (self.counts.values()) |c| c.destroy(self.gpa);
+        self.counts.deinit(self.gpa);
         self.engine_scope.close();
         for (self.computers.values()) |s| {
             s.close();
@@ -129,6 +160,96 @@ pub const Recording = struct {
         self.used.deinit(self.gpa);
     }
 
+    /// Checks the stored text using the same rules as a record read. The scope walker reads
+    /// one checked block at a time and the visitor keeps only one parsed line. A line that does
+    /// not read as a record line, and a scope whose lines do not read in order (damage, or lines
+    /// of a newer version), are searched as they are stored, every form of the value in their
+    /// bytes: one bad line never stops a value from being added, and never lets one through.
+    pub fn holdsValue(self: *const Recording, value: []const u8) recorder.QueryError!bool {
+        var forms: secret_vault.Forms = undefined;
+        forms.fill(value);
+        defer forms.wipe();
+        var scan: ValueScan = .{ .forms = &forms, .arena = .init(self.gpa) };
+        defer scan.arena.deinit();
+        if (try scopeHolds(self.gpa, &self.engine_scope, &scan)) return true;
+        for (self.computers.values()) |scope| {
+            if (try scopeHolds(self.gpa, scope, &scan)) return true;
+        }
+        return false;
+    }
+
+    fn scopeHolds(gpa: std.mem.Allocator, scope: *const recorder.Scope, scan: *ValueScan) recorder.QueryError!bool {
+        scope.walk(gpa, 1, .{}, scan, ValueScan.visit) catch |err| switch (err) {
+            error.Damaged, error.VersionUnsupported => return rawHolds(scope, scan.forms),
+            error.OutOfMemory, error.ReadFailed, error.NameTooLong => |e| return e,
+        };
+        return scan.found;
+    }
+
+    /// Whether any form of the value is in the bytes of the files of `scope`, read as they are,
+    /// a part at a time, each part overlapping the last by the longest form.
+    fn rawHolds(scope: *const recorder.Scope, forms: *const secret_vault.Forms) recorder.QueryError!bool {
+        const ops = scope.ops;
+        const dir = scope.dirZ();
+        const names = ops.listDir(scope.gpa, dir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return error.ReadFailed,
+        };
+        defer sys.freeNames(scope.gpa, names);
+        var longest: usize = 0;
+        for (forms.slices()) |f| longest = @max(longest, f.len);
+        const chunk = 1 << 20;
+        const buf = try scope.gpa.alloc(u8, chunk + longest);
+        defer {
+            std.crypto.secureZero(u8, buf);
+            scope.gpa.free(buf);
+        }
+        for (names) |name| {
+            var pbuf: sys.PathBuf = undefined;
+            const path = sys.pathZ(&pbuf, "{s}/{s}", .{ dir, name }) catch |err| switch (err) {
+                error.NameTooLong => return error.NameTooLong,
+            };
+            const fd = ops.open(path, .read) catch |err| switch (err) {
+                // Not a file: a directory or a link has no record bytes.
+                error.AccessDenied => continue,
+                error.NotFound, error.OpenFailed, error.AlreadyExists => return error.ReadFailed,
+                error.NameTooLong => return error.NameTooLong,
+            };
+            defer ops.close(fd);
+            var kept: usize = 0;
+            var offset: u64 = 0;
+            while (true) {
+                const got = ops.preadFull(fd, buf[kept..][0..chunk], offset) catch |err| switch (err) {
+                    error.ReadFailed => return error.ReadFailed,
+                };
+                if (got == 0) break;
+                if (forms.foundIn(buf[0 .. kept + got])) return true;
+                offset += got;
+                const end = kept + got;
+                kept = @min(longest, end);
+                std.mem.copyForwards(u8, buf[0..kept], buf[end - kept .. end]);
+            }
+        }
+        return false;
+    }
+
+    const ValueScan = struct {
+        forms: *const secret_vault.Forms,
+        arena: std.heap.ArenaAllocator,
+        found: bool = false,
+
+        fn visit(scan: *ValueScan, line: *const recorder.Line) recorder.QueryError!bool {
+            _ = scan.arena.reset(.retain_capacity);
+            const parsed = receipts.parseLines(scan.arena.allocator(), line.bytes) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // A line that does not read: its bytes as they are stored.
+                error.Damaged => &.{},
+            };
+            scan.found = if (parsed.len == 1) receipts.anyString(parsed, scan.forms, secret_vault.Forms.foundIn) else scan.forms.foundIn(line.bytes);
+            return !scan.found;
+        }
+    };
+
     fn filterText(ctx: *const anyopaque, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
         const vault: *const secret_vault.Vault = @ptrCast(@alignCast(ctx));
         if (!vault.appearsIn(text)) return null;
@@ -137,7 +258,7 @@ pub const Recording = struct {
 
     /// The filter every string value of a line passes through.
     pub fn filter(self: *const Recording) json.Filter {
-        return .{ .ctx = self.vault, .filter_fn = filterText, .gpa = self.gpa };
+        return .{ .ctx = self.vault, .filter_fn = filterText, .gpa = self.scratch.allocator() };
     }
 
     pub fn scopeFor(self: *Recording, computer: u64) OpenError!*recorder.Scope {
@@ -148,9 +269,24 @@ pub const Recording = struct {
         errdefer self.gpa.destroy(scope);
         scope.* = try recorder.Scope.openWithSys(self.gpa, self.dir.ops, p, computer);
         scope.segment_size_max = self.segment_size_max;
+        scope.scratch = self.scratch;
         errdefer scope.close();
         try self.computers.put(self.gpa, computer, scope);
         return scope;
+    }
+
+    /// The counts of the sources of `computer`'s scope, taken up from its lines the first time
+    /// (`recorder.counts`). A source's frames go to it, and so do its notices: its hello, its
+    /// death and the awake time that passes.
+    pub fn countsFor(self: *Recording, computer: u64) (OpenError || recorder.QueryError)!*ScopeCounts {
+        if (self.counts.get(computer)) |c| return c;
+        const scope = try self.scopeFor(computer);
+        try self.counts.ensureUnusedCapacity(self.gpa, 1);
+        const c = try ScopeCounts.create(self.gpa, scope, self.filter(), &self.gated);
+        errdefer c.destroy(self.gpa);
+        try c.log.recover(self.gpa, &c.counts);
+        self.counts.putAssumeCapacity(computer, c);
+        return c;
     }
 
     /// The scope of a computer whose record exists in this history, without making one.
@@ -207,10 +343,11 @@ pub const Recording = struct {
         const first = range.first;
         const last = range.last;
         self.tick += 1;
-        var touched: std.ArrayList(*recorder.Scope) = .empty;
-        defer touched.deinit(self.gpa);
-        var dropped: std.ArrayList(u64) = .empty;
-        defer dropped.deinit(self.gpa);
+        // An input touches the engine's scope and at most one computer's for each of its events.
+        var touched_buf: [limits.events_per_input_max + 1]*recorder.Scope = undefined;
+        var touched: std.ArrayList(*recorder.Scope) = .initBuffer(&touched_buf);
+        var dropped_buf: [limits.events_per_input_max]u64 = undefined;
+        var dropped: std.ArrayList(u64) = .initBuffer(&dropped_buf);
         var unlabelled_buf: api.Event = undefined;
         var seq = first;
         while (seq <= last) : (seq += 1) {
@@ -221,16 +358,47 @@ pub const Recording = struct {
                 const scope = try self.scopeFor(c);
                 try self.used.put(self.gpa, c, self.tick);
                 if (!catching_up or scope.last_engine_event < seq) {
-                    try self.writeEvent(scope, wall_ns, seq, event);
-                    try addTouched(self.gpa, &touched, scope);
+                    // A checkpoint's line names, for each count of its computer's sources, the
+                    // last line before its moment: a receipt cuts each source there. A line
+                    // written again after a stop names none: the counts then hold lines written
+                    // after the moment, and a receipt cuts by the line's place.
+                    var cut_buf: [recorder.counts.origins_max]recorder.counts.Cutoff = undefined;
+                    const cutoffs: []const recorder.counts.Cutoff = switch (event.*) {
+                        .computer_checkpoint => self.takePendingCut(c, &cut_buf) orelse
+                            if (!catching_up) (if (self.counts.get(c)) |sc| sc.counts.cutoffs(&cut_buf) else &.{}) else &.{},
+                        .operation_started => |e| blk: {
+                            // An operation that takes a checkpoint: its moment is now.
+                            if (!catching_up) switch (e.kind) {
+                                .create_checkpoint, .restore_checkpoint => self.holdPendingCut(c, e.op),
+                                .drop, .setup, .start, .stop, .pause, .@"resume", .set_mode, .allow_host, .revoke_host => {},
+                                .attach_secret, .detach_secret, .delete_secret, .fork, .open_link, .open_port, .close_port => {},
+                            };
+                            break :blk &.{};
+                        },
+                        // An operation over, its checkpoint's line written or never to be, and a
+                        // computer gone: what was held for them is given back.
+                        .operation_finished => |e| blk: {
+                            self.releasePendingCut(c, e.op);
+                            break :blk &.{};
+                        },
+                        .computer_dropped => blk: {
+                            self.releasePendingCut(c, null);
+                            break :blk &.{};
+                        },
+                        .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed => &.{},
+                    };
+                    try self.writeEventCut(scope, wall_ns, seq, event, cutoffs);
+                    try addTouched(&touched, scope);
                 }
             }
             if (!catching_up or self.engine_scope.last_engine_event < seq) {
                 try self.writeEvent(&self.engine_scope, wall_ns, seq, event);
-                try addTouched(self.gpa, &touched, &self.engine_scope);
+                try addTouched(&touched, &self.engine_scope);
             }
             switch (event.*) {
-                .computer_dropped => |e| try dropped.append(self.gpa, @backingInt(e.computer)),
+                .computer_dropped => |e| dropped.appendBounded(@backingInt(e.computer)) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                },
                 .session_registered, .session_evicted, .call_refused, .computer_added, .computer_state, .computer_checkpoint, .network_mode, .host_allowed, .host_revoked, .secret_added, .secret_host, .secret_attached, .secret_detached, .secret_deleted, .link_requested, .link_resolved, .port_opening, .port_state, .port_closed, .operation_started, .operation_finished => {},
             }
         }
@@ -265,27 +433,186 @@ pub const Recording = struct {
         }
     }
 
-    fn addTouched(gpa: std.mem.Allocator, list: *std.ArrayList(*recorder.Scope), s: *recorder.Scope) error{OutOfMemory}!void {
+    /// Keeps the cutoffs of `computer`'s sources now, for its next checkpoint's line.
+    fn holdPendingCut(self: *Recording, computer: u64, op: api.OperationId) void {
+        const sc = self.counts.get(computer) orelse return;
+        var slot: ?*PendingCut = null;
+        for (&self.pending_cuts) |*p| {
+            if (p.computer == computer) {
+                slot = p;
+                break;
+            }
+            if (slot == null and p.computer == 0) slot = p;
+        }
+        const p = slot orelse return;
+        p.computer = computer;
+        p.op = op;
+        p.len = sc.counts.cutoffs(&p.cuts).len;
+    }
+
+    /// Gives back what was held for `computer`: for the operation `op` alone, or, with null,
+    /// whatever was held, as when the computer is dropped.
+    fn releasePendingCut(self: *Recording, computer: u64, op: ?api.OperationId) void {
+        for (&self.pending_cuts) |*p| {
+            if (p.computer != computer) continue;
+            if (op) |o| if (p.op != o) continue;
+            p.* = .{};
+        }
+    }
+
+    /// The cutoffs kept for `computer`'s checkpoint, copied into `buf`, and given up.
+    fn takePendingCut(self: *Recording, computer: u64, buf: *[recorder.counts.origins_max]recorder.counts.Cutoff) ?[]const recorder.counts.Cutoff {
+        for (&self.pending_cuts) |*p| if (p.computer == computer) {
+            @memcpy(buf[0..p.len], p.cuts[0..p.len]);
+            const n = p.len;
+            p.* = .{};
+            return buf[0..n];
+        };
+        return null;
+    }
+
+    fn addTouched(list: *std.ArrayList(*recorder.Scope), s: *recorder.Scope) error{OutOfMemory}!void {
         for (list.items) |t| if (t == s) return;
-        try list.append(gpa, s);
+        list.appendBounded(s) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    }
+
+    /// Writes, in the engine's record, who the peer of a connection is, as the kernel and its
+    /// code say (`who-can-call-the-engine-v2`): a fact the recorder sees outside every computer.
+    /// It is written when the connection first registers or calls, and becomes durable with the
+    /// lines of the input that follows.
+    pub fn recordCaller(self: *Recording, wall_ns: i64, session: u64, id: *const io.peer_auth.Identity) WriteError!void {
+        const Fields = struct {
+            id: *const io.peer_auth.Identity,
+            session: u64,
+            text_filter: json.Filter,
+
+            fn opt(jw: *json.Stringify, text: ?[]const u8, through: json.Filter) json.Error!void {
+                if (text) |t| try json.writeString(jw, t, through) else try jw.write(null);
+            }
+
+            pub fn writeFields(f: @This(), jw: *json.Stringify) json.Error!void {
+                try jw.objectField("session");
+                try jw.write(f.session);
+                try jw.objectField("caller_known");
+                try jw.write(f.id.known);
+                try jw.objectField("pid");
+                try jw.write(f.id.pid);
+                try jw.objectField("path");
+                try opt(jw, f.id.path(), f.text_filter);
+                try jw.objectField("signing");
+                try jw.write(f.id.signing.name());
+                try jw.objectField("identifier");
+                try opt(jw, f.id.identifier(), f.text_filter);
+                try jw.objectField("team_id");
+                try opt(jw, f.id.team(), f.text_filter);
+                try jw.objectField("signature_valid");
+                try jw.write(f.id.valid);
+            }
+        };
+        const scope = &self.engine_scope;
+        const time_ns = @max(wall_ns, scope.last_time_ns orelse wall_ns);
+        scope.append(time_ns, "caller", .{ .outside_fact = .recorder }, Fields{ .id = id, .session = session, .text_filter = self.filter() }) catch |err| switch (err) {
+            error.WriteFailed, error.LineTooLong => return error.WriteFailed,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    }
+
+    /// Writes, in the engine's record, that the values of secrets are kept in the login
+    /// Keychain, not the data protection Keychain, which refused this development build: a
+    /// fact of where they are, for whoever reads the record.
+    pub fn recordKeychainStore(self: *Recording, wall_ns: i64, store: io.keychain.Store) WriteError!void {
+        const Fields = struct {
+            store: io.keychain.Store,
+
+            pub fn writeFields(f: @This(), jw: *json.Stringify) json.Error!void {
+                try jw.objectField("store");
+                try jw.write(@tagName(f.store));
+                try jw.objectField("why");
+                try jw.write("the data protection Keychain refused this build, signed ad hoc, for want of an entitlement");
+            }
+        };
+        const scope = &self.engine_scope;
+        const time_ns = @max(wall_ns, scope.last_time_ns orelse wall_ns);
+        scope.append(time_ns, "keychain_store", .{ .outside_fact = .recorder }, Fields{ .store = store }) catch |err| switch (err) {
+            error.WriteFailed, error.LineTooLong => return error.WriteFailed,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        scope.commit() catch |err| switch (err) {
+            error.WriteFailed, error.LineTooLong => return error.WriteFailed,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
     }
 
     fn writeEvent(self: *Recording, scope: *recorder.Scope, wall_ns: i64, seq: u64, event: *const api.Event) WriteError!void {
+        return self.writeEventCut(scope, wall_ns, seq, event, &.{});
+    }
+
+    fn writeEventCut(self: *Recording, scope: *recorder.Scope, wall_ns: i64, seq: u64, event: *const api.Event, cutoffs: []const recorder.counts.Cutoff) WriteError!void {
         const Fields = struct {
             event: *const api.Event,
             filter: json.Filter,
+            cutoffs: []const recorder.counts.Cutoff,
 
             pub fn writeFields(f: @This(), jw: *json.Stringify) json.Error!void {
                 try writeEventFields(jw, f.event, f.filter);
+                if (f.cutoffs.len == 0) return;
+                try jw.objectField("source_counts");
+                try jw.beginArray();
+                for (f.cutoffs) |cut| {
+                    try jw.beginObject();
+                    try jw.objectField("count");
+                    try jw.write(cut.count);
+                    try jw.objectField("last");
+                    try jw.write(cut.last);
+                    try jw.endObject();
+                }
+                try jw.endArray();
             }
         };
-        scope.append(wall_ns, .fact, @tagName(std.meta.activeTag(event.*)), .{ .engine_event = .{ .seq = seq, .history = self.history } }, Fields{
+        scope.append(wall_ns, @tagName(std.meta.activeTag(event.*)), .{ .engine_event = .{ .seq = seq, .history = self.history } }, Fields{
             .event = event,
             .filter = self.filter(),
+            .cutoffs = cutoffs,
         }) catch |err| switch (err) {
             error.WriteFailed, error.LineTooLong => return error.WriteFailed,
             error.OutOfMemory => return error.OutOfMemory,
         };
+    }
+};
+
+const PendingCut = struct {
+    computer: u64 = 0,
+    /// The operation that took them: given back when it finishes, and when no other does.
+    op: api.OperationId = undefined,
+    cuts: [recorder.counts.origins_max]recorder.counts.Cutoff = undefined,
+    len: usize = 0,
+};
+
+/// The counts of the sources of one computer's scope, with the log they write through and the
+/// buffer a line's fields are read into.
+pub const ScopeCounts = struct {
+    log: recorder.counts.ScopeLog,
+    counts: recorder.counts.Counts(recorder.counts.ScopeLog),
+    fields: []u8,
+
+    /// A source with nothing to say heartbeats more often than this: past it, a silence.
+    pub const silence_after_ns: u64 = 60 * std.time.ns_per_s;
+
+    fn create(gpa: std.mem.Allocator, scope: *recorder.Scope, filter: json.Filter, gate: *const bool) error{OutOfMemory}!*ScopeCounts {
+        const c = try gpa.create(ScopeCounts);
+        errdefer gpa.destroy(c);
+        // A line's fields, read into values: several times the frame's size.
+        c.fields = try gpa.alloc(u8, 8 * recorder.counts.frame_size_max);
+        c.log = .{ .scope = scope, .filter = filter, .gate = gate };
+        c.counts = .init(&c.log, c.fields, silence_after_ns);
+        return c;
+    }
+
+    fn destroy(c: *ScopeCounts, gpa: std.mem.Allocator) void {
+        gpa.free(c.fields);
+        gpa.destroy(c);
     }
 };
 
@@ -433,7 +760,7 @@ test "a history's directory found after a stop is made durable before a line is 
         defer dir.release();
         var rec = try Recording.open(testing.allocator, &dir, &vault, test_history);
         defer rec.close();
-        try rec.engine_scope.append(1_764_288_000_000_000_000, .fact, "note", .{ .outside = "test" }, Note{ .n = 1 });
+        try rec.engine_scope.append(1_764_288_000_000_000_000, "note", .{ .outside_fact = .recorder }, Note{ .n = 1 });
         try rec.engine_scope.commit();
     }
     // The machine stops: what was committed is there after it.

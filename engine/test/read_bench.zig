@@ -149,7 +149,7 @@ fn writeRecord(gpa: std.mem.Allocator, dir: [:0]const u8, computer: u64, lines: 
         const is_cp = n % checkpoint_every == 0;
         if (is_cp) checkpoints += 1;
         const time = t0 + @as(i64, @intCast(n)) * std.time.ns_per_ms;
-        try scope.append(time, .fact, if (is_cp) "computer_checkpoint" else "tool_call", .{ .outside = "bench" }, Fields{ .checkpoint = if (is_cp) checkpoints else null, .n = n });
+        try scope.append(time, if (is_cp) "computer_checkpoint" else "tool_call", .{ .outside_fact = .recorder }, Fields{ .checkpoint = if (is_cp) checkpoints else null, .n = n });
         if (n % 4096 == 0) try scope.commit();
     }
     try scope.commit();

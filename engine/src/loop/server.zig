@@ -43,6 +43,9 @@ pub const PeerAuth = struct {
     /// For tests that change who may call while the engine runs: asked first, and the peer is
     /// refused when it says no. The check of the user above runs after it all the same.
     test_gate: ?*const std.atomic.Value(bool) = null,
+    /// For tests: who every peer is recorded as, in place of what the kernel and its code say,
+    /// so that what a test's record holds does not hang on where its program was built.
+    test_identity: ?*const io.peer_auth.Identity = null,
 
     pub fn allows(self: PeerAuth, ops: *const sys.Sys, fd: sys.Fd) bool {
         if (self.test_gate) |gate| if (!gate.load(.acquire)) return false;
@@ -72,6 +75,10 @@ pub const Options = struct {
     /// The machine the engine's files and clocks are on (`core-and-its-loop-simulated`): the
     /// real one, or a simulated one for a test. Sockets are always the real machine's.
     ops: *const sys.Sys = &sys.real,
+    /// Where the values of secrets are kept across restarts (`secret-values-v2`): the Mac's
+    /// Keychain, which only `silo-engine` gives, or, when null, a Keychain in the engine's memory
+    /// that lives as long as it does. So no test ever reaches the Keychain of the Mac it runs on.
+    keychain: ?*const io.keychain.Keychain = null,
 };
 
 pub const StartError = runtime.OpenError || error{ ListenFailed, OutOfMemory, OpenFailed };
@@ -96,6 +103,9 @@ pub const Stats = struct {
     /// Results of effects the engine answers itself that the sink had no place for. It keeps
     /// one for every operation under way, so this stays 0.
     results_refused: Count = .init(0),
+    /// Newcomers refused with `engine_unreachable`: every place was taken by a connection
+    /// owed answers, sending a frame or following, none of which is closed to make room.
+    refused_full: Count = .init(0),
     /// Connections that could not be taken: the process had no descriptor left, or `accept`
     /// failed. Each pauses taking connections for `accept_pause_ms`.
     accepts_failed: Count = .init(0),
@@ -145,6 +155,9 @@ const Conn = struct {
     /// The peer ended its side between two frames while answers were still waiting: nothing more
     /// is read, what is waiting is sent, and then the connection is closed.
     draining: bool = false,
+    /// Whether the engine's record says who the peer is yet: read when it first registers or
+    /// calls, never for a connection that only reads or follows.
+    caller_recorded: bool = false,
 
     fn live(c: *const Conn) bool {
         return c.fd >= 0;
@@ -192,7 +205,7 @@ pub const Engine = struct {
         self.gpa = gpa;
         self.opts = opts;
         self.ops = opts.ops;
-        try self.rt.open(gpa, opts.ops, .{ .data = opts.data, .save_every = opts.save_every, .crash_after_flushes = opts.crash_after_flushes });
+        try self.rt.open(gpa, opts.ops, .{ .data = opts.data, .save_every = opts.save_every, .crash_after_flushes = opts.crash_after_flushes, .keychain = opts.keychain });
         errdefer self.rt.close(.crash);
         self.wake = try sys.Wake.init();
         errdefer self.wake.deinit();
@@ -458,7 +471,15 @@ pub const Engine = struct {
             },
         };
         const slot = self.freeSlot() orelse {
+            // Every place is busy: the newcomer is told the engine cannot take it, and its
+            // client tries again, rather than a busy peer losing what it is owed.
             self.gpa.destroy(in);
+            self.stats.add(.refused_full, 1);
+            const body: api.ErrorMsg = .{ .code = .engine_unreachable };
+            const bytes = socket.encodeMessage(self.out_buf, .error_msg, 0, 0, &body);
+            _ = socket.sendSome(fd, bytes) catch |err| switch (err) {
+                error.SendFailed => 0,
+            };
             socket.close(fd);
             return;
         };
@@ -467,22 +488,17 @@ pub const Engine = struct {
     }
 
     /// A free connection, or one closed to make room: idle connections never keep a caller out.
-    /// A follower, and a connection in the middle of a frame, is never closed for it. Of the
-    /// others, the one whose close loses least goes, and among those alike the one active least
-    /// recently.
+    /// Only a connection that loses nothing by its close goes, the one active least recently:
+    /// never a follower, one in the middle of a frame, one owed answers, or one whose peer ended
+    /// its side and is owed answers (`mvp-api-v3`). With none, there is no room.
     fn freeSlot(self: *Engine) ?*Conn {
         var idlest: ?*Conn = null;
-        var idlest_loss: u2 = 0;
         for (&self.conns) |*c| {
             if (!c.live()) return c;
             if (c.follow != null or c.frame_started_ns != null) continue;
-            const loss = lossOfClosing(c);
-            if (idlest) |best| {
-                if (loss > idlest_loss) continue;
-                if (loss == idlest_loss and c.last_active_ns >= best.last_active_ns) continue;
-            }
+            if (lossOfClosing(c) > 0) continue;
+            if (idlest) |best| if (c.last_active_ns >= best.last_active_ns) continue;
             idlest = c;
-            idlest_loss = loss;
         }
         const c = idlest orelse return null;
         self.stats.add(.closed_idle, 1);
@@ -584,13 +600,12 @@ pub const Engine = struct {
             };
             const n = got orelse return;
             if (n == 0) {
-                // The peer ended its side: mid-frame a frame cut short; between frames a goodbye,
-                // after which it still reads what it is owed, as a script that sends its frames
-                // and ends what it writes does. It follows no more.
+                // The peer ended its side. Discard any partial frame and drain replies owed
+                // for complete requests. The peer follows no more.
                 const mid_frame = c.in_len > 0;
                 if (mid_frame) self.stats.add(.closed_bad_frames, 1);
                 self.wipeFrame(c);
-                if (!mid_frame and c.pending() > 0) {
+                if (c.pending() > 0) {
                     c.draining = true;
                     c.follow = null;
                     return;
@@ -676,6 +691,24 @@ pub const Engine = struct {
     /// A register or a mutating request: the runtime seals, validates, guards and applies it,
     /// and answers the caller only once it is durable.
     fn call(self: *Engine, c: *Conn, msg: *const socket.Message) RunError!void {
+        // Who calls is in the record before the first input of the connection is.
+        if (!c.caller_recorded) {
+            const wall = self.ops.wallNs() catch |err| switch (err) {
+                error.ClockFailed => return error.ClockFailed,
+            };
+            var caller: io.peer_auth.Identity = undefined;
+            if (self.opts.peer_auth.test_identity) |id| caller = id.* else self.ops.peerIdentity(c.fd, &caller);
+            self.rt.recording.recordCaller(wall, msg.header.session, &caller) catch |err| switch (err) {
+                error.WriteFailed => return error.WriteFailed,
+                // No memory to write who calls: the call is not taken, and its client tries
+                // again.
+                error.OutOfMemory => {
+                    self.stats.add(.closed_out_of_memory, 1);
+                    return self.closeConn(c);
+                },
+            };
+            c.caller_recorded = true;
+        }
         try self.rt.call(self.opts.origin, msg.header, msg.body, CallSink{ .engine = self, .c = c, .msg = msg });
     }
 
@@ -1074,7 +1107,10 @@ pub const Engine = struct {
                 },
             },
             .record => |r| switch (r) {
-                .query => |q| return self.recordQuery(&q),
+                .query => |q| {
+                    if (!self.rt.vaultComplete()) return self.refuse(.not_allowed);
+                    return self.recordQuery(&q);
+                },
                 .head => |h| {
                     const scope = if (h.computer) |id| self.rt.recording.existingScope(@backingInt(id)) orelse {
                         if (indexOf(&st.computers, id) == null) return self.refuse(.unknown_computer);
@@ -1107,7 +1143,9 @@ pub const Engine = struct {
                     return .reply;
                 },
             },
-            .receipts => |rc| switch (rc) {
+            // While a secret of the state has no value in the vault, record text is not handed
+            // out: what to take out of it is not known (`VaultGate`).
+            .receipts => |rc| if (!self.rt.vaultComplete()) return self.refuse(.not_allowed) else switch (rc) {
                 .list => |l| return self.receiptsList(&l),
                 .get => |g| return self.receiptGet(&g),
                 .@"export" => |e| return self.receiptExport(&e),
@@ -1190,6 +1228,12 @@ pub const Engine = struct {
 
         fn taken(p: *const Indexed) []const receipt_index.Taken {
             return p.index.taken.items;
+        }
+
+        fn parentOfTaken(p: *const Indexed, mark: receipt_index.Taken) ?receipt_index.Taken {
+            const parent = mark.parent orelse return null;
+            const at = p.index.takenOf(parent) orelse return null;
+            return p.taken()[at];
         }
     };
 
@@ -1327,11 +1371,11 @@ pub const Engine = struct {
         const taken = p.taken();
         for (taken) |m| {
             if (l.after) |a| if (m.checkpoint <= @backingInt(a)) continue;
-            // The receipt named by a checkpoint ends at its first line, and starts after the
-            // checkpoint taken before that one, or at the record's first line.
+            // The receipt named by a checkpoint ends at its first line and starts at its parent
+            // in this record, if it has one.
             const at = p.index.takenOf(m.checkpoint).?;
             const to = taken[at];
-            const from: ?receipt_index.Taken = if (at == 0) null else taken[at - 1];
+            const from: ?receipt_index.Taken = p.parentOfTaken(taken[at]);
             if (l.since_ns) |since| if (to.time_ns < since) continue;
             if (l.until_ns) |until| if (to.time_ns >= until) continue;
             if (out.rows.isFull()) {
@@ -1371,21 +1415,25 @@ pub const Engine = struct {
         }
     };
 
-    const Resolved = struct { receipt: receipts.Receipt, computer: api.ComputerId };
+    /// A receipt found: its summary, and its lines, or, for an export, none, with the pieces of
+    /// the record that hold them.
+    const Resolved = struct { receipt: receipts.Receipt, computer: api.ComputerId, pieces: []const Piece };
+    /// Whether a receipt's lines are read and kept, or left in the record for a `PieceSource`.
+    const LinesWanted = enum { kept, left };
     const Resolution = union(enum) { ok: Resolved, refused: api.ErrorCode };
 
     /// The receipt `target` names, for `receipts.get` and `receipts.export` alike: the one that
     /// ends at a checkpoint, or the span between two.
-    fn resolveReceipt(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, target: api.ReceiptGet) error{OutOfMemory}!Resolution {
+    fn resolveReceipt(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, target: api.ReceiptGet, wanted: LinesWanted) error{OutOfMemory}!Resolution {
         return switch (target) {
-            .by_id => |id| self.findReceipt(arena, loaded, id),
-            .between => |b| self.receiptAcross(arena, loaded, b),
+            .by_id => |id| self.findReceipt(arena, loaded, id, wanted),
+            .between => |b| self.receiptAcross(arena, loaded, b, wanted),
         };
     }
 
     /// The receipt named `id`, searched for in every computer's record of this history. A record
     /// that does not read is said so by name, never taken for one without the receipt.
-    fn findReceipt(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, id: api.ReceiptId) error{OutOfMemory}!Resolution {
+    fn findReceipt(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, id: api.ReceiptId, wanted: LinesWanted) error{OutOfMemory}!Resolution {
         for (self.rt.recording.computers.keys()) |computer| {
             const p = switch (try self.indexed(arena, @fromBackingInt(computer))) {
                 .refused => |code| return .{ .refused = code },
@@ -1393,24 +1441,148 @@ pub const Engine = struct {
             };
             const at = p.index.takenOf(@backingInt(id)) orelse continue;
             const taken = p.taken();
-            return self.receiptOfSpan(arena, loaded, &p, if (at == 0) null else taken[at - 1], &p, taken[at], @fromBackingInt(computer));
+            return self.receiptOfSpan(arena, loaded, &p, p.parentOfTaken(taken[at]), taken[at], @fromBackingInt(computer), wanted);
         }
         return .{ .refused = .unknown_receipt };
     }
 
-    /// The receipt of the lines of `p` after the line of `from`, or from its first line, up to
-    /// and with the line of `to`. `from` is a checkpoint of the record of `from_p`.
-    fn receiptOfSpan(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, from_p: *const Indexed, from: ?receipt_index.Taken, p: *const Indexed, to: receipt_index.Taken, computer: api.ComputerId) error{OutOfMemory}!Resolution {
-        const lines = switch (try self.spanOf(arena, loaded, p, if (from) |f| f.at.seq else 0, to.at.seq)) {
+    fn receiptOfSpan(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, p: *const Indexed, from: ?receipt_index.Taken, to: receipt_index.Taken, computer: api.ComputerId, wanted: LinesWanted) error{OutOfMemory}!Resolution {
+        const pieces = switch (try self.causalPieces(arena, p, from, to)) {
             .refused => |code| return .{ .refused = code },
-            .ok => |lines| lines,
+            .ok => |pieces| pieces,
         };
-        return self.receiptOf(arena, loaded, from_p, from, p, to, computer, lines);
+        return self.receiptOf(arena, loaded, p, from, p, to, computer, pieces, wanted);
+    }
+
+    /// Read the record stretches on the path from `from` to `to`. A restore begins a new
+    /// stretch at the restore line, which names both the checkpoint left and the one resumed.
+    /// A stretch of one computer's record a receipt holds: the lines after `after` up to `upto`;
+    /// with `cut`, for a checkpoint that names cutoffs of its sources' counts, those read from
+    /// `cut.look_after`, one stretch further back and never across a restore, that
+    /// `receipts.inStretch` keeps, by the cutoffs the lines at `cut.end` and `cut.from` name.
+    const Piece = struct {
+        p: Indexed,
+        after: u64,
+        upto: u64,
+        cut: ?struct { look_after: u64, end: recorder.Located, from: ?recorder.Located } = null,
+
+        fn readAfter(pc: *const Piece) u64 {
+            return if (pc.cut) |c| c.look_after else pc.after;
+        }
+    };
+    const PiecesRead = union(enum) { ok: []const Piece, refused: api.ErrorCode };
+
+    /// The stretches of `p`'s record on the path from `from` to `to`, oldest first. A restore
+    /// begins a new stretch at the line that says so, which names both the checkpoint left and
+    /// the one gone back to.
+    fn causalPieces(self: *Engine, arena: std.mem.Allocator, p: *const Indexed, from: ?receipt_index.Taken, to: receipt_index.Taken) error{OutOfMemory}!PiecesRead {
+        var pieces: std.ArrayList(Piece) = .empty;
+        const start_seq = if (from) |f| f.at.seq else 0;
+        var end = to;
+        while (end.at.seq != start_seq) {
+            if (end.at.seq < start_seq) return .{ .refused = .unknown_checkpoint };
+            const previous = p.parentOfTaken(end);
+            const previous_seq = if (previous) |parent| parent.at.seq else 0;
+            if (previous_seq >= end.at.seq) return .{ .refused = .log_damaged };
+            if (previous_seq < start_seq) return .{ .refused = .unknown_checkpoint };
+            const after = @max(previous_seq, end.restored_at -| 1);
+            // The cutoffs of both checkpoints, each line read once and let go: a span of many
+            // checkpoints holds none of their lines.
+            const end_cuts = switch (try self.cutsAt(p, end.at)) {
+                .refused => |code| return .{ .refused = code },
+                .ok => |cuts| cuts,
+            };
+            const from_cuts: receipts.Cutoffs = if (previous) |pv| switch (try self.cutsAt(p, pv.at)) {
+                .refused => |code| return .{ .refused = code },
+                .ok => |cuts| cuts,
+            } else .{};
+            const last = if (pieces.items.len > 0) &pieces.items[pieces.items.len - 1] else null;
+            if (receipts.cutByNumbers(&from_cuts, &end_cuts)) {
+                const before_previous = if (previous) |pv| (if (p.parentOfTaken(pv)) |pp| pp.at.seq else 0) else 0;
+                try pieces.append(arena, .{ .p = p.*, .after = after, .upto = end.at.seq, .cut = .{
+                    .look_after = @max(before_previous, end.restored_at -| 1),
+                    .end = end.at,
+                    .from = if (previous) |pv| pv.at else null,
+                } });
+            } else if (last != null and last.?.after == end.at.seq and last.?.cut == null) {
+                // Adjacent stretches share one record read.
+                last.?.after = after;
+            } else {
+                try pieces.append(arena, .{ .p = p.*, .after = after, .upto = end.at.seq });
+            }
+            end = previous orelse break;
+        }
+        std.mem.reverse(Piece, pieces.items);
+        return .{ .ok = pieces.items };
+    }
+
+    const CutsRead = union(enum) { ok: receipts.Cutoffs, refused: api.ErrorCode };
+
+    /// The cutoffs the checkpoint line `at` of `p`'s record names, its text read, checked and
+    /// let go.
+    fn cutsAt(self: *Engine, p: *const Indexed, at: recorder.Located) error{OutOfMemory}!CutsRead {
+        const scope = p.scope orelse return .{ .refused = .log_damaged };
+        const text = scope.readLine(self.gpa, at) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Damaged, error.ReadFailed, error.NameTooLong => .{ .refused = .log_damaged },
+            error.VersionUnsupported => .{ .refused = .version_unsupported },
+        };
+        defer self.gpa.free(text);
+        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch.deinit();
+        const lines = receipts.parseLines(scratch.allocator(), text) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Damaged => return .{ .refused = .log_damaged },
+        };
+        if (lines.len != 1) return .{ .refused = .log_damaged };
+        return .{ .ok = .of(&lines[0]) };
+    }
+
+    /// Every line `pieces` hold, read and kept: for `receipts.get`, whose answer holds its first
+    /// facts. An export reads them a part at a time (`PieceSource`).
+    fn linesOf(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, pieces: []const Piece) error{OutOfMemory}!LinesRead {
+        var spans: std.ArrayList([]const receipts.Line) = .empty;
+        var count: usize = 0;
+        for (pieces) |*pc| {
+            const window = switch (try self.spanOf(arena, loaded, &pc.p, pc.readAfter(), pc.upto)) {
+                .refused => |code| return .{ .refused = code },
+                .ok => |lines| lines,
+            };
+            const lines = if (pc.cut) |c| blk: {
+                if (window.len == 0) return .{ .refused = .log_damaged };
+                const end_cuts: receipts.Cutoffs = .of(&window[window.len - 1]);
+                var from_cuts: receipts.Cutoffs = .{};
+                if (c.from) |f| for (window) |*l| if (l.seq == f.seq) {
+                    from_cuts = .of(l);
+                    break;
+                };
+                var kept: std.ArrayList(receipts.Line) = .empty;
+                for (window) |*l| if (receipts.inStretch(l, pc.after, &from_cuts, &end_cuts)) try kept.append(arena, l.*);
+                break :blk kept.items;
+            } else window;
+            if (pieces.len == 1) return .{ .ok = lines };
+            try spans.append(arena, lines);
+            count += lines.len;
+        }
+        const lines = try arena.alloc(receipts.Line, count);
+        var at: usize = 0;
+        for (spans.items) |span| {
+            @memcpy(lines[at..][0..span.len], span);
+            at += span.len;
+        }
+        return .{ .ok = lines };
     }
 
     /// The receipt from `from`, a checkpoint of `from_p`'s record, or from the start, to `to`, one
     /// of `p`'s, that holds `lines`. The times of the two checkpoints are read from their lines.
-    fn receiptOf(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, from_p: *const Indexed, from: ?receipt_index.Taken, p: *const Indexed, to: receipt_index.Taken, computer: api.ComputerId, lines: []const receipts.Line) error{OutOfMemory}!Resolution {
+    fn receiptOf(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, from_p: *const Indexed, from: ?receipt_index.Taken, p: *const Indexed, to: receipt_index.Taken, computer: api.ComputerId, pieces: []const Piece, wanted: LinesWanted) error{OutOfMemory}!Resolution {
+        const lines: []const receipts.Line = switch (wanted) {
+            .kept => switch (try self.linesOf(arena, loaded, pieces)) {
+                .refused => |code| return .{ .refused = code },
+                .ok => |lines| lines,
+            },
+            .left => &.{},
+        };
         const from_line: ?*const receipts.Line = if (from) |f| switch (try self.lineAt(arena, loaded, from_p, f.at)) {
             .refused => |code| return .{ .refused = code },
             .ok => |line| line,
@@ -1419,7 +1591,7 @@ pub const Engine = struct {
             .refused => |code| return .{ .refused = code },
             .ok => |line| line,
         };
-        return .{ .ok = .{ .computer = computer, .receipt = .{
+        return .{ .ok = .{ .computer = computer, .pieces = pieces, .receipt = .{
             .id = to.checkpoint,
             .computer = p.name,
             .from_checkpoint = if (from) |f| f.checkpoint else null,
@@ -1442,7 +1614,7 @@ pub const Engine = struct {
     /// up to the checkpoint it was left at, and those of `b.computer` up to `to`. A checkpoint
     /// of a sibling, or one taken of an ancestor after the way down left it, is on no such way:
     /// `unknown_checkpoint`. Parents that go round are damage: `log_damaged`.
-    fn receiptAcross(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, b: api.ReceiptBetween) error{OutOfMemory}!Resolution {
+    fn receiptAcross(self: *Engine, arena: std.mem.Allocator, loaded: *Loaded, b: api.ReceiptBetween, wanted: LinesWanted) error{OutOfMemory}!Resolution {
         const target = switch (try self.indexed(arena, b.computer)) {
             .refused => |code| return .{ .refused = code },
             .ok => |p| p,
@@ -1453,17 +1625,13 @@ pub const Engine = struct {
         if (from == 0) return .{ .refused = .unknown_checkpoint };
         const to_at = target.index.takenOf(to) orelse return .{ .refused = .unknown_checkpoint };
         const to_mark = target.taken()[to_at];
-        if (target.index.takenOf(from) != null) {
-            // As `receipts.receiptBetween` reads a record whole: the last line of each.
-            const f = lastTakenOf(target.taken(), from).?;
-            const t = lastTakenOf(target.taken(), to).?;
-            if (t < f) return .{ .refused = .unknown_checkpoint };
-            return self.receiptOfSpan(arena, loaded, &target, target.taken()[f], &target, target.taken()[t], b.computer);
+        if (target.index.takenOf(from)) |from_at| {
+            return self.receiptOfSpan(arena, loaded, &target, target.taken()[from_at], to_mark, b.computer, wanted);
         }
         // The lines of each computer on the way, newest first: those after a line, up to a line.
-        const Part = struct { p: Indexed, after: u64, upto: u64 };
+        const Part = struct { p: Indexed, from: ?receipt_index.Taken, to: receipt_index.Taken };
         var parts: std.ArrayList(Part) = .empty;
-        try parts.append(arena, .{ .p = target, .after = 0, .upto = to_mark.at.seq });
+        try parts.append(arena, .{ .p = target, .from = null, .to = to_mark });
         var walked: std.ArrayList(u64) = .empty;
         try walked.append(arena, @backingInt(b.computer));
         var child_id = b.computer;
@@ -1503,13 +1671,11 @@ pub const Engine = struct {
                 const fork_mark = parent.taken()[fork_at];
                 if (held == from) break .{ .p = parent, .mark = fork_mark };
                 if (from_at) |f_at| {
-                    // Taken after the fork: the fork never had what came after it.
-                    if (f_at > fork_at) return .{ .refused = .unknown_checkpoint };
                     const f = parent.taken()[f_at];
-                    try parts.append(arena, .{ .p = parent, .after = f.at.seq, .upto = fork_mark.at.seq });
+                    try parts.append(arena, .{ .p = parent, .from = f, .to = fork_mark });
                     break .{ .p = parent, .mark = f };
                 }
-                try parts.append(arena, .{ .p = parent, .after = 0, .upto = fork_mark.at.seq });
+                try parts.append(arena, .{ .p = parent, .from = null, .to = fork_mark });
                 through = null;
             } else {
                 // None of the parent's lines is on the way, and a checkpoint it took is after.
@@ -1519,28 +1685,20 @@ pub const Engine = struct {
             child_id = fork.computer;
             child = parent;
         };
-        // Each part's lines, read now that the way is known, oldest first.
-        var spans: std.ArrayList([]const receipts.Line) = .empty;
-        var count: usize = 0;
+        // Each part's stretches, now that the way is known, oldest first.
+        var pieces: std.ArrayList(Piece) = .empty;
         var i = parts.items.len;
         while (i > 0) {
             i -= 1;
             const part = &parts.items[i];
-            const span = switch (try self.spanOf(arena, loaded, &part.p, part.after, part.upto)) {
+            const part_pieces = switch (try self.causalPieces(arena, &part.p, part.from, part.to)) {
                 .refused => |code| return .{ .refused = code },
-                .ok => |lines| lines,
+                .ok => |pp| pp,
             };
-            try spans.append(arena, span);
-            count += span.len;
-        }
-        const lines = try arena.alloc(receipts.Line, count);
-        var at: usize = 0;
-        for (spans.items) |span| {
-            @memcpy(lines[at..][0..span.len], span);
-            at += span.len;
+            try pieces.appendSlice(arena, part_pieces);
         }
         // `first` is checkpoint `from`, taken of the computer the way starts at.
-        return self.receiptOf(arena, loaded, &first.p, first.mark, &target, to_mark, b.computer, lines);
+        return self.receiptOf(arena, loaded, &first.p, first.mark, &target, to_mark, b.computer, pieces.items, wanted);
     }
 
     const Origin = union(enum) {
@@ -1631,7 +1789,7 @@ pub const Engine = struct {
         const arena = arena_state.allocator();
         var loaded: Loaded = .{};
         defer loaded.deinit(self.gpa);
-        const found = switch (try self.resolveReceipt(arena, &loaded, g.*)) {
+        const found = switch (try self.resolveReceipt(arena, &loaded, g.*, .kept)) {
             .refused => |code| return self.refuse(code),
             .ok => |f| f,
         };
@@ -1677,35 +1835,50 @@ pub const Engine = struct {
         if (dest) |d| if (self.unsafeDest(d, e.format)) |code| return self.refuse(code);
         var loaded: Loaded = .{};
         defer loaded.deinit(self.gpa);
-        const found = switch (try self.resolveReceipt(arena, &loaded, e.target)) {
+        // The lines stay in the record: the export reads them a part at a time, once for each
+        // part of what it writes, and holds a part of its span, never all of it.
+        const found = switch (try self.resolveReceipt(arena, &loaded, e.target, .left)) {
             .refused => |code| return self.refuse(code),
             .ok => |f| f,
         };
-        const r = &found.receipt;
-        if (self.linesLeak(r.lines)) return self.refuse(.not_allowed);
+        var src: PieceSource = .{ .engine = self, .pieces = found.pieces };
+        defer src.deinit();
+        // Checked whole before a byte of it is written.
+        while (src.next() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Damaged => return self.refuse(.log_damaged),
+        }) |l| {
+            if (self.linesLeak(l[0..1])) return self.refuse(.not_allowed);
+        }
+        const job: ExportJob = .{ .arena = arena, .r = &found.receipt, .src = &src, .format = e.format, .include_record = e.include_record, .include_diffs = e.include_diffs };
         switch (e.format) {
             .markdown, .jsonl => {
-                const fmt: receipts.Format = switch (e.format) {
-                    .markdown => .markdown,
-                    .jsonl, .bundle => .jsonl,
-                };
-                const text = try receipts.render(arena, r, fmt, e.include_record, e.include_diffs);
                 const path = dest orelse {
-                    // Text handed back must fit what one connection may hold; a longer export
-                    // is written to a file.
-                    if (text.len > self.opts.out_queue_max / 2) return self.refuse(.source_full);
-                    return .{ .text_chunks = try self.gpa.dupe(u8, text) };
+                    // Text handed back must fit what one connection may hold: it is written into
+                    // a buffer of that size, and a longer export is written to a file.
+                    const buf = try self.gpa.alloc(u8, self.opts.out_queue_max / 2);
+                    defer self.gpa.free(buf);
+                    var w: std.Io.Writer = .fixed(buf);
+                    job.text(&w) catch |err| switch (err) {
+                        error.WriteFailed => return self.refuse(.source_full),
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.Damaged => return self.refuse(.log_damaged),
+                    };
+                    return .{ .text_chunks = try self.gpa.dupe(u8, w.buffered()) };
                 };
-                writeExportFile(self.ops, std.fs.path.dirname(path).?, std.fs.path.basename(path), text) catch |err| switch (err) {
+                var dir_buf: sys.PathBuf = undefined;
+                const dir = sys.pathZ(&dir_buf, "{s}", .{std.fs.path.dirname(path).?}) catch return self.refuse(.write_failed);
+                self.ops.writeFileAtomicWith(dir, std.fs.path.basename(path), &job, ExportJob.text) catch |err| switch (err) {
                     error.WriteFailed, error.NameTooLong => return self.refuse(.write_failed),
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Damaged => return self.refuse(.log_damaged),
                 };
             },
-            .bundle => {
-                const b = try receipts.bundle(arena, r, e.include_record, e.include_diffs);
-                writeBundle(self.ops, dest.?, &b) catch |err| switch (err) {
-                    error.WriteFailed, error.NameTooLong => return self.refuse(.write_failed),
-                    error.NotAllowed => return self.refuse(.not_allowed),
-                };
+            .bundle => writeBundleWith(self.ops, dest.?, &job) catch |err| switch (err) {
+                error.WriteFailed, error.NameTooLong => return self.refuse(.write_failed),
+                error.NotAllowed => return self.refuse(.not_allowed),
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Damaged => return self.refuse(.log_damaged),
             },
         }
         self.reply.* = .{ .read = .{ .receipts_export = .{ .written = e.dest_path.? } } };
@@ -1778,25 +1951,36 @@ pub const Engine = struct {
     }
 };
 
-/// The files a bundle may hold. Every bundle holds the first.
-const bundle_files = [_][]const u8{ "receipt.md", "record.jsonl", "diffs.json" };
+/// The files a bundle may hold. Every bundle holds the first two: `.silo-bundle`, a file only
+/// Silo writes, which tells a bundle apart from a directory of the user's that holds files of the
+/// same names, and `receipt.md`.
+const bundle_files = [_][]const u8{ bundle_marker, "receipt.md", "record.jsonl", "diffs.json" };
+pub const bundle_marker = ".silo-bundle";
+/// What the marker holds: what wrote the bundle, and the version of its form.
+pub const bundle_marker_text = "silo receipt bundle 1\n";
 
 /// Whether a bundle may take the place of the directory `dir`: it is empty, or it holds an
-/// earlier bundle, `receipt.md` and perhaps the other files a bundle holds, each a regular file
-/// and nothing else. A directory reached through a link, or that cannot be read, never may. The
-/// read stops at the first entry that is not a bundle's, so a large directory costs little.
+/// earlier bundle, `.silo-bundle` holding what Silo writes in it, `receipt.md` and perhaps the
+/// other files a bundle holds, each a regular file and nothing else. A directory of the user's that holds `receipt.md`,
+/// `record.jsonl` or `diffs.json` and no marker never may: it is not Silo's to replace. Nor may a
+/// directory reached through a link, or that cannot be read. The read stops at the first entry
+/// that is not a bundle's, so a large directory costs little.
 fn takesABundle(ops: *const sys.Sys, dir: [:0]const u8) bool {
-    comptime std.debug.assert(std.mem.eql(u8, bundle_files[0], "receipt.md"));
+    comptime std.debug.assert(std.mem.eql(u8, bundle_files[0], bundle_marker) and std.mem.eql(u8, bundle_files[1], "receipt.md"));
     const held = ops.filesAmong(dir, &bundle_files) catch |err| switch (err) {
         error.NotFound, error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return false,
     } orelse return false;
-    return held == 0 or held & 1 != 0;
-}
-
-/// Writes one exported file, as the user who runs the engine; only that user may read it.
-fn writeExportFile(ops: *const sys.Sys, dir: []const u8, name: []const u8, text: []const u8) (sys.WriteError || error{NameTooLong})!void {
+    if (held == 0) return true;
+    if (held & 0b11 != 0b11) return false;
+    // The marker holds what Silo writes in it: a file of the user's that bears its name is no
+    // marker.
     var buf: sys.PathBuf = undefined;
-    try ops.writeFileAtomic(try sys.pathZ(&buf, "{s}", .{dir}), name, text);
+    const path = sys.pathZ(&buf, "{s}/{s}", .{ dir, bundle_marker }) catch return false;
+    const fd = ops.open(path, .read) catch return false;
+    defer ops.close(fd);
+    var text: [bundle_marker_text.len + 1]u8 = undefined;
+    const n = ops.readFull(fd, &text) catch return false;
+    return std.mem.eql(u8, text[0..n], bundle_marker_text);
 }
 
 /// Writes a bundle's files into a new directory beside `dest`, flushed, then puts it at `dest`
@@ -1806,7 +1990,33 @@ fn writeExportFile(ops: *const sys.Sys, dir: []const u8, name: []const u8, text:
 /// `unsafeDest` looked. Anything but an empty directory or an earlier bundle is swapped back to
 /// `dest` and the new bundle removed, as `NotAllowed`. Should that swap back fail, what was at
 /// `dest` stays beside it under the new directory's name and is never removed.
-fn writeBundle(ops: *const sys.Sys, dest: []const u8, b: *const receipts.Bundle) (sys.WriteError || error{ NameTooLong, NotAllowed })!void {
+pub fn writeBundle(ops: *const sys.Sys, dest: []const u8, b: *const receipts.Bundle) (sys.WriteError || error{ NameTooLong, NotAllowed })!void {
+    const Bytes = struct {
+        b: *const receipts.Bundle,
+
+        pub fn hasRecord(f: *const @This()) bool {
+            return f.b.record_jsonl != null;
+        }
+        pub fn hasDiffs(f: *const @This()) bool {
+            return f.b.diffs_json != null;
+        }
+        pub fn receiptMd(f: *const @This(), w: *std.Io.Writer) std.Io.Writer.Error!void {
+            try w.writeAll(f.b.receipt_md);
+        }
+        pub fn recordJsonl(f: *const @This(), w: *std.Io.Writer) std.Io.Writer.Error!void {
+            try w.writeAll(f.b.record_jsonl.?);
+        }
+        pub fn diffsJson(f: *const @This(), w: *std.Io.Writer) std.Io.Writer.Error!void {
+            try w.writeAll(f.b.diffs_json.?);
+        }
+    };
+    const files: Bytes = .{ .b = b };
+    return writeBundleWith(ops, dest, &files);
+}
+
+/// `writeBundle`, each file's bytes made by `files` as they are written: `receiptMd`, and
+/// `recordJsonl` and `diffsJson` when `hasRecord` and `hasDiffs` say the bundle holds them.
+pub fn writeBundleWith(ops: *const sys.Sys, dest: []const u8, files: anytype) !void {
     const parent = std.fs.path.dirname(dest).?;
     var name_buf: [96]u8 = undefined;
     const staging_name = ops.uniqueName(&name_buf, ".silo-export-") catch |err| switch (err) {
@@ -1818,9 +2028,11 @@ fn writeBundle(ops: *const sys.Sys, dest: []const u8, b: *const receipts.Bundle)
     try ops.mkdirExclusive(staging);
     var placed = false;
     defer if (!placed) removeStaging(ops, staging);
-    try ops.writeFileAtomic(staging, "receipt.md", b.receipt_md);
-    if (b.record_jsonl) |t| try ops.writeFileAtomic(staging, "record.jsonl", t);
-    if (b.diffs_json) |t| try ops.writeFileAtomic(staging, "diffs.json", t);
+    try ops.writeFileAtomic(staging, bundle_marker, bundle_marker_text);
+    const F = @TypeOf(files.*);
+    try ops.writeFileAtomicWith(staging, "receipt.md", files, F.receiptMd);
+    if (files.hasRecord()) try ops.writeFileAtomicWith(staging, "record.jsonl", files, F.recordJsonl);
+    if (files.hasDiffs()) try ops.writeFileAtomicWith(staging, "diffs.json", files, F.diffsJson);
     try ops.flushDir(staging);
     var dest_buf: sys.PathBuf = undefined;
     const dz = try sys.pathZ(&dest_buf, "{s}", .{dest});
@@ -1972,6 +2184,160 @@ fn factKind(l: *const receipts.Line) ?api.FactKind {
 }
 
 /// The text of the lines a walk hands out, one a line, up to and with line `upto`.
+/// What an export writes, from a receipt's summary and a source of its lines: its text as
+/// Markdown or JSON lines, or the files of a bundle.
+const ExportJob = struct {
+    arena: std.mem.Allocator,
+    r: *const receipts.Receipt,
+    src: *PieceSource,
+    format: api.ExportFormat,
+    include_record: bool,
+    include_diffs: bool,
+
+    fn text(job: *const ExportJob, w: *std.Io.Writer) !void {
+        switch (job.format) {
+            .markdown => try receipts.writeMarkdownFrom(w, job.arena, job.r, job.src, job.include_record, job.include_diffs),
+            .jsonl, .bundle => try receipts.writeJsonlFrom(w, job.arena, job.r, job.src, job.include_record, job.include_diffs),
+        }
+    }
+
+    pub fn hasRecord(job: *const ExportJob) bool {
+        return job.include_record;
+    }
+    pub fn hasDiffs(job: *const ExportJob) bool {
+        return job.include_diffs;
+    }
+    pub fn receiptMd(job: *const ExportJob, w: *std.Io.Writer) !void {
+        try receipts.writeMarkdownFrom(w, job.arena, job.r, job.src, false, false);
+    }
+    pub fn recordJsonl(job: *const ExportJob, w: *std.Io.Writer) !void {
+        try receipts.writeRecordFrom(w, job.src);
+    }
+    pub fn diffsJson(job: *const ExportJob, w: *std.Io.Writer) !void {
+        try receipts.writeDiffsFrom(w, job.src);
+    }
+};
+
+/// The lines of a receipt's pieces, read from the record a chunk at a time and handed out one
+/// at a time (`receipts.SliceSource` says what a source is): it holds one chunk of text, at most
+/// `chunk_max` bytes or one line, and one line read, whatever the size of the span.
+const PieceSource = struct {
+    engine: *Engine,
+    pieces: []const Engine.Piece,
+    piece: usize = 0,
+    /// The next line to read of the piece, or null before the piece is begun.
+    next_seq: ?u64 = null,
+    chunk: std.ArrayList(u8) = .empty,
+    chunk_pos: usize = 0,
+    from_cuts: receipts.Cutoffs = .{},
+    end_cuts: receipts.Cutoffs = .{},
+    line_arena: ?std.heap.ArenaAllocator = null,
+    line: receipts.Line = undefined,
+
+    const chunk_max = 64 << 10;
+    pub const Error = error{ OutOfMemory, Damaged };
+
+    fn deinit(src: *PieceSource) void {
+        src.chunk.deinit(src.engine.gpa);
+        if (src.line_arena) |*a| a.deinit();
+    }
+
+    pub fn rewind(src: *PieceSource) void {
+        src.piece = 0;
+        src.next_seq = null;
+        src.chunk.clearRetainingCapacity();
+        src.chunk_pos = 0;
+    }
+
+    pub fn scratch(src: *PieceSource) std.mem.Allocator {
+        return src.arena().allocator();
+    }
+
+    fn arena(src: *PieceSource) *std.heap.ArenaAllocator {
+        if (src.line_arena == null) src.line_arena = .init(src.engine.gpa);
+        return &src.line_arena.?;
+    }
+
+    pub fn next(src: *PieceSource) Error!?*const receipts.Line {
+        while (true) {
+            if (src.chunk_pos < src.chunk.items.len) {
+                const text = src.chunk.items;
+                const nl = std.mem.indexOfScalarPos(u8, text, src.chunk_pos, '\n') orelse return error.Damaged;
+                const raw = text[src.chunk_pos..nl];
+                src.chunk_pos = nl + 1;
+                _ = src.arena().reset(.retain_capacity);
+                const parsed = try receipts.parseLines(src.arena().allocator(), raw);
+                if (parsed.len != 1) return error.Damaged;
+                const pc = &src.pieces[src.piece];
+                if (pc.cut != null and !receipts.inStretch(&parsed[0], pc.after, &src.from_cuts, &src.end_cuts)) continue;
+                src.line = parsed[0];
+                return &src.line;
+            }
+            if (src.piece == src.pieces.len) return null;
+            const pc = &src.pieces[src.piece];
+            const from = src.next_seq orelse blk: {
+                try src.begin(pc);
+                break :blk pc.readAfter() + 1;
+            };
+            if (from > pc.upto or pc.p.scope == null) {
+                src.piece += 1;
+                src.next_seq = null;
+                continue;
+            }
+            src.chunk.clearRetainingCapacity();
+            src.chunk_pos = 0;
+            var reader: ChunkText = .{ .gpa = src.engine.gpa, .text = &src.chunk, .upto = pc.upto };
+            pc.p.scope.?.walk(src.engine.gpa, from, .{}, &reader, ChunkText.take) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.Damaged, error.ReadFailed, error.NameTooLong, error.VersionUnsupported => error.Damaged,
+            };
+            // A piece whose lines the record no longer holds is damage, never an end.
+            if (reader.last == null) return error.Damaged;
+            src.next_seq = reader.last.? + 1;
+        }
+    }
+
+    /// The cutoffs of a piece cut by its sources' counts, read from its two checkpoints' lines.
+    fn begin(src: *PieceSource, pc: *const Engine.Piece) Error!void {
+        src.from_cuts = .{};
+        src.end_cuts = .{};
+        const c = pc.cut orelse return;
+        const scope = pc.p.scope orelse return error.Damaged;
+        src.end_cuts = try src.cutsAt(scope, c.end);
+        if (c.from) |f| src.from_cuts = try src.cutsAt(scope, f);
+    }
+
+    fn cutsAt(src: *PieceSource, scope: *const recorder.Scope, at: recorder.Located) Error!receipts.Cutoffs {
+        const gpa = src.engine.gpa;
+        const text = scope.readLine(gpa, at) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Damaged, error.ReadFailed, error.NameTooLong, error.VersionUnsupported => error.Damaged,
+        };
+        defer gpa.free(text);
+        _ = src.arena().reset(.retain_capacity);
+        const parsed = try receipts.parseLines(src.arena().allocator(), text);
+        if (parsed.len != 1) return error.Damaged;
+        return .of(&parsed[0]);
+    }
+};
+
+/// Lines of a record read into a chunk, up to `upto`, until the chunk holds `chunk_max` bytes:
+/// always one line at least.
+const ChunkText = struct {
+    gpa: std.mem.Allocator,
+    text: *std.ArrayList(u8),
+    upto: u64,
+    last: ?u64 = null,
+
+    fn take(c: *ChunkText, line: *const recorder.Line) recorder.QueryError!bool {
+        if (line.at.seq > c.upto) return false;
+        try c.text.appendSlice(c.gpa, line.bytes);
+        try c.text.append(c.gpa, '\n');
+        c.last = line.at.seq;
+        return line.at.seq < c.upto and c.text.items.len < PieceSource.chunk_max;
+    }
+};
+
 const SpanText = struct {
     gpa: std.mem.Allocator,
     upto: u64,
@@ -1983,16 +2349,6 @@ const SpanText = struct {
         return line.at.seq < s.upto;
     }
 };
-
-/// The last line of the checkpoint `checkpoint` among checkpoints taken, if it is one.
-fn lastTakenOf(taken: []const receipt_index.Taken, checkpoint: u64) ?usize {
-    var i = taken.len;
-    while (i > 0) {
-        i -= 1;
-        if (taken[i].checkpoint == checkpoint) return i;
-    }
-    return null;
-}
 
 /// What a line says of a computer or a checkpoint it may name.
 const IdField = union(enum) {
@@ -2385,6 +2741,69 @@ test "a follower that takes its events is active, and one that stopped reading i
     try std.testing.expect(e.conns[followers_max].live());
 }
 
+test "a full engine refuses a newcomer with engine_unreachable, and never closes a peer it owes answers to make room" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    e.gpa = gpa;
+    e.ops = &ops;
+    e.opts = .{ .data = "/data", .driver = undefined, .ops = &ops };
+    e.stats = .{};
+    e.conns = @splat(.{});
+    e.accept_paused_until = null;
+    e.now_ns = 0;
+    e.out_buf = try gpa.create(socket.FrameBuf);
+    defer gpa.destroy(e.out_buf);
+    var peers: [conns_max]sys.Fd = @splat(-1);
+    defer for (peers) |fd| if (fd >= 0) sys.close(fd);
+    defer for (&e.conns) |*c| e.closeConn(c);
+    // Every place is taken by a connection owed an answer; one in three's peer ended its side.
+    for (&e.conns, &peers, 1..) |*c, *peer, at| {
+        var fds: [2]sys.Fd = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        peer.* = try connOf(c, fds);
+        c.last_active_ns = at;
+        c.draining = at % 3 == 0;
+        try c.out.appendSlice(gpa, "owed");
+    }
+    const newcomer = blk: {
+        var fds: [2]sys.Fd = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        try e.acceptOne(fds[0]);
+        break :blk fds[1];
+    };
+    defer sys.close(newcomer);
+    // The newcomer is told, then closed; every peer owed an answer is still there.
+    var want_buf: socket.FrameBuf = undefined;
+    const body: api.ErrorMsg = .{ .code = .engine_unreachable };
+    const want = socket.encodeMessage(&want_buf, .error_msg, 0, 0, &body);
+    var got: [256]u8 = undefined;
+    var n: usize = 0;
+    while (true) {
+        const k = std.c.read(newcomer, got[n..].ptr, got.len - n);
+        if (k <= 0) break;
+        n += @intCast(k);
+    }
+    try std.testing.expectEqualSlices(u8, want, got[0..n]);
+    for (&e.conns) |*c| try std.testing.expect(c.live() and c.pending() == 4);
+    try std.testing.expectEqual(@as(u64, 1), e.stats.load(.refused_full));
+    try std.testing.expectEqual(@as(u64, 0), e.stats.load(.closed_idle));
+    // A connection owed nothing is closed to make room, and the next newcomer is taken.
+    e.conns[4].out.clearRetainingCapacity();
+    {
+        var fds: [2]sys.Fd = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+        defer sys.close(fds[1]);
+        try e.acceptOne(fds[0]);
+    }
+    try std.testing.expectEqual(@as(u64, 1), e.stats.load(.closed_idle));
+    try std.testing.expectEqual(@as(u64, 1), e.stats.load(.accepted));
+    try std.testing.expectEqual(@as(u64, 1), e.stats.load(.refused_full));
+}
+
 /// A follow for `c` from `f`, as it arrives from its peer.
 fn followFrom(e: *Engine, c: *Conn, f: api.Follow) !void {
     var body_buf: [256]u8 = undefined;
@@ -2466,7 +2885,7 @@ test "a follow told to resync takes no follower's place, and one that follows ta
 
 /// The receipt `target` names, which must be one.
 fn receiptFor(e: *Engine, arena: std.mem.Allocator, loaded: *Engine.Loaded, target: api.ReceiptGet) !receipts.Receipt {
-    return switch (try e.resolveReceipt(arena, loaded, target)) {
+    return switch (try e.resolveReceipt(arena, loaded, target, .kept)) {
         .ok => |found| found.receipt,
         .refused => |code| {
             std.debug.print("{any} refused: {t}\n", .{ target, code });
@@ -2477,7 +2896,7 @@ fn receiptFor(e: *Engine, arena: std.mem.Allocator, loaded: *Engine.Loaded, targ
 
 /// Why `target` names no receipt.
 fn refusalFor(e: *Engine, arena: std.mem.Allocator, loaded: *Engine.Loaded, target: api.ReceiptGet) !api.ErrorCode {
-    return switch (try e.resolveReceipt(arena, loaded, target)) {
+    return switch (try e.resolveReceipt(arena, loaded, target, .kept)) {
         .ok => {
             std.debug.print("{any} is a receipt\n", .{target});
             return error.TestUnexpectedResult;
@@ -2693,8 +3112,8 @@ const TestFields = struct {
 fn writeRecord(e: *Engine, computer: u64, added: ?[]const struct { []const u8, std.json.Value }, taken: u64) !void {
     const scope = try e.rt.recording.scopeFor(computer);
     const time_ns: i64 = 1_800_000_000_000_000_000;
-    if (added) |fields| try scope.append(time_ns, .fact, "computer_added", .{ .outside = "test" }, TestFields{ .fields = fields });
-    try scope.append(time_ns, .fact, "computer_checkpoint", .{ .outside = "test" }, TestFields{ .fields = &.{
+    if (added) |fields| try scope.append(time_ns, "computer_added", .{ .outside_fact = .recorder }, TestFields{ .fields = fields });
+    try scope.append(time_ns, "computer_checkpoint", .{ .outside_fact = .recorder }, TestFields{ .fields = &.{
         .{ "checkpoint", .{ .integer = @intCast(taken) } },
         .{ "taken", .{ .bool = true } },
     } });
@@ -2743,7 +3162,7 @@ fn lineageReads(gpa: std.mem.Allocator) !void {
     // that took 114.
     {
         const scope = try e.rt.recording.scopeFor(63);
-        try scope.append(1_800_000_000_000_000_000, .fact, "computer_checkpoint", .{ .outside = "test" }, TestFields{ .fields = &.{} });
+        try scope.append(1_800_000_000_000_000_000, "computer_checkpoint", .{ .outside_fact = .recorder }, TestFields{ .fields = &.{} });
         try scope.commit();
     }
     try writeRecord(e, 64, null, 114);
@@ -2796,7 +3215,7 @@ fn expectEntries(ops: *const sys.Sys, dir: [:0]const u8, want: []const []const u
     for (names, want) |n, w| try std.testing.expectEqualStrings(w, n);
 }
 
-test "a bundle stays only in the place of an empty directory or of an earlier bundle" {
+test "a bundle stays only in the place of an empty directory or of an earlier bundle, which its marker tells apart" {
     var sim: io.sim_sys.SimSys = .init(std.testing.allocator, .{});
     defer sim.deinit();
     const ops = sim.ops();
@@ -2804,32 +3223,42 @@ test "a bundle stays only in the place of an empty directory or of an earlier bu
     const b: receipts.Bundle = .{ .receipt_md = &md, .record_jsonl = null, .diffs_json = null };
 
     // What came to the path after `unsafeDest` looked is swapped back as it was, and nothing
-    // staged is left beside it: a directory of the user's, and one that holds a file named as a
-    // bundle's but no receipt.
-    for ([_][]const u8{ "/a/out/notes.txt", "/b/out/record.jsonl" }) |mine| {
+    // staged is left beside it: a directory of the user's, one that holds a file named as a
+    // bundle's but no receipt, and ones that hold every file a bundle holds but no marker.
+    for ([_][]const u8{ "/a/out/notes.txt", "/b/out/record.jsonl", "/e/out/receipt.md", "/f/out/diffs.json" }) |mine| {
+        if (std.mem.eql(u8, mine, "/f/out/diffs.json")) {
+            sim.writeDurable("/f/out/receipt.md", "my notes\n");
+            sim.writeDurable("/f/out/record.jsonl", "mine\n");
+        }
         sim.writeDurable(mine, "mine\n");
         const out = std.fs.path.dirname(mine).?;
         var out_buf: sys.PathBuf = undefined;
         const out_z = try sys.pathZ(&out_buf, "{s}", .{out});
         try std.testing.expectError(error.NotAllowed, writeBundle(&ops, out, &b));
         try std.testing.expectEqualStrings("mine\n", sim.contents(mine).?);
-        try expectEntries(&ops, out_z, &.{std.fs.path.basename(mine)});
+        if (std.mem.eql(u8, mine, "/f/out/diffs.json")) {
+            try std.testing.expectEqualStrings("my notes\n", sim.contents("/f/out/receipt.md").?);
+            try expectEntries(&ops, out_z, &.{ "diffs.json", "receipt.md", "record.jsonl" });
+        } else try expectEntries(&ops, out_z, &.{std.fs.path.basename(mine)});
         var parent_buf: sys.PathBuf = undefined;
         try expectEntries(&ops, try sys.pathZ(&parent_buf, "{s}", .{std.fs.path.dirname(out).?}), &.{"out"});
     }
 
-    // An earlier bundle is replaced, and removed.
+    // An earlier bundle is replaced, and removed; the new one carries its marker.
+    sim.writeDurable("/c/out/" ++ bundle_marker, bundle_marker_text);
     sim.writeDurable("/c/out/receipt.md", "old\n");
     sim.writeDurable("/c/out/diffs.json", "old\n");
     try writeBundle(&ops, "/c/out", &b);
-    try expectEntries(&ops, "/c/out", &.{"receipt.md"});
+    try expectEntries(&ops, "/c/out", &.{ bundle_marker, "receipt.md" });
     try std.testing.expectEqualStrings("new\n", sim.contents("/c/out/receipt.md").?);
+    try std.testing.expectEqualStrings(bundle_marker_text, sim.contents("/c/out/" ++ bundle_marker).?);
     try expectEntries(&ops, "/c", &.{"out"});
 
     // The earlier bundle is removed even when the flush after the swap fails. The flushes of
-    // this write: the receipt's, the new directory's, then its parent's.
+    // this write: the marker's, the receipt's, the new directory's, then its parent's.
+    sim.writeDurable("/d/out/" ++ bundle_marker, bundle_marker_text);
     sim.writeDurable("/d/out/receipt.md", "old\n");
-    sim.fault = .{ .at = sim.op_calls.get(.flush_dir) + 3, .op = .flush_dir, .effect = .fail };
+    sim.fault = .{ .at = sim.op_calls.get(.flush_dir) + 4, .op = .flush_dir, .effect = .fail };
     try std.testing.expectError(error.WriteFailed, writeBundle(&ops, "/d/out", &b));
     try std.testing.expect(sim.struck);
     try std.testing.expectEqualStrings("new\n", sim.contents("/d/out/receipt.md").?);
@@ -3330,4 +3759,249 @@ test "no event a follower replays and no read's answer holds a value the vault h
         }
     }
     try std.testing.expectEqual(@as(usize, 0), leaks);
+}
+
+/// An engine whose runtime is open on `ops`, with one computer, `main` (1), that took
+/// checkpoint 1, allowed `a.example`, took 2, went back to 1, allowed `b.example`, and took 3:
+/// 3's line names 1 as its parent.
+fn readyAcrossRestore(e: *Engine, gpa: std.mem.Allocator, ops: *const sys.Sys) !void {
+    var host = try openForReads(e, gpa, ops);
+    errdefer e.rt.close(.crash);
+    errdefer std.testing.allocator.destroy(e.reply);
+    const main: api.ComputerId = @fromBackingInt(1);
+    const calls = [_]api.MutationCall{
+        .{ .computers = .{ .setup = .{ .name = try api.ComputerName.init("main"), .network_mode = .limited } } },
+        .{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("one") } } },
+        .{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("a.example") } } },
+        .{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("two") } } },
+        .{ .checkpoints = .{ .restore = .{ .computer = main, .checkpoint = @fromBackingInt(1) } } },
+        .{ .network = .{ .allow_host = .{ .computer = main, .host = try api.Host.init("b.example") } } },
+        .{ .checkpoints = .{ .create = .{ .computer = main, .label = try api.Label.init("three") } } },
+    };
+    for (calls) |call| try host.run(call);
+}
+
+fn withAcrossRestore(comptime body: fn (e: *Engine, arena: std.mem.Allocator, loaded: *Engine.Loaded) anyerror!void) !void {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    try readyAcrossRestore(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var loaded: Engine.Loaded = .{};
+    defer loaded.deinit(gpa);
+    try body(e, arena_state.allocator(), &loaded);
+}
+
+test "across a restore: the receipt a click on a checkpoint opens starts at the parent its line names" {
+    try withAcrossRestore(struct {
+        fn run(e: *Engine, arena: std.mem.Allocator, loaded: *Engine.Loaded) !void {
+            // `checkpoints.list`: 3 was taken after going back to 1.
+            try expectReply(try e.answer(&.{ .checkpoints = .{ .list = .{ .computer = @fromBackingInt(1), .after = null } } }));
+            const rows = e.reply.read.checkpoints_list.rows.constSlice();
+            try std.testing.expectEqual(@as(?u64, 1), if (rows[2].parent) |p| @backingInt(p) else null);
+            const ending = try receiptFor(e, arena, loaded, .{ .by_id = @fromBackingInt(3) });
+            try std.testing.expectEqual(@as(?u64, 1), ending.from_checkpoint);
+        }
+    }.run);
+}
+
+test "across a restore: a receipt from 1 to 3 holds nothing of the branch the restore left" {
+    try withAcrossRestore(struct {
+        fn run(e: *Engine, arena: std.mem.Allocator, loaded: *Engine.Loaded) !void {
+            const span = try receiptFor(e, arena, loaded, spanOf(1, 1, 3));
+            var saw_restore = false;
+            var left: usize = 0;
+            for (span.lines) |*l| {
+                const cp = receipts.intField(l.object, "checkpoint");
+                const of_branch = std.mem.indexOf(u8, l.raw, "a.example") != null or
+                    (std.mem.eql(u8, l.kind, "computer_checkpoint") and cp != null and cp.? == 2);
+                if (of_branch) left += 1;
+                if (std.mem.eql(u8, l.kind, "computer_checkpoint") and cp == 1 and
+                    !receipt_index.takenMark(l) and receipts.intField(l.object, "parent") == 2)
+                {
+                    saw_restore = true;
+                }
+            }
+            try std.testing.expect(saw_restore);
+            const markdown = try receipts.render(arena, &span, .markdown, false, false);
+            try std.testing.expect(std.mem.indexOf(u8, markdown, "went back to `#1` from `#2`") != null);
+            try std.testing.expectEqual(@as(usize, 0), left);
+        }
+    }.run);
+}
+
+test "across a restore: no receipt runs to 3 from 2, which is not on its way" {
+    try withAcrossRestore(struct {
+        fn run(e: *Engine, arena: std.mem.Allocator, loaded: *Engine.Loaded) !void {
+            switch (try e.resolveReceipt(arena, loaded, spanOf(1, 2, 3), .kept)) {
+                .refused => |code| try std.testing.expectEqual(api.ErrorCode.unknown_checkpoint, code),
+                .ok => {
+                    return error.TestUnexpectedResult;
+                },
+            }
+        }
+    }.run);
+}
+
+test "a half-close during a frame drains replies owed for earlier requests" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    e.gpa = gpa;
+    e.ops = &ops;
+    e.opts = .{ .data = "/data", .driver = undefined, .ops = &ops };
+    e.stats = .{};
+    e.now_ns = 0;
+    e.accept_paused_until = null;
+
+    var fds: [2]sys.Fd = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
+    var c: Conn = undefined;
+    const peer = try connOf(&c, fds);
+    defer sys.close(peer);
+    defer e.closeConn(&c);
+    c.in = try gpa.create(socket.FrameBuf);
+
+    const reply: [4096]u8 = @splat(0xab);
+    var queued: usize = 0;
+    while (c.live() and c.pending() == 0) {
+        e.queue(&c, &reply);
+        queued += reply.len;
+    }
+    try std.testing.expect(c.live() and c.pending() > 0);
+    try std.testing.expectEqual(@as(usize, 1), try socket.sendSome(peer, "x"));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.shutdown(peer, std.c.SHUT.WR));
+    try e.onReadable(&c);
+
+    const received = try sentTo(e, &c, peer);
+    defer gpa.free(received);
+    try std.testing.expectEqual(queued, received.len);
+    try std.testing.expect(std.mem.allEqual(u8, received, 0xab));
+    try std.testing.expect(!c.live());
+}
+
+/// A line of a test record whose fields are written as they are: a checkpoint's, or a line a
+/// source numbered.
+const RawFields = struct {
+    text: []const u8,
+
+    pub fn writeFields(f: RawFields, jw: *json.Stringify) json.Error!void {
+        var it = std.mem.splitScalar(u8, f.text, ';');
+        while (it.next()) |pair| {
+            const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+            try jw.objectField(pair[0..eq]);
+            try jw.beginWriteRaw();
+            try jw.writer.writeAll(pair[eq + 1 ..]);
+            jw.endWriteRaw();
+        }
+    }
+};
+
+test "the engine cuts a source's lines at the numbers a checkpoint names, as the receipts module reads the whole record" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    _ = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    // Line 3, the boundary's second, is written after checkpoint 702's moment and before its
+    // line: 702 names 1 as the boundary's last line before it.
+    const scope = try e.rt.recording.scopeFor(70);
+    const t: i64 = 1_800_000_000_000_000_000;
+    const boundary: recorder.Source = .{ .outside_fact = .boundary };
+    const rec: recorder.Source = .{ .outside_fact = .recorder };
+    try scope.append(t, "computer_checkpoint", rec, RawFields{ .text = "checkpoint=701;parent=null;taken=true;source_counts=[{\"count\":1,\"last\":0}]" });
+    try scope.append(t, "host_reached", boundary, RawFields{ .text = "host=\"a.example\";count={\"id\":1,\"n\":1}" });
+    try scope.append(t, "host_reached", boundary, RawFields{ .text = "host=\"b.example\";count={\"id\":1,\"n\":2}" });
+    try scope.append(t, "tool_call", boundary, RawFields{ .text = "text=\"before 702\"" });
+    try scope.append(t, "computer_checkpoint", rec, RawFields{ .text = "checkpoint=702;parent=701;taken=true;source_counts=[{\"count\":1,\"last\":1}]" });
+    try scope.append(t, "host_reached", boundary, RawFields{ .text = "host=\"c.example\";count={\"id\":1,\"n\":3}" });
+    try scope.append(t, "computer_checkpoint", rec, RawFields{ .text = "checkpoint=703;parent=702;taken=true;source_counts=[{\"count\":1,\"last\":3}]" });
+    try scope.commit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var loaded: Engine.Loaded = .{};
+    defer loaded.deinit(gpa);
+    var out: std.ArrayList(u8) = .empty;
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "{s}/c70", .{e.rt.recording.rootZ()});
+    _ = try recorder.queryWithSys(arena, &ops, dir, 70, .{}, &out);
+    const whole = try receipts.parseLines(arena, out.items);
+    const all = try receipts.causalMarks(arena, whole);
+    for ([_][2]?u64{ .{ null, 702 }, .{ null, 703 }, .{ 701, 703 } }) |span| {
+        const want = try receipts.receiptAlong(arena, "c70", whole, all, span[0], span[1].?);
+        const got = try receiptFor(e, arena, &loaded, if (span[0]) |f| spanOf(70, f, span[1].?) else .{ .by_id = @fromBackingInt(span[1].?) });
+        try std.testing.expectEqual(want.lines.len, got.lines.len);
+        for (want.lines, got.lines) |w, g| try std.testing.expectEqualStrings(w.raw, g.raw);
+    }
+    const two = try receiptFor(e, arena, &loaded, .{ .by_id = @fromBackingInt(702) });
+    for (two.lines) |*l| if (receipts.strField(l.object, "host")) |h| try std.testing.expectEqualStrings("a.example", h);
+}
+
+test "the engine cuts a count that closes between two checkpoints as the receipts module does: no line falls between the receipts" {
+    const gpa = std.testing.allocator;
+    var sim: io.sim_sys.SimSys = .init(gpa, .{});
+    defer sim.deinit();
+    const ops = sim.ops();
+    const e = try gpa.create(Engine);
+    defer gpa.destroy(e);
+    _ = try openForReads(e, gpa, &ops);
+    defer {
+        e.dropIndexes();
+        e.rt.close(.crash);
+        gpa.destroy(e.reply);
+    }
+    const scope = try e.rt.recording.scopeFor(71);
+    const t: i64 = 1_800_000_000_000_000_000;
+    const boundary: recorder.Source = .{ .outside_fact = .boundary };
+    const rec: recorder.Source = .{ .outside_fact = .recorder };
+    try scope.append(t, "computer_checkpoint", rec, RawFields{ .text = "checkpoint=711;parent=null;taken=true;source_counts=[{\"count\":1,\"last\":0}]" });
+    try scope.append(t, "host_reached", boundary, RawFields{ .text = "host=\"a.example\";count={\"id\":1,\"n\":1}" });
+    try scope.append(t, "host_reached", boundary, RawFields{ .text = "host=\"b.example\";count={\"id\":1,\"n\":2}" });
+    try scope.append(t, "computer_checkpoint", rec, RawFields{ .text = "checkpoint=712;parent=711;taken=true;source_counts=[{\"count\":1,\"last\":1}]" });
+    try scope.append(t, "mark", rec, RawFields{ .text = "mark=\"count_end\";count={\"id\":1,\"n\":2}" });
+    try scope.append(t, "computer_checkpoint", rec, RawFields{ .text = "checkpoint=713;parent=712;taken=true" });
+    try scope.commit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var loaded: Engine.Loaded = .{};
+    defer loaded.deinit(gpa);
+    var out: std.ArrayList(u8) = .empty;
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try sys.pathZ(&dir_buf, "{s}/c71", .{e.rt.recording.rootZ()});
+    _ = try recorder.queryWithSys(arena, &ops, dir, 71, .{}, &out);
+    const whole = try receipts.parseLines(arena, out.items);
+    const all = try receipts.causalMarks(arena, whole);
+    var hosts: usize = 0;
+    for ([_][2]?u64{ .{ null, 712 }, .{ null, 713 }, .{ 711, 713 } }) |span| {
+        const want = try receipts.receiptAlong(arena, "c71", whole, all, span[0], span[1].?);
+        const got = try receiptFor(e, arena, &loaded, if (span[0]) |f| spanOf(71, f, span[1].?) else .{ .by_id = @fromBackingInt(span[1].?) });
+        try std.testing.expectEqual(want.lines.len, got.lines.len);
+        for (want.lines, got.lines) |w, g| try std.testing.expectEqualStrings(w.raw, g.raw);
+        if (span[0] == null) for (got.lines) |*l| {
+            hosts += @intFromBool(receipts.strField(l.object, "host") != null);
+        };
+    }
+    // Each line a source wrote is in one receipt of the two.
+    try std.testing.expectEqual(@as(usize, 2), hosts);
 }
