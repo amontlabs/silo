@@ -39,6 +39,7 @@ const serve = @import("serve.zig");
 const process = @import("process.zig");
 const net_mod = @import("managed_net.zig");
 const signin_mod = @import("managed_signin.zig");
+const ssh_mod = @import("managed_ssh.zig");
 const record_mod = @import("managed_record.zig");
 
 const c = std.c;
@@ -170,6 +171,9 @@ pub const Runner = struct {
     bridge: ring_matcher.Bridge = undefined,
     bridge_ready: bool = false,
     bridge_mutex: sys.Mutex = .{},
+    /// Held while the guest's SSH host key is pinned: one pin at a time, and never `mutex`, so a
+    /// pause or a stop never waits on the guest's SSH.
+    ssh_pin_mutex: sys.Mutex = .{},
     hook: block_hook.Hook = undefined,
     hook_ready: bool = false,
     block: krun.BlockHook = undefined,
@@ -754,6 +758,11 @@ pub const Runner = struct {
         if (port != 22) return null;
         var buf: sys.PathBuf = undefined;
         const path = r.pathIn(&buf, "ssh.sock") catch return null;
+        // A computer with no host key pinned, a fork at its first boot, has the guest's pinned
+        // first, so the managed entry's strict check passes; one pinned is never read again.
+        r.ssh_pin_mutex.lock();
+        ssh_mod.ensureKnownHosts(r.dir(), r.opts.computer, path);
+        r.ssh_pin_mutex.unlock();
         return io.socket.connect(path) catch null;
     }
 
@@ -1089,6 +1098,7 @@ test "a computer's MAC address is locally administered, unicast, and its own" {
 }
 
 test {
+    _ = ssh_mod;
     _ = net_mod;
     _ = signin_mod;
     _ = record_mod;

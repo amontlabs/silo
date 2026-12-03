@@ -1522,3 +1522,88 @@ fn writeUserConfig(path: [:0]const u8, text: []const u8) !void {
     defer sys.close(fd);
     try sys.pwriteAll(fd, text, 0);
 }
+
+const test_identity = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
+const test_host_key = "AAAAC3NzaC1lZDI1NTE5AAAAIBn3Q3vYzM0c2lsby10ZXN0LWhvc3Qta2V5LTAwMDAw";
+
+/// Writes the base image's SSH files beside it, as `prep-base.sh` leaves them.
+fn writeSidecars(b: *Bench, pub_text: []const u8) !void {
+    try sys.writeFileAtomic(b.tmp.path(), "id_ed25519", test_identity);
+    try sys.writeFileAtomic(b.tmp.path(), "ssh_host_ed25519_key.pub", pub_text);
+}
+
+fn sshFile(buf: *sys.PathBuf, data: []const u8, id: u64, name: []const u8) ![:0]const u8 {
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, data, id);
+    return sys.pathZ(buf, "{s}/ssh/{s}", .{ dir, name });
+}
+
+test "a setup gives the computer the base's SSH key and pins the base's host key, private to the user" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try writeSidecars(&b, "ssh-ed25519 " ++ test_host_key ++ " root@silo-base\n");
+    try b.setUp(7, "main", .limited);
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 7);
+    var ssh_buf: sys.PathBuf = undefined;
+    try testing.expectEqual(@as(u32, 0o700), (try sys.stat(try sys.pathZ(&ssh_buf, "{s}/ssh", .{dir}))).mode & 0o777);
+    var id_buf: sys.PathBuf = undefined;
+    const id_path = try sshFile(&id_buf, b.tmp.path(), 7, "id_ed25519");
+    const id = try readAll(id_path);
+    defer testing.allocator.free(id);
+    try testing.expectEqualStrings(test_identity, id);
+    try testing.expectEqual(@as(u32, 0o600), (try sys.stat(id_path)).mode & 0o777);
+    var kh_buf: sys.PathBuf = undefined;
+    const kh_path = try sshFile(&kh_buf, b.tmp.path(), 7, "known_hosts");
+    const kh = try readAll(kh_path);
+    defer testing.allocator.free(kh);
+    // Named by the alias the managed entry gives as HostKeyAlias, the comment left out.
+    try testing.expectEqualStrings("silo-7 ssh-ed25519 " ++ test_host_key ++ "\n", kh);
+    try testing.expectEqual(@as(u32, 0o600), (try sys.stat(kh_path)).mode & 0o777);
+    // A known_hosts already there is the user's: a setup again leaves it.
+    try sys.writeFileAtomic(try sys.pathZ(&ssh_buf, "{s}/ssh", .{dir}), "known_hosts", "silo-7 ssh-ed25519 KEPT\n");
+    try testing.expectEqual(ok, try b.run(.{ .setup_computer = .{ .computer = cid(7), .name = try api.ComputerName.init("main"), .network_mode = .limited } }));
+    const again = try readAll(kh_path);
+    defer testing.allocator.free(again);
+    try testing.expectEqualStrings("silo-7 ssh-ed25519 KEPT\n", again);
+}
+
+test "a host key beside the base that is not one line of a type and a key is not pinned" {
+    for ([_][]const u8{ "ssh-ed25519\n", "ssh-ed25519 AAAA\nsilo-9 ssh-ed25519 BBBB\n", "ssh-ed25519 AA\x01AA\n", "" }) |bad| {
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        try writeSidecars(&b, bad);
+        try b.setUp(7, "main", .limited);
+        var kh_buf: sys.PathBuf = undefined;
+        try testing.expect(!exists(try sshFile(&kh_buf, b.tmp.path(), 7, "known_hosts")));
+        var id_buf: sys.PathBuf = undefined;
+        try testing.expect(exists(try sshFile(&id_buf, b.tmp.path(), 7, "id_ed25519")));
+    }
+}
+
+test "a fork gets its source's SSH key and no pinned host key: it makes its own at its first boot" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try writeSidecars(&b, "ssh-ed25519 " ++ test_host_key ++ "\n");
+    try b.setUp(1, "main", .open);
+    var f: Fake = undefined;
+    try b.fake(&f, 1);
+    defer f.stop();
+    try b.world.computer(2, "fork", .setting_up, .open, 0);
+    try testing.expectEqual(ok, try b.run(.{ .fork_computer = .{ .source = cid(1), .checkpoint = @fromBackingInt(7), .fork = cid(2), .name = try api.ComputerName.init("fork") } }));
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 2);
+    var ssh_buf: sys.PathBuf = undefined;
+    try testing.expectEqual(@as(u32, 0o700), (try sys.stat(try sys.pathZ(&ssh_buf, "{s}/ssh", .{dir}))).mode & 0o777);
+    var id_buf: sys.PathBuf = undefined;
+    const id_path = try sshFile(&id_buf, b.tmp.path(), 2, "id_ed25519");
+    const id = try readAll(id_path);
+    defer testing.allocator.free(id);
+    try testing.expectEqualStrings(test_identity, id);
+    try testing.expectEqual(@as(u32, 0o600), (try sys.stat(id_path)).mode & 0o777);
+    var kh_buf: sys.PathBuf = undefined;
+    try testing.expect(!exists(try sshFile(&kh_buf, b.tmp.path(), 2, "known_hosts")));
+}
