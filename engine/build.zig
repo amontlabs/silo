@@ -18,6 +18,8 @@ const Mod = struct {
     header: bool = false,
     /// Whether it imports the path of the `silo` program this build makes, as `silo_bin`.
     silo_bin: bool = false,
+    /// Whether it links the boundary's C: its TLS and decoders' glue, and the libraries under them.
+    native: bool = false,
     /// A step of its own that runs its tests, and what the step says.
     step: ?[]const u8 = null,
     about: []const u8 = "",
@@ -38,6 +40,9 @@ const modules = [_]Mod{
     .{ .name = "command", .root = "src/command/command.zig", .imports = &.{ "engine", "io", "client" } },
     // The helper's decoders of model calls: no libc, no system, no other module.
     .{ .name = "decoders", .root = "src/helper/decoders/decoders.zig", .imports = &.{}, .libc = false, .step = "test-decoders", .about = "The decoders of model calls: their facts, the program's account, the tools the provider runs, and their fuzz targets" },
+    // The helper's network boundary: TLS, HTTP/1.1, WebSocket, the secret swap and the search of
+    // replies. It links OpenSSL, zstd, brotli and zlib (`linkBoundary`).
+    .{ .name = "boundary", .root = "src/helper/boundary/boundary.zig", .imports = &.{}, .native = true, .step = "test-boundary", .about = "The network boundary: TLS, HTTP/1.1, WebSocket, the secret swap, the search of replies, the policy's epochs, and the audits' exploits" },
     // The checks.
     .{ .name = "source_check", .root = "check/source_check.zig", .imports = &.{}, .libc = false },
     .{ .name = "sim", .root = "sim/sim.zig", .imports = &.{"engine"}, .libc = false },
@@ -97,7 +102,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     }).createModule();
 
-    const made = makeModules(b, target, optimize, limits_profile, paths, header_mod);
+    // Where the boundary's libraries are: on macOS, Homebrew's, linked statically.
+    const native: Native = .{
+        .homebrew = b.option([]const u8, "homebrew", "Prefix that holds zstd and brotli on macOS (default /opt/homebrew)") orelse "/opt/homebrew",
+        .tls = b.option([]const u8, "tls", "Prefix of OpenSSL on macOS (default <homebrew>/opt/openssl@3.6)"),
+    };
+
+    const made = makeModules(b, target, optimize, limits_profile, paths, header_mod, native);
 
     // `silo`, the command, and its path for the suite that runs it as a program.
     const silo_exe = b.addExecutable(.{ .name = "silo", .root_module = moduleOf(made, "command") });
@@ -112,7 +123,14 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run every test: the engine, its checks, the simulators' fixed seeds, OOM and fuzz corpora");
     for (modules, made) |m, mod| {
         if (!m.tested) continue;
-        const t = b.addTest(.{ .root_module = mod, .filters = test_filters });
+        // A module with the boundary's C is tested as a module of its own, which also links
+        // the compressors its tests make replies with: none of them ships.
+        const root = if (m.native) tested: {
+            const t_mod = b.createModule(.{ .root_source_file = b.path(m.root), .target = target, .optimize = optimize, .link_libc = m.libc });
+            linkBoundary(b, t_mod, target, native, true);
+            break :tested t_mod;
+        } else mod;
+        const t = b.addTest(.{ .root_module = root, .filters = test_filters });
         const run = b.addRunArtifact(t);
         run.has_side_effects = rerun;
         test_step.dependOn(&run.step);
@@ -206,6 +224,7 @@ fn makeModules(
     profile: LimitsProfile,
     paths: *std.Build.Step.Options,
     header: *std.Build.Module,
+    native: Native,
 ) [modules.len]*std.Build.Module {
     var made: [modules.len]*std.Build.Module = undefined;
     for (modules, 0..) |m, i| {
@@ -227,6 +246,7 @@ fn makeModules(
             mod.addImport(name, made[index]);
         }
         if (m.header) mod.addImport("silo_client_h", header);
+        if (m.native) linkBoundary(b, mod, target, native, false);
         if (std.mem.eql(u8, m.name, "source_check")) mod.addOptions("paths", paths);
         if (std.mem.eql(u8, m.name, "command")) {
             const info = b.addOptions();
@@ -236,6 +256,42 @@ fn makeModules(
         made[i] = mod;
     }
     return made;
+}
+
+/// Where the boundary's C libraries are found.
+const Native = struct {
+    homebrew: []const u8,
+    /// OpenSSL's prefix; null for Homebrew's `openssl@3.6`.
+    tls: ?[]const u8,
+};
+
+/// Links the boundary's C into `mod`: its TLS glue over OpenSSL 3 and its decoders' glue over
+/// zlib, zstd and brotli; with `tests`, also the compressors its tests make replies with, and
+/// brotli's encoder they use. On macOS, OpenSSL, zstd and brotli are Homebrew's static archives
+/// (`brew install openssl@3.6 zstd brotli`) and zlib the system's; elsewhere every one is the
+/// system's (`libssl-dev libzstd-dev libbrotli-dev zlib1g-dev` on Debian and Ubuntu, which CI
+/// installs).
+fn linkBoundary(b: *std.Build, mod: *std.Build.Module, target: std.Build.ResolvedTarget, native: Native, tests: bool) void {
+    const flags: []const []const u8 = &.{ "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror" };
+    const shipped = [_][]const u8{ "src/helper/boundary/c/tlsglue.c", "src/helper/boundary/c/codec.c" };
+    const glue: []const []const u8 = if (tests) &(shipped ++ [_][]const u8{"src/helper/boundary/c/test_codec.c"}) else &shipped;
+    const brotli: []const []const u8 = if (tests) &.{ "brotlidec", "brotlienc", "brotlicommon" } else &.{ "brotlidec", "brotlicommon" };
+    if (target.result.os.tag == .macos) {
+        const tls = native.tls orelse b.pathJoin(&.{ native.homebrew, "opt", "openssl@3.6" });
+        mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ tls, "include" }) });
+        mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ native.homebrew, "include" }) });
+        for (glue) |file| mod.addCSourceFile(.{ .file = b.path(file), .flags = flags });
+        for ([_][]const u8{ "libssl.a", "libcrypto.a" }) |lib| mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ tls, "lib", lib }) });
+        mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ native.homebrew, "lib", "libzstd.a" }) });
+        for (brotli) |lib| {
+            mod.addObjectFile(.{ .cwd_relative = b.fmt("{s}/lib/lib{s}.a", .{ native.homebrew, lib }) });
+        }
+        mod.linkSystemLibrary("z", .{});
+    } else {
+        for (glue) |file| mod.addCSourceFile(.{ .file = b.path(file), .flags = flags });
+        for ([_][]const u8{ "ssl", "crypto", "zstd", "z" }) |lib| mod.linkSystemLibrary(lib, .{});
+        for (brotli) |lib| mod.linkSystemLibrary(lib, .{});
+    }
 }
 
 /// The engine's module, built with the limits of `profile`.

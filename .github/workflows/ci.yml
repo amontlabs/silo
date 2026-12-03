@@ -56,4 +56,10 @@ jobs:
           tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
           test -x "$RUNNER_TEMP/zig/zig"
           echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+      # The engine's network boundary links OpenSSL, zstd, brotli and zlib (`linkBoundary` in
+      # engine/build.zig).
+      - name: Install the boundary's C libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev libzstd-dev libbrotli-dev zlib1g-dev
       - run: tools/ci/check.sh
