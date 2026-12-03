@@ -188,6 +188,10 @@ pub const Server = struct {
             error.SocketPathTooLong => return error.SocketPathTooLong,
             error.ListenFailed => return error.ListenFailed,
         };
+        // A server that does not open leaves no socket a helper would find and be refused on.
+        errdefer socket.removeSocketFile(path) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
         errdefer socket.close(fd);
         socket.setNonBlocking(fd) catch |err| switch (err) {
             error.NonBlockingFailed => return error.ListenFailed,
