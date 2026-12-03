@@ -253,14 +253,30 @@ pub const Query = struct {
     name: Name = .{},
     qtype: u16 = 0,
     qclass: u16 = 0,
-    /// The question as it came, its name's case kept: what is asked upstream.
+    /// The question as it came, its name's case kept: what the answer repeats.
     question: []const u8 = "",
+    /// The question asked upstream, when it is not `question`: a limited computer's in its one
+    /// form (`policy.Lookup.listed`).
+    asked: []const u8 = "",
     /// What the computer takes over UDP: 512, or what its OPT record says.
     udp_size: u16 = 512,
     has_opt: bool = false,
     /// The header could be read, the question could not.
     malformed: bool = false,
 };
+
+fn askedOf(q: *const Query) []const u8 {
+    return if (q.asked.len > 0) q.asked else q.question;
+}
+
+/// The types a limited computer's listed host is looked up by. Any other is answered empty here:
+/// a type a program chooses is one more thing it could say to the servers on the way.
+fn isStandardType(qtype: u16) bool {
+    return switch (qtype) {
+        type_a, type_ns, type_cname, type_soa, type_ptr, type_mx, 16, type_aaaa, type_srv, 257 => true,
+        else => false,
+    };
+}
 
 fn readU16(b: []const u8, at: usize) u16 {
     return std.mem.readInt(u16, b[at..][0..2], .big);
@@ -387,8 +403,9 @@ pub fn rewrite(q: *const Query, upstream_id: u16, msg: []const u8, out: []u8) Re
     const flags = readU16(msg, 2);
     if (flags & flag_qr == 0) return error.Mismatch;
     if (readU16(msg, 4) != 1) return error.Mismatch;
-    if (12 + q.question.len > msg.len) return error.Mismatch;
-    if (!sameQuestion(msg[12..][0..q.question.len], q.question)) return error.Mismatch;
+    const asked = askedOf(q);
+    if (12 + asked.len > msg.len) return error.Mismatch;
+    if (!sameQuestion(msg[12..][0..asked.len], asked)) return error.Mismatch;
     const rcode: u4 = @intCast(flags & 0xf);
     var r: Rewritten = .{ .bytes = &.{}, .rcode = rcode };
 
@@ -411,7 +428,7 @@ pub fn rewrite(q: *const Query, upstream_id: u16, msg: []const u8, out: []u8) Re
     const qwire = wireOf(q.name.text(), &chain[0]) orelse return error.Malformed;
     chain_len[0] = qwire.len;
 
-    var at = 12 + q.question.len;
+    var at = 12 + asked.len;
     var kept = [2]u16{ 0, 0 };
     const counts = [2]u16{ readU16(msg, 6), readU16(msg, 8) };
     for (counts, 0..) |count, section| {
@@ -453,10 +470,11 @@ pub fn rewrite(q: *const Query, upstream_id: u16, msg: []const u8, out: []u8) Re
                         r.denied += 1;
                         continue;
                     }
-                    if (r.found_len < r.found.len) {
-                        r.found[r.found_len] = .{ .address = a, .ttl = ttl };
-                        r.found_len += 1;
-                    }
+                    // No more addresses than Silo remembers: each one the computer gets, it may
+                    // connect to.
+                    if (r.found_len == r.found.len) continue;
+                    r.found[r.found_len] = .{ .address = a, .ttl = ttl };
+                    r.found_len += 1;
                 },
                 type_cname => if (chains < chain.len) {
                     const t = readWireName(msg, rdata_at, &chain[chains]) orelse return error.Malformed;
@@ -565,13 +583,14 @@ const Writer = struct {
 
 /// The addresses Silo's answers gave, each with the name it answered, for as long as a computer
 /// may still connect to it: a limited computer reaches only an address Silo gave for the host
-/// its handshake names. Bounded: past its size the entry that ends soonest makes room.
+/// its handshake names. Bounded: past its size an entry that has ended makes room, else the one
+/// given longest ago, never one just given. Times are on the monotonic clock.
 pub const ResolvedCache = struct {
     mutex: c.pthread_mutex_t = .{},
     entries: [capacity]Entry = undefined,
     len: usize = 0,
 
-    pub const capacity = 1024;
+    pub const capacity = 4096;
     /// However short a TTL, an address stays this long: a program connects just after it looks up.
     pub const min_keep_s: u32 = 60;
     /// And this much longer than its TTL, for a connection opened as the TTL ends.
@@ -581,6 +600,7 @@ pub const ResolvedCache = struct {
         ip: [16]u8,
         host: [253]u8,
         host_len: u8,
+        given_ms: i64,
         expires_ms: i64,
 
         fn hostText(e: *const Entry) []const u8 {
@@ -601,35 +621,37 @@ pub const ResolvedCache = struct {
     pub fn put(self: *ResolvedCache, a: net.Address, host: []const u8, ttl_s: u32) void {
         if (host.len == 0 or host.len > 253) return;
         const ip = key(a);
-        const now = net.nowMs();
+        const now = net.monotonicMs();
         const expires = now + @as(i64, @max(ttl_s, min_keep_s) + grace_s) * 1000;
         _ = c.pthread_mutex_lock(&self.mutex);
         defer _ = c.pthread_mutex_unlock(&self.mutex);
-        var slot: ?usize = null;
-        var soonest: usize = 0;
+        var ended: ?usize = null;
+        var oldest: usize = 0;
         for (self.entries[0..self.len], 0..) |*e, i| {
             if (std.mem.eql(u8, &e.ip, &ip) and std.ascii.eqlIgnoreCase(e.hostText(), host)) {
                 e.expires_ms = @max(e.expires_ms, expires);
+                e.given_ms = now;
                 return;
             }
-            if (slot == null and e.expires_ms <= now) slot = i;
-            if (e.expires_ms < self.entries[soonest].expires_ms) soonest = i;
+            if (ended == null and e.expires_ms <= now) ended = i;
+            if (e.given_ms < self.entries[oldest].given_ms) oldest = i;
         }
-        const i = slot orelse if (self.len < capacity) blk: {
+        const i = ended orelse if (self.len < capacity) blk: {
             self.len += 1;
             break :blk self.len - 1;
-        } else soonest;
+        } else oldest;
         const e = &self.entries[i];
         e.ip = ip;
         _ = std.ascii.lowerString(e.host[0..host.len], host);
         e.host_len = @intCast(host.len);
+        e.given_ms = now;
         e.expires_ms = expires;
     }
 
     /// Whether Silo gave `a` as an address of `host`, and it may still be connected to.
     pub fn allows(self: *ResolvedCache, a: net.Address, host: []const u8) bool {
         const ip = key(a);
-        const now = net.nowMs();
+        const now = net.monotonicMs();
         _ = c.pthread_mutex_lock(&self.mutex);
         defer _ = c.pthread_mutex_unlock(&self.mutex);
         for (self.entries[0..self.len]) |*e| {
@@ -651,7 +673,7 @@ pub fn exchange(up: Upstream, q: *const Query, tcp: bool, out: []u8) ExchangeErr
     net.entropy(&id_bytes);
     const id = std.mem.readInt(u16, &id_bytes, .big);
     var query_buf: [12 + 260 + 11]u8 = undefined;
-    const query = upstreamQuery(id, q.question, &query_buf);
+    const query = upstreamQuery(id, askedOf(q), &query_buf);
     var answer_buf: [message_max]u8 = undefined;
     if (!tcp) {
         const answer = try askUdp(up, id, q, query, &answer_buf);
@@ -667,9 +689,9 @@ fn askUdp(up: Upstream, id: u16, q: *const Query, query: []const u8, buf: []u8) 
     var tries: u8 = 0;
     while (tries < up.tries) : (tries += 1) {
         net.sendTo(fd, query, up.address) catch return error.Unreachable;
-        const deadline = net.nowMs() + up.timeout_ms;
+        const deadline = net.monotonicMs() + up.timeout_ms;
         while (true) {
-            const left = deadline - net.nowMs();
+            const left = deadline - net.monotonicMs();
             if (left <= 0) break;
             const got = net.recvFrom(fd, buf, @intCast(left)) catch |err| switch (err) {
                 error.TimedOut => break,
@@ -679,8 +701,9 @@ fn askUdp(up: Upstream, id: u16, q: *const Query, query: []const u8, buf: []u8) 
             // guess at them, and is dropped.
             if (!sameAddress(got.from, up.address)) continue;
             const answer = buf[0..got.n];
-            if (answer.len < 12 + q.question.len or readU16(answer, 0) != id) continue;
-            if (!sameQuestion(answer[12..][0..q.question.len], q.question)) continue;
+            const asked = askedOf(q);
+            if (answer.len < 12 + asked.len or readU16(answer, 0) != id) continue;
+            if (!sameQuestion(answer[12..][0..asked.len], asked)) continue;
             return answer;
         }
     }
@@ -688,24 +711,34 @@ fn askUdp(up: Upstream, id: u16, q: *const Query, query: []const u8, buf: []u8) 
 }
 
 fn askTcp(up: Upstream, query: []const u8, buf: []u8) ExchangeError![]const u8 {
+    // One deadline for the whole exchange: an answer that trickles in does not extend it.
+    const deadline = net.monotonicMs() + up.timeout_ms;
     const fd = net.connectTcpWith(up.address, up.timeout_ms, up.dial) catch return error.Unreachable;
     var s: net.Stream = .{ .fd = fd };
     defer s.end(false);
     var len_buf: [2]u8 = undefined;
     std.mem.writeInt(u16, &len_buf, @intCast(query.len), .big);
-    s.writeAll(&len_buf, up.timeout_ms) catch return error.Unreachable;
-    s.writeAll(query, up.timeout_ms) catch return error.Unreachable;
-    readFull(&s, &len_buf, up.timeout_ms) catch return error.Unreachable;
+    s.writeAll(&len_buf, leftOf(deadline) catch return error.Unreachable) catch return error.Unreachable;
+    s.writeAll(query, leftOf(deadline) catch return error.Unreachable) catch return error.Unreachable;
+    readFull(&s, &len_buf, deadline) catch return error.Unreachable;
     const len = std.mem.readInt(u16, &len_buf, .big);
     if (len > buf.len) return error.Malformed;
-    readFull(&s, buf[0..len], up.timeout_ms) catch return error.Unreachable;
+    readFull(&s, buf[0..len], deadline) catch return error.Unreachable;
     return buf[0..len];
 }
 
-fn readFull(s: *net.Stream, buf: []u8, timeout_ms: i32) net.Error!void {
+/// The milliseconds left until `deadline`, on the monotonic clock.
+fn leftOf(deadline: i64) net.Error!i32 {
+    const left = deadline - net.monotonicMs();
+    if (left <= 0) return error.TimedOut;
+    return @intCast(@min(left, std.math.maxInt(i32)));
+}
+
+/// Fills `buf` by `deadline`, on the monotonic clock, however the bytes come.
+fn readFull(s: *net.Stream, buf: []u8, deadline: i64) net.Error!void {
     var got: usize = 0;
     while (got < buf.len) {
-        const n = try s.read(buf[got..], timeout_ms);
+        const n = try s.read(buf[got..], try leftOf(deadline));
         if (n == 0) return error.Closed;
         got += n;
     }
@@ -766,19 +799,21 @@ pub const Resolver = struct {
             r.fact("", 0, .malformed);
             return local(&q, rcode_formerr, out);
         }
+        var q_mut = q;
         const name = q.name.text();
         if (q.opcode != 0) {
             r.fact(name, q.qtype, .refused);
             return local(&q, rcode_notimp, out);
         }
         // A closed computer looks nothing up, a name inside or not.
-        const listed = switch (r.policy.lookupFn(r.policy.ptr, name)) {
+        const verdict: Lookup = switch (r.policy.lookupFn(r.policy.ptr, name)) {
             .refuse => {
                 r.fact(name, q.qtype, .refused);
                 return local(&q, rcode_refused, out);
             },
-            .not_found => false,
-            .forward => true,
+            .not_found => .not_found,
+            .forward => .forward,
+            .listed => .listed,
         };
         if (q.qclass != class_in or q.qtype == type_axfr or q.qtype == type_ixfr) {
             r.fact(name, q.qtype, .refused);
@@ -786,7 +821,11 @@ pub const Resolver = struct {
         }
         // Names inside, and reverse lookups of addresses inside, are answered here in every mode;
         // in a limited computer, every name not on its lists.
-        if (name.len == 0 or policy.namesInside(name) or isPrivateReverse(name) or !listed) {
+        const not_listed = switch (verdict) {
+            .not_found => true,
+            .refuse, .forward, .listed => false,
+        };
+        if (name.len == 0 or policy.namesInside(name) or isPrivateReverse(name) or not_listed) {
             r.fact(name, q.qtype, .not_found);
             return local(&q, rcode_nxdomain, out);
         }
@@ -795,29 +834,51 @@ pub const Resolver = struct {
             r.fact(name, q.qtype, .empty);
             return local(&q, rcode_noerror, out);
         }
+        // A limited computer's host is asked in one form: its name lowercase, a standard type.
+        var canonical: [255 + 4]u8 = undefined;
+        switch (verdict) {
+            .listed => {
+                if (!isStandardType(q.qtype)) {
+                    r.fact(name, q.qtype, .empty);
+                    return local(&q, rcode_noerror, out);
+                }
+                var wire: [255]u8 = undefined;
+                const w = wireOf(name, &wire) orelse return local(&q, rcode_formerr, out);
+                @memcpy(canonical[0..w.len], w);
+                writeU16(&canonical, w.len, q.qtype);
+                writeU16(&canonical, w.len + 2, q.qclass);
+                q_mut.asked = canonical[0 .. w.len + 4];
+            },
+            .forward, .refuse, .not_found => {},
+        }
         r.firstSeen(name);
-        const got = exchange(r.upstream, &q, tcp, out) catch {
+        const got = exchange(r.upstream, &q_mut, tcp, out) catch {
             r.fact(name, q.qtype, .failed);
             return local(&q, rcode_servfail, out);
         };
-        for (got.found[0..got.found_len]) |f| r.cache.put(f.address, name, f.ttl);
         r.fact(name, q.qtype, .forwarded);
-        // Too large for the computer over UDP: cut, and it asks again over TCP.
+        // Too large for the computer over UDP: cut, and it asks again over TCP. None of its
+        // addresses reached the computer, so none is remembered.
         if (!tcp and got.bytes.len > q.udp_size) {
             const cut = local(&q, got.rcode, out);
             writeU16(out, 2, readU16(cut, 2) | flag_tc);
             return cut;
         }
+        // Remembered only once the answer that carries them is the one given.
+        for (got.found[0..got.found_len]) |f| r.cache.put(f.address, name, f.ttl);
         return got.bytes;
     }
 };
 
 /// Looks `host` up for a connection the boundary opens itself, through Silo's upstream resolver,
 /// IPv4 then IPv6, and returns the first address a connection may reach. A name written as an
-/// address, a name inside and a reverse name are never asked. Each address is remembered.
-pub fn resolveHost(up: Upstream, cache: *ResolvedCache, host: []const u8, port: u16) net.Resolved {
+/// address, a name inside and a reverse name are never asked. Nothing is remembered: what a
+/// computer may connect to is only what Silo answered it (`ResolvedCache`). `no_answer` when the
+/// resolver could not be reached, apart from a name that has no address.
+pub fn resolveHost(up: Upstream, host: []const u8, port: u16) net.Resolved {
     if (!isHostNameText(host) or looksLikeAddress(host) or policy.namesInside(host) or isPrivateReverse(host)) return .not_found;
     var refused = false;
+    var failed = false;
     var wire: [255]u8 = undefined;
     const w = wireOf(host, &wire) orelse return .not_found;
     for ([_]u16{ type_a, type_aaaa }) |qtype| {
@@ -831,8 +892,10 @@ pub fn resolveHost(up: Upstream, cache: *ResolvedCache, host: []const u8, port: 
         q.name.len = @intCast(trimmed.len);
         _ = std.ascii.lowerString(q.name.buf[0..trimmed.len], trimmed);
         var buf: [message_max]u8 = undefined;
-        const got = exchange(up, &q, false, &buf) catch continue;
-        for (got.found[0..got.found_len]) |f| cache.put(f.address, q.name.text(), f.ttl);
+        const got = exchange(up, &q, false, &buf) catch {
+            failed = true;
+            continue;
+        };
         if (got.found_len > 0) {
             var a = got.found[0].address;
             a.port = port;
@@ -841,6 +904,7 @@ pub fn resolveHost(up: Upstream, cache: *ResolvedCache, host: []const u8, port: 
         if (got.denied > 0) refused = true;
     }
     if (refused) return .refused;
+    if (failed) return .no_answer;
     return .not_found;
 }
 
@@ -854,14 +918,17 @@ pub const Server = struct {
     tcp: net.Fd = -1,
     port: u16 = 0,
     stopping: std.atomic.Value(bool) = .init(false),
-    inflight: std.atomic.Value(u32) = .init(0),
+    udp_inflight: std.atomic.Value(u32) = .init(0),
+    tcp_workers: net.Workers(tcp_max) = .{},
     udp_thread: ?std.Thread = null,
     tcp_thread: ?std.Thread = null,
 
-    /// Queries and TCP connections answered at once; past it a query is dropped, and the
-    /// computer asks again.
-    const inflight_max = 64;
-    const tcp_idle_ms = 10_000;
+    /// Queries over UDP answered at once; past it a query is dropped, and the computer asks
+    /// again. TCP connections have a limit of their own, so slow ones never hold UDP's places.
+    const udp_max = 64;
+    const tcp_max = 16;
+    /// How long one message over TCP may take to arrive whole, however it trickles in.
+    const tcp_message_ms = 10_000;
     const poll_ms = 200;
 
     pub fn start(s: *Server) !void {
@@ -893,14 +960,16 @@ pub const Server = struct {
         return net.Address.loopback(s.port);
     }
 
-    /// Stops both loops and waits for every query under way to be answered.
+    /// Stops both loops, cuts every TCP connection, and waits for every query under way to end.
     pub fn stop(s: *Server) void {
         s.stopping.store(true, .release);
         if (s.udp_thread) |t| t.join();
         if (s.tcp_thread) |t| t.join();
         s.udp_thread = null;
         s.tcp_thread = null;
-        while (s.inflight.load(.acquire) > 0) {
+        s.tcp_workers.cancel();
+        s.tcp_workers.wait();
+        while (s.udp_inflight.load(.acquire) > 0) {
             var ts: c.timespec = .{ .sec = 0, .nsec = 5_000_000 };
             _ = c.nanosleep(&ts, null);
         }
@@ -914,9 +983,9 @@ pub const Server = struct {
         s.tcp = -1;
     }
 
-    fn take(s: *Server) bool {
-        if (s.inflight.fetchAdd(1, .acq_rel) >= inflight_max) {
-            _ = s.inflight.fetchSub(1, .acq_rel);
+    fn takeUdp(s: *Server) bool {
+        if (s.udp_inflight.fetchAdd(1, .acq_rel) >= udp_max) {
+            _ = s.udp_inflight.fetchSub(1, .acq_rel);
             return false;
         }
         return true;
@@ -931,16 +1000,16 @@ pub const Server = struct {
                 error.TimedOut => continue,
                 error.Closed => return,
             };
-            if (!s.take()) continue;
+            if (!s.takeUdp()) continue;
             const d = std.heap.page_allocator.create(Datagram) catch {
-                _ = s.inflight.fetchSub(1, .acq_rel);
+                _ = s.udp_inflight.fetchSub(1, .acq_rel);
                 continue;
             };
             d.* = .{ .s = s, .from = got.from, .len = got.n, .buf = undefined };
             @memcpy(d.buf[0..got.n], buf[0..got.n]);
             const t = std.Thread.spawn(.{}, answerDatagram, .{d}) catch {
                 std.heap.page_allocator.destroy(d);
-                _ = s.inflight.fetchSub(1, .acq_rel);
+                _ = s.udp_inflight.fetchSub(1, .acq_rel);
                 continue;
             };
             t.detach();
@@ -951,7 +1020,7 @@ pub const Server = struct {
         const s = d.s;
         defer {
             std.heap.page_allocator.destroy(d);
-            _ = s.inflight.fetchSub(1, .acq_rel);
+            _ = s.udp_inflight.fetchSub(1, .acq_rel);
         }
         var out: [message_max]u8 = undefined;
         const reply = s.resolver.answer(d.buf[0..d.len], false, &out) orelse return;
@@ -968,38 +1037,39 @@ pub const Server = struct {
                 error.Closed => return,
             };
             const fd = net.accept(s.tcp) orelse continue;
-            if (!s.take()) {
+            const slot = s.tcp_workers.take(fd, tcp_max) orelse {
                 net.close(fd);
                 continue;
-            }
-            const t = std.Thread.spawn(.{}, answerStream, .{ s, fd }) catch {
+            };
+            const t = std.Thread.spawn(.{}, answerStream, .{ s, fd, slot }) catch {
                 net.close(fd);
-                _ = s.inflight.fetchSub(1, .acq_rel);
+                s.tcp_workers.release(slot);
                 continue;
             };
             t.detach();
         }
     }
 
-    fn answerStream(s: *Server, fd: net.Fd) void {
+    fn answerStream(s: *Server, fd: net.Fd, slot: usize) void {
         var stream: net.Stream = .{ .fd = fd };
         defer {
             stream.end(false);
-            _ = s.inflight.fetchSub(1, .acq_rel);
+            s.tcp_workers.release(slot);
         }
         const bufs = std.heap.page_allocator.alloc(u8, 2 * message_max) catch return;
         defer std.heap.page_allocator.free(bufs);
         const in = bufs[0..message_max];
         const out = bufs[message_max..];
         while (!s.stopping.load(.acquire)) {
+            const deadline = net.monotonicMs() + tcp_message_ms;
             var len_buf: [2]u8 = undefined;
-            readFull(&stream, &len_buf, tcp_idle_ms) catch return;
+            readFull(&stream, &len_buf, deadline) catch return;
             const len = std.mem.readInt(u16, &len_buf, .big);
-            readFull(&stream, in[0..len], tcp_idle_ms) catch return;
+            readFull(&stream, in[0..len], deadline) catch return;
             const reply = s.resolver.answer(in[0..len], true, out) orelse return;
             std.mem.writeInt(u16, &len_buf, @intCast(reply.len), .big);
-            stream.writeAll(&len_buf, tcp_idle_ms) catch return;
-            stream.writeAll(reply, tcp_idle_ms) catch return;
+            stream.writeAll(&len_buf, tcp_message_ms) catch return;
+            stream.writeAll(reply, tcp_message_ms) catch return;
         }
     }
 };
@@ -1043,6 +1113,8 @@ const MockUpstream = struct {
     mutex: c.pthread_mutex_t = .{},
     names: [512][254]u8 = undefined,
     name_lens: [512]u8 = undefined,
+    /// Each name as it came, its case kept.
+    raw: [512][254]u8 = undefined,
     asked: usize = 0,
     udp_thread: ?std.Thread = null,
     tcp_thread: ?std.Thread = null,
@@ -1077,11 +1149,25 @@ const MockUpstream = struct {
         return m.names[i][0..m.name_lens[i]];
     }
 
-    fn note(m: *MockUpstream, name: []const u8) void {
+    fn note(m: *MockUpstream, name: []const u8, question: []const u8) void {
         _ = c.pthread_mutex_lock(&m.mutex);
         defer _ = c.pthread_mutex_unlock(&m.mutex);
         const i = m.asked % m.names.len;
         @memcpy(m.names[i][0..name.len], name);
+        // The labels as sent, joined by dots.
+        var n: usize = 0;
+        var at: usize = 0;
+        while (at < question.len and question[at] != 0 and n < 254) {
+            const l = question[at];
+            if (n > 0) {
+                m.raw[i][n] = '.';
+                n += 1;
+            }
+            const take = @min(l, 254 - n);
+            @memcpy(m.raw[i][n..][0..take], question[at + 1 ..][0..take]);
+            n += take;
+            at += 1 + l;
+        }
         m.name_lens[i] = @intCast(name.len);
         m.asked += 1;
     }
@@ -1098,7 +1184,7 @@ const MockUpstream = struct {
     fn reply(m: *MockUpstream, msg: []const u8, out: []u8) ?[]const u8 {
         const q = parseQuery(msg) orelse return null;
         if (q.malformed) return null;
-        m.note(q.name.text());
+        m.note(q.name.text(), q.question);
         const name = q.name.text();
         var w: Writer = .{ .out = out };
         w.int16(q.id);
@@ -1138,6 +1224,10 @@ const MockUpstream = struct {
                 rr(&w, qname_ptr, type_a, 300, &.{ 198, 18, 0, 1 });
                 an += 3;
             }
+        } else if (std.mem.startsWith(u8, name, "many.") and q.qtype == type_a) {
+            // Forty public addresses.
+            for (0..40) |i| rr(&w, qname_ptr, type_a, 300, &.{ 93, 184, 217, @intCast(i + 1) });
+            an += 40;
         } else if (std.mem.startsWith(u8, name, "v6only.") and q.qtype == type_a) {
             // No IPv4 address.
         } else if (q.qtype == type_aaaa) {
@@ -1199,9 +1289,9 @@ const MockUpstream = struct {
             var s: net.Stream = .{ .fd = fd };
             defer s.end(false);
             var len_buf: [2]u8 = undefined;
-            readFull(&s, &len_buf, 1000) catch continue;
+            readFull(&s, &len_buf, net.monotonicMs() + 1000) catch continue;
             const len = std.mem.readInt(u16, &len_buf, .big);
-            readFull(&s, in[0..len], 1000) catch continue;
+            readFull(&s, in[0..len], net.monotonicMs() + 1000) catch continue;
             const answer = m.reply(in[0..len], &out) orelse continue;
             std.mem.writeInt(u16, &len_buf, @intCast(answer.len), .big);
             s.writeAll(&len_buf, 1000) catch continue;
@@ -1441,9 +1531,9 @@ test "the resolver answers over UDP and TCP on loopback, and asks again over TCP
     std.mem.writeInt(u16, &len_buf, @intCast(q.len), .big);
     try s.writeAll(&len_buf, 1000);
     try s.writeAll(q, 1000);
-    try readFull(&s, &len_buf, 3000);
+    try readFull(&s, &len_buf, net.monotonicMs() + 3000);
     const len = std.mem.readInt(u16, &len_buf, .big);
-    try readFull(&s, out[0..len], 3000);
+    try readFull(&s, out[0..len], net.monotonicMs() + 3000);
     try testing.expectEqual(@as(u16, 1), (try Read.of(out[0..len])).an);
     // Over UDP, cut, then over TCP; then once over TCP, as the computer asked.
     try testing.expectEqual(@as(usize, 3), mock.count());
@@ -1455,29 +1545,28 @@ test "the boundary's own lookups: addresses in other notations are never asked, 
     defer mock.stop();
     var cache: ResolvedCache = .{};
     for ([_][]const u8{ "127.1", "2130706433", "0x7f.1", "0x7f000001", "2852039166", "0251.0376.0251.0376", "10.1", "0.0.0.0", "0", "printer.local", "router", "a..b", "x y.com" }) |name| {
-        try testing.expect(resolveHost(mock.upstream(), &cache, name, 443) == .not_found);
+        try testing.expect(resolveHost(mock.upstream(), name, 443) == .not_found);
     }
     try testing.expectEqual(@as(usize, 0), mock.count());
-    switch (resolveHost(mock.upstream(), &cache, "api.example.com", 443)) {
+    switch (resolveHost(mock.upstream(), "api.example.com", 443)) {
         .found => |a| {
             try testing.expectEqual(net.ipv4(93, 184, 216, 34), a.ip);
             try testing.expectEqual(@as(u16, 443), a.port);
         },
         else => return error.TestUnexpectedResult,
     }
-    try testing.expect(cache.allows(.{ .ip = net.ipv4(93, 184, 216, 34), .port = 1 }, "api.example.com"));
     // No IPv4 address: the IPv6 one.
-    switch (resolveHost(mock.upstream(), &cache, "v6only.example.com", 443)) {
+    switch (resolveHost(mock.upstream(), "v6only.example.com", 443)) {
         .found => |a| try testing.expect(a.ip6 != null),
         else => return error.TestUnexpectedResult,
     }
     // Every address private, cloud metadata, fake-IP or NAT64: refused, and none remembered.
-    switch (resolveHost(mock.upstream(), &cache, "private.example.com", 443)) {
+    switch (resolveHost(mock.upstream(), "private.example.com", 443)) {
         .refused => {},
         else => return error.TestUnexpectedResult,
     }
     try testing.expect(!cache.allows(.{ .ip = net.ipv4(10, 0, 0, 5), .port = 0 }, "private.example.com"));
-    switch (resolveHost(mock.upstream(), &cache, "missing.example.com", 443)) {
+    switch (resolveHost(mock.upstream(), "missing.example.com", 443)) {
         .not_found => {},
         else => return error.TestUnexpectedResult,
     }
@@ -1508,7 +1597,7 @@ test "the bounded cache keeps what ends last and forgets what has ended" {
     }
     try testing.expectEqual(@as(usize, 1), same);
     // Ended: no longer allowed.
-    for (cache.entries[0..cache.len]) |*e| e.expires_ms = net.nowMs() - 1;
+    for (cache.entries[0..cache.len]) |*e| e.expires_ms = net.monotonicMs() - 1;
     try testing.expect(!cache.allows(.{ .ip = net.ipv4(9, 9, 9, 9), .port = 0 }, "b.example"));
 }
 
@@ -1557,7 +1646,7 @@ test "model: whatever the policy and the name, a limited computer's upstream hea
                 name_buf[len] = '.';
                 len += 1;
             }
-            const qtypes = [_]u16{ type_a, type_aaaa, type_https, type_svcb, 16, type_ptr };
+            const qtypes = [_]u16{ type_a, type_aaaa, type_https, type_svcb, 16, type_ptr, 1000, 255 };
             const qtype = qtypes[rand.uintLessThan(usize, qtypes.len)];
             const is_listed = pick < hosts.len and listed[pick];
             const inside = policy.namesInside(base) or isPrivateReverse(base);
@@ -1568,6 +1657,8 @@ test "model: whatever the policy and the name, a limited computer's upstream hea
                 .{ rcode_nxdomain, false }
             else if (qtype == type_https or qtype == type_svcb)
                 .{ rcode_noerror, false }
+            else if (std.mem.eql(u8, mode, "limited") and !isStandardType(qtype))
+                .{ rcode_noerror, false }
             else
                 .{ rcode_noerror, true };
             const before = mock.count();
@@ -1577,7 +1668,11 @@ test "model: whatever the policy and the name, a limited computer's upstream hea
             try testing.expect(!a.has(type_https) and !a.has(type_svcb));
             if (want_asked) {
                 try testing.expect(std.ascii.eqlIgnoreCase(base, mock.askedFor(before % mock.names.len)));
-                if (std.mem.eql(u8, mode, "limited")) try testing.expect(is_listed);
+                if (std.mem.eql(u8, mode, "limited")) {
+                    try testing.expect(is_listed);
+                    // In one form only: what the program wrote in its name's case is not sent.
+                    try testing.expectEqualStrings(base, mock.raw[before % mock.names.len][0..base.len]);
+                }
             }
         }
     }
@@ -1608,5 +1703,143 @@ test "an upstream answer cut or garbled anywhere is refused, never read past its
             const back = try Read.of(r.bytes);
             for (back.addresses[0..back.n_addresses]) |a| try testing.expect(!egress.isDeniedIp(a));
         } else |_| {}
+    }
+}
+
+test "an answer cut for UDP pins none of the addresses it did not carry" {
+    var mock: MockUpstream = .{};
+    try mock.start();
+    defer mock.stop();
+    var p = try TestPolicy.init(
+        \\{"computer":"c1","mode":"limited","allow":["many.example.com"],"roots":"r"}
+    );
+    defer p.deinit();
+    const cache = try testing.allocator.create(ResolvedCache);
+    defer testing.allocator.destroy(cache);
+    cache.* = .{};
+    var r: Resolver = .{ .policy = p.of(), .upstream = mock.upstream(), .cache = cache };
+    var qbuf: [512]u8 = undefined;
+    var out: [message_max]u8 = undefined;
+    // No OPT record: 512 bytes over UDP, too few for forty addresses.
+    const a = try Read.of(r.answer(testQuery(31, "many.example.com", type_a, false, &qbuf), false, &out) orelse return error.TestUnexpectedResult);
+    try testing.expect(a.tc);
+    try testing.expectEqual(@as(u16, 0), a.an);
+    for (0..40) |i| try testing.expect(!cache.allows(.{ .ip = net.ipv4(93, 184, 217, @intCast(i + 1)), .port = 0 }, "many.example.com"));
+}
+
+test "every address an answer gives the computer is one Silo remembers" {
+    var mock: MockUpstream = .{};
+    try mock.start();
+    defer mock.stop();
+    var p = try TestPolicy.init(
+        \\{"computer":"c1","mode":"limited","allow":["many.example.com"],"roots":"r"}
+    );
+    defer p.deinit();
+    const cache = try testing.allocator.create(ResolvedCache);
+    defer testing.allocator.destroy(cache);
+    cache.* = .{};
+    var r: Resolver = .{ .policy = p.of(), .upstream = mock.upstream(), .cache = cache };
+    var qbuf: [512]u8 = undefined;
+    var out: [message_max]u8 = undefined;
+    const reply = r.answer(testQuery(32, "many.example.com", type_a, true, &qbuf), true, &out) orelse return error.TestUnexpectedResult;
+    const a = try Read.of(reply);
+    try testing.expect(a.an > 0);
+    // Every A record of the answer, read back from its bytes.
+    var name: [255]u8 = undefined;
+    var at = (readWireName(reply, 12, &name) orelse return error.TestUnexpectedResult).end + 4;
+    var seen: usize = 0;
+    for (0..a.an) |_| {
+        at = (readWireName(reply, at, &name) orelse return error.TestUnexpectedResult).end;
+        const len = readU16(reply, at + 8);
+        if (readU16(reply, at) == type_a) {
+            seen += 1;
+            const ip: u32 = @bitCast(reply[at + 10 ..][0..4].*);
+            try testing.expect(cache.allows(.{ .ip = ip, .port = 0 }, "many.example.com"));
+        }
+        at += 10 + len;
+    }
+    try testing.expectEqual(@as(usize, a.an), seen);
+}
+
+test "a full cache makes room with what is oldest, never with an address just given" {
+    const cache = try testing.allocator.create(ResolvedCache);
+    defer testing.allocator.destroy(cache);
+    cache.* = .{};
+    for (0..ResolvedCache.capacity) |i| {
+        cache.put(.{ .ip = net.ipv4(8, 8, @intCast(i >> 8), @intCast(i & 0xff)), .port = 0 }, "old.example", 3600);
+    }
+    const fresh: net.Address = .{ .ip = net.ipv4(9, 9, 9, 9), .port = 0 };
+    cache.put(fresh, "fresh.example", 0);
+    cache.put(.{ .ip = net.ipv4(9, 9, 9, 10), .port = 0 }, "next.example", 0);
+    try testing.expect(cache.allows(fresh, "fresh.example"));
+    try testing.expect(cache.allows(.{ .ip = net.ipv4(9, 9, 9, 10), .port = 0 }, "next.example"));
+    // The two oldest made room.
+    try testing.expect(!cache.allows(.{ .ip = net.ipv4(8, 8, 0, 0), .port = 0 }, "old.example"));
+}
+
+test "the boundary's own lookups pin nothing a computer may connect to" {
+    var mock: MockUpstream = .{};
+    try mock.start();
+    defer mock.stop();
+    const cache = try testing.allocator.create(ResolvedCache);
+    defer testing.allocator.destroy(cache);
+    cache.* = .{};
+    switch (resolveHost(mock.upstream(), "api.example.com", 443)) {
+        .found => {},
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expect(!cache.allows(.{ .ip = net.ipv4(93, 184, 216, 34), .port = 0 }, "api.example.com"));
+}
+
+test "slow TCP clients neither starve lookups over UDP nor hold the resolver when it stops" {
+    var mock: MockUpstream = .{};
+    try mock.start();
+    defer mock.stop();
+    var p = try TestPolicy.init(
+        \\{"computer":"c1","mode":"open","roots":"r"}
+    );
+    defer p.deinit();
+    const cache = try testing.allocator.create(ResolvedCache);
+    defer testing.allocator.destroy(cache);
+    cache.* = .{};
+    var r: Resolver = .{ .policy = p.of(), .upstream = mock.upstream(), .cache = cache };
+    var server: Server = .{ .resolver = &r };
+    try server.start();
+    var stopped = false;
+    defer if (!stopped) server.stop();
+    // Many TCP clients that send one byte of a length and nothing more.
+    var slow: [72]net.Fd = undefined;
+    var opened: usize = 0;
+    defer for (slow[0..opened]) |fd| net.close(fd);
+    for (&slow) |*fd| {
+        fd.* = try net.connectTcpWith(server.address(), 1000, .{ .test_unchecked = true });
+        opened += 1;
+        var st: net.Stream = .{ .fd = fd.* };
+        try st.writeAll("\x00", 1000);
+    }
+    var ts: c.timespec = .{ .sec = 0, .nsec = 300_000_000 };
+    _ = c.nanosleep(&ts, null);
+    // A lookup over UDP is answered at once.
+    var qbuf: [512]u8 = undefined;
+    var out: [message_max]u8 = undefined;
+    const fd = try net.udpSocket(server.address(), .{ .test_unchecked = true });
+    defer net.close(fd);
+    try net.sendTo(fd, testQuery(41, "example.com", type_a, false, &qbuf), server.address());
+    const got = try net.recvFrom(fd, &out, 1500);
+    try testing.expectEqual(@as(u16, 41), readU16(&out, 0));
+    _ = got;
+    // Stopping does not wait for the slow clients' time to run out.
+    const t0 = net.monotonicMs();
+    server.stop();
+    stopped = true;
+    try testing.expect(net.monotonicMs() - t0 < 2000);
+}
+
+test "the boundary's own lookup with no resolver to answer is told apart from a name with no address" {
+    // A port on loopback nothing listens on.
+    const up: Upstream = .{ .address = net.Address.loopback(1), .dial = .{ .test_unchecked = true }, .timeout_ms = 200, .tries = 1 };
+    switch (resolveHost(up, "api.example.com", 443)) {
+        .no_answer => {},
+        else => return error.TestUnexpectedResult,
     }
 }

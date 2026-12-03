@@ -185,6 +185,7 @@ pub fn isPublic6(a: [16]u8) bool {
     const nets = [_]struct { u128, u7 }{
         .{ 0x0064ff9b_0001_0000_0000_0000_0000_0000, 48 }, // NAT64 for local use
         .{ 0x0100_0000_0000_0000_0000_0000_0000_0000, 64 }, // discard
+        .{ 0x0100_0000_0000_0001_0000_0000_0000_0000, 64 }, // dummy prefix (RFC 9780)
         .{ 0x2001_0000_0000_0000_0000_0000_0000_0000, 23 }, // IETF protocol assignments, Teredo
         .{ 0x2001_0db8_0000_0000_0000_0000_0000_0000, 32 }, // documentation
         .{ 0x3fff_0000_0000_0000_0000_0000_0000_0000, 20 }, // documentation
@@ -220,6 +221,9 @@ test "addresses a name may not open" {
     for ([_][]const u8{ "2606:4700::1111", "::ffff:1.1.1.1", "2a00:1450::1" }) |text| {
         try t.expect(isPublic6(v6.of(text)));
     }
+    // The dummy prefix of RFC 9780, never routed.
+    try t.expect(!isPublic6(v6.of("100:0:0:1::1")));
+    try t.expect(!isPublic6(v6.of("100:0:0:1:ffff:ffff:ffff:ffff")));
     // NAT64 and 6to4 are refused whatever address they carry.
     for ([_][]const u8{ "64:ff9b::101:101", "2002:0101:0101::1" }) |text| {
         try t.expect(!isPublic6(v6.of(text)));
@@ -274,8 +278,11 @@ pub fn accept(listener: Fd) ?Fd {
 pub const DialError = Error || error{
     /// The address is one no connection reaches (`egress.isDeniedIp`).
     Denied,
-    /// The default route leaves by a tunnel, or there is none: nothing is sent.
-    NoEgress,
+    /// The default route leaves by a tunnel: nothing is sent.
+    TunnelDefault,
+    /// There is no default route, its interface could not be read, or the socket could not be
+    /// bound to it: nothing is sent.
+    NoRoute,
 };
 
 /// How a connection is opened.
@@ -301,7 +308,10 @@ pub fn connectTcpWith(address: Address, timeout_ms: i32, dial: Dial) DialError!F
     const fd = c.socket(sa.family, c.SOCK.STREAM, 0);
     if (fd < 0) return error.Closed;
     errdefer close(fd);
-    if (dial.checked()) egress.bindToDefault(fd, address.ip6 != null) catch return error.NoEgress;
+    if (dial.checked()) egress.bindToDefault(fd, address.ip6 != null) catch |err| return switch (err) {
+        error.TunnelDefault => error.TunnelDefault,
+        error.NoRoute, error.BindFailed => error.NoRoute,
+    };
     prepare(fd);
     const rc = c.connect(fd, @ptrCast(&sa.storage), sa.len);
     if (rc != 0) {
@@ -324,7 +334,10 @@ pub fn udpSocket(address: Address, dial: Dial) DialError!Fd {
     const fd = c.socket(sa.family, c.SOCK.DGRAM, 0);
     if (fd < 0) return error.Closed;
     errdefer close(fd);
-    if (dial.checked()) egress.bindToDefault(fd, address.ip6 != null) catch return error.NoEgress;
+    if (dial.checked()) egress.bindToDefault(fd, address.ip6 != null) catch |err| return switch (err) {
+        error.TunnelDefault => error.TunnelDefault,
+        error.NoRoute, error.BindFailed => error.NoRoute,
+    };
     setNonBlocking(fd);
     return fd;
 }
@@ -385,41 +398,78 @@ pub const unix_path_max = @sizeOf(@FieldType(c.sockaddr.un, "path")) - 1;
 
 pub const UnixListenError = error{ PathTooLong, InUse, NotASocket, ListenFailed };
 
-/// Listens on a Unix socket at `path`, which only this user may connect to (0600). A socket left
-/// there by a server that is gone is taken over; one that still answers, or anything that is no
-/// socket, is left alone and refused.
-pub fn listenUnix(path: []const u8) UnixListenError!Fd {
-    if (path.len == 0 or path.len > unix_path_max) return error.PathTooLong;
-    if (std.mem.findScalar(u8, path, 0) != null) return error.PathTooLong;
+/// A Unix socket listening at a path, and which file at that path it is.
+pub const UnixListener = struct {
+    fd: Fd,
+    dev: c.dev_t,
+    ino: c.ino_t,
+
+    /// Closes the socket, and removes its path if the file there is still this socket: one a
+    /// newer server put in its place stays.
+    pub fn close(l: UnixListener, path: []const u8) void {
+        net_close(l.fd);
+        var z: [unix_path_max + 1]u8 = undefined;
+        if (path.len > unix_path_max) return;
+        @memcpy(z[0..path.len], path);
+        z[path.len] = 0;
+        const pz: [*:0]const u8 = @ptrCast(&z);
+        var st: c.Stat = undefined;
+        if (c.stat(pz, &st) != 0) return;
+        if (st.dev != l.dev or st.ino != l.ino) return;
+        _ = c.unlink(pz);
+    }
+};
+
+const net_close = close;
+
+fn unixAddress(path: []const u8) c.sockaddr.un {
     var sa = std.mem.zeroes(c.sockaddr.un);
     sa.family = c.AF.UNIX;
     if (@hasField(c.sockaddr.un, "len")) sa.len = @sizeOf(c.sockaddr.un);
     @memcpy(sa.path[0..path.len], path);
+    return sa;
+}
+
+/// Listens on a Unix socket at `path`, which only this user may connect to (0600). A socket left
+/// there by a server that is gone is replaced; one that still answers, or anything that is no
+/// socket, is left alone and refused.
+///
+/// The socket is bound at a path of its own beside `path`, made 0600 and listening there, and
+/// only then renamed to `path`: it is never at `path` with wider rights or not yet listening, so
+/// no other starter takes it for one left by a server that is gone.
+pub fn listenUnix(path: []const u8) UnixListenError!UnixListener {
+    if (path.len == 0 or path.len > unix_path_max) return error.PathTooLong;
+    if (std.mem.findScalar(u8, path, 0) != null) return error.PathTooLong;
+    var sa = unixAddress(path);
     const path_z: [*:0]const u8 = @ptrCast(&sa.path);
-    try removeStale(&sa, path_z);
+    try checkFree(&sa, path_z);
+
+    const dir_end = if (std.mem.findScalarLast(u8, path, '/')) |i| i + 1 else 0;
+    var rnd: [4]u8 = undefined;
+    entropy(&rnd);
+    var temp_buf: [unix_path_max + 1]u8 = undefined;
+    const temp = std.fmt.bufPrint(&temp_buf, "{s}.silo-{x:0>8}", .{ path[0..dir_end], std.mem.readInt(u32, &rnd, .little) }) catch return error.PathTooLong;
+    if (temp.len > unix_path_max) return error.PathTooLong;
+    var temp_sa = unixAddress(temp);
+    const temp_z: [*:0]const u8 = @ptrCast(&temp_sa.path);
+
     const fd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
     if (fd < 0) return error.ListenFailed;
     errdefer close(fd);
-    if (c.bind(fd, @ptrCast(&sa), @sizeOf(c.sockaddr.un)) != 0) {
-        return switch (c.errno(-1)) {
-            .ADDRINUSE => error.InUse,
-            else => error.ListenFailed,
-        };
-    }
-    // Before `listen`: until then no connection is taken, so none comes in with wider rights.
-    if (c.chmod(path_z, 0o600) != 0) {
-        _ = c.unlink(path_z);
-        return error.ListenFailed;
-    }
-    if (c.listen(fd, 512) != 0) {
-        _ = c.unlink(path_z);
-        return error.ListenFailed;
-    }
-    return fd;
+    if (c.bind(fd, @ptrCast(&temp_sa), @sizeOf(c.sockaddr.un)) != 0) return error.ListenFailed;
+    errdefer _ = c.unlink(temp_z);
+    if (c.chmod(temp_z, 0o600) != 0) return error.ListenFailed;
+    if (c.listen(fd, 512) != 0) return error.ListenFailed;
+    var st: c.Stat = undefined;
+    if (c.stat(temp_z, &st) != 0) return error.ListenFailed;
+    // Looked at again just before: a server that started meanwhile keeps its path.
+    try checkFree(&sa, path_z);
+    if (c.rename(temp_z, path_z) != 0) return error.ListenFailed;
+    return .{ .fd = fd, .dev = st.dev, .ino = st.ino };
 }
 
-/// Removes a Unix socket at `sa`'s path that no server answers on any more.
-fn removeStale(sa: *const c.sockaddr.un, path_z: [*:0]const u8) UnixListenError!void {
+/// Whether `sa`'s path may take a new socket: nothing is there, or a socket no server answers on.
+fn checkFree(sa: *const c.sockaddr.un, path_z: [*:0]const u8) UnixListenError!void {
     const probe = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
     if (probe < 0) return error.ListenFailed;
     defer close(probe);
@@ -443,7 +493,71 @@ fn removeStale(sa: *const c.sockaddr.un, path_z: [*:0]const u8) UnixListenError!
         else => |e| builtin.os.tag.isDarwin() and @as(c_int, @intCast(@backingInt(e))) == 102,
     };
     if (!is_socket) return error.NotASocket;
-    if (c.unlink(path_z) != 0) return error.ListenFailed;
+}
+
+/// The connections a server serves at once, each on its own thread, at most `max`. Each holds a
+/// copy of its socket (`dup`), so that `cancel` can shut every one down even after the thread
+/// closed its own descriptor, and never a socket that took the same number since.
+pub fn Workers(comptime max: usize) type {
+    return struct {
+        const Self = @This();
+        mutex: c.pthread_mutex_t = .{},
+        slots: [max]Fd = @splat(-1),
+        count: usize = 0,
+        cancelled: bool = false,
+
+        /// A slot for the connection `fd`; null when `limit` are served already, or the server
+        /// stops: the caller closes `fd` at once.
+        pub fn take(w: *Self, fd: Fd, limit: usize) ?usize {
+            _ = c.pthread_mutex_lock(&w.mutex);
+            defer _ = c.pthread_mutex_unlock(&w.mutex);
+            if (w.cancelled or w.count >= @min(limit, max)) return null;
+            const copy = c.dup(fd);
+            if (copy < 0) return null;
+            for (&w.slots, 0..) |*slot, i| {
+                if (slot.* >= 0) continue;
+                slot.* = copy;
+                w.count += 1;
+                return i;
+            }
+            net_close(copy);
+            return null;
+        }
+
+        /// The connection in `slot` has ended.
+        pub fn release(w: *Self, slot: usize) void {
+            _ = c.pthread_mutex_lock(&w.mutex);
+            defer _ = c.pthread_mutex_unlock(&w.mutex);
+            net_close(w.slots[slot]);
+            w.slots[slot] = -1;
+            w.count -= 1;
+        }
+
+        /// Takes no more connections, and shuts down every one served: each thread's next read
+        /// or write fails, and it ends.
+        pub fn cancel(w: *Self) void {
+            _ = c.pthread_mutex_lock(&w.mutex);
+            defer _ = c.pthread_mutex_unlock(&w.mutex);
+            w.cancelled = true;
+            for (w.slots) |fd| {
+                if (fd >= 0) _ = c.shutdown(fd, c.SHUT.RDWR);
+            }
+        }
+
+        pub fn active(w: *Self) usize {
+            _ = c.pthread_mutex_lock(&w.mutex);
+            defer _ = c.pthread_mutex_unlock(&w.mutex);
+            return w.count;
+        }
+
+        /// Waits until every connection has ended.
+        pub fn wait(w: *Self) void {
+            while (w.active() > 0) {
+                var ts: c.timespec = .{ .sec = 0, .nsec = 2_000_000 };
+                _ = c.nanosleep(&ts, null);
+            }
+        }
+    };
 }
 
 /// What a name resolved to (`dns.resolveHost`).
@@ -454,6 +568,8 @@ pub const Resolved = union(enum) {
     not_found,
     /// Every address of the answer is one no connection reaches: the name points inside.
     refused,
+    /// The resolver could not be reached, or did not answer.
+    no_answer,
 };
 
 /// Waits until `fd` can be read, or written.
@@ -613,6 +729,12 @@ pub fn nowMs() i64 {
     var ts: c.timespec = undefined;
     _ = c.clock_gettime(c.CLOCK.REALTIME, &ts);
     return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+}
+
+/// Milliseconds on the monotonic clock: for elapsed time and deadlines, which a change of the
+/// wall clock must not move.
+pub fn monotonicMs() i64 {
+    return @intCast(monotonicNs() / 1_000_000);
 }
 
 pub fn monotonicNs() u64 {

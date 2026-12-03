@@ -115,8 +115,12 @@ pub const Lookup = enum {
     refuse,
     /// Answered "no such name" by Silo, and asked of no other server.
     not_found,
-    /// Asked of Silo's upstream resolver.
+    /// An open computer's: asked of Silo's upstream resolver as it came.
     forward,
+    /// A limited computer's host on its lists: asked of Silo's upstream resolver in one form only,
+    /// its name lowercase and its type a standard one, so that nothing else a program chooses
+    /// leaves the Mac in it.
+    listed,
 };
 
 /// What `p` does with a lookup of `name`, lowercase and without its last dot. A limited computer
@@ -125,7 +129,7 @@ pub fn lookupBy(p: *const Config, name: []const u8) Lookup {
     return switch (p.mode) {
         .closed => .refuse,
         .open => .forward,
-        .limited => if (Config.inList(p.allow, name) or p.isRead(name)) .forward else .not_found,
+        .limited => if (Config.inList(p.allow, name) or p.isRead(name)) .listed else .not_found,
     };
 }
 

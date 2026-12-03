@@ -572,67 +572,75 @@ pub fn serve(shared: *Shared, fd: net.Fd, way: Way) void {
 
 /// The network stack's handoffs, on a Unix socket only this user may open: each connection
 /// starts with the PROXY protocol header that says the address the computer asked for, and is
-/// served on its own thread (`serve(.handoff)`).
+/// served on its own thread (`serve(.handoff)`), at most `max_workers` at once. `stop` shuts
+/// down every connection still served, and returns once each has ended.
 pub const HandoffListener = struct {
     shared: *Shared,
-    fd: net.Fd,
+    listener: net.UnixListener,
     stopping: std.atomic.Value(bool) = .init(false),
-    serving: std.atomic.Value(u32) = .init(0),
+    workers: net.Workers(max_workers) = .{},
+    limit: usize = max_workers,
     thread: ?std.Thread = null,
-    path_buf: [net.unix_path_max + 1]u8 = undefined,
+    path_buf: [net.unix_path_max]u8 = undefined,
     path_len: usize = 0,
 
-    const poll_ms = 200;
+    pub const max_workers = 1024;
+    const poll_ms = 100;
+
+    pub const Options = struct {
+        /// Connections served at once; past it one is closed as soon as it is taken.
+        max_workers: usize = max_workers,
+    };
 
     /// Listens at `path`, and serves every connection there until `stop`.
-    pub fn start(l: *HandoffListener, shared: *Shared, path: []const u8) !void {
-        const fd = try net.listenUnix(path);
-        l.* = .{ .shared = shared, .fd = fd };
+    pub fn start(l: *HandoffListener, shared: *Shared, path: []const u8, options: Options) !void {
+        const listener = try net.listenUnix(path);
+        l.* = .{ .shared = shared, .listener = listener, .limit = options.max_workers };
         @memcpy(l.path_buf[0..path.len], path);
-        l.path_buf[path.len] = 0;
         l.path_len = path.len;
         l.thread = std.Thread.spawn(.{}, loop, .{l}) catch |err| {
-            l.closeAndUnlink();
+            l.listener.close(l.socketPath());
             return err;
         };
     }
 
-    /// Stops taking connections, waits for those under way to end, and removes the socket.
+    fn socketPath(l: *const HandoffListener) []const u8 {
+        return l.path_buf[0..l.path_len];
+    }
+
+    /// Stops taking connections, cuts those under way, waits for them to end, and removes the
+    /// socket if it is still this one.
     pub fn stop(l: *HandoffListener) void {
         l.stopping.store(true, .release);
         if (l.thread) |t| t.join();
         l.thread = null;
-        while (l.serving.load(.acquire) > 0) {
-            var ts: c.timespec = .{ .sec = 0, .nsec = 5_000_000 };
-            _ = c.nanosleep(&ts, null);
-        }
-        l.closeAndUnlink();
-    }
-
-    fn closeAndUnlink(l: *HandoffListener) void {
-        net.close(l.fd);
-        _ = c.unlink(@ptrCast(&l.path_buf));
+        l.workers.cancel();
+        l.workers.wait();
+        l.listener.close(l.socketPath());
     }
 
     fn loop(l: *HandoffListener) void {
         while (!l.stopping.load(.acquire)) {
-            net.wait(l.fd, true, poll_ms) catch |err| switch (err) {
+            net.wait(l.listener.fd, true, poll_ms) catch |err| switch (err) {
                 error.TimedOut => continue,
                 error.Closed => return,
             };
-            const fd = net.accept(l.fd) orelse continue;
-            _ = l.serving.fetchAdd(1, .acq_rel);
-            const t = std.Thread.spawn(.{}, serveOne, .{ l, fd }) catch {
+            const fd = net.accept(l.listener.fd) orelse continue;
+            const slot = l.workers.take(fd, l.limit) orelse {
                 net.close(fd);
-                _ = l.serving.fetchSub(1, .acq_rel);
+                continue;
+            };
+            const t = std.Thread.spawn(.{}, serveOne, .{ l, fd, slot }) catch {
+                net.close(fd);
+                l.workers.release(slot);
                 continue;
             };
             t.detach();
         }
     }
 
-    fn serveOne(l: *HandoffListener, fd: net.Fd) void {
-        defer _ = l.serving.fetchSub(1, .acq_rel);
+    fn serveOne(l: *HandoffListener, fd: net.Fd, slot: usize) void {
+        defer l.workers.release(slot);
         serve(l.shared, fd, .handoff);
     }
 };
@@ -827,7 +835,8 @@ const Connection = struct {
         const up_fd = net.connectTcpWith(address, connect_ms, self.shared.dial) catch |err| {
             switch (err) {
                 error.Denied => self.refuse("destination-is-a-private-address", clienthello.alert_access_denied, &hello),
-                error.NoEgress => self.refuse("default-route-is-a-tunnel", clienthello.alert_internal_error, &hello),
+                error.TunnelDefault => self.refuse("default-route-is-a-tunnel", clienthello.alert_internal_error, &hello),
+                error.NoRoute => self.refuse("no-default-route", clienthello.alert_internal_error, &hello),
                 error.Closed, error.TimedOut => self.refuse("host-out-of-reach", clienthello.alert_internal_error, &hello),
             }
             return;
@@ -851,7 +860,7 @@ const Connection = struct {
     /// Looks the host up with Silo's resolver; refuses the connection and returns null when it
     /// has no address a connection may reach.
     fn lookUp(self: *Connection, host: []const u8, hello: *const clienthello.Hello) ?net.Address {
-        return switch (dns.resolveHost(self.shared.upstream, &self.shared.resolved, host, self.port)) {
+        return switch (dns.resolveHost(self.shared.upstream, host, self.port)) {
             .found => |a| a,
             .refused => {
                 self.refuse("name-is-a-private-address", clienthello.alert_access_denied, hello);
@@ -859,6 +868,10 @@ const Connection = struct {
             },
             .not_found => {
                 self.refuse("name-not-found", clienthello.alert_unrecognized_name, hello);
+                return null;
+            },
+            .no_answer => {
+                self.refuse("host-out-of-reach", clienthello.alert_internal_error, hello);
                 return null;
             },
         };
@@ -2778,6 +2791,8 @@ const MockHost = struct {
     port: u16 = 0,
     stopping: std.atomic.Value(bool) = .init(false),
     served: std.atomic.Value(u32) = .init(0),
+    /// After its answer, it sends more for as long as the connection lasts.
+    stream: bool = false,
     /// What the last connection sent, up to the end of its request.
     got: [8192]u8 = undefined,
     got_len: usize = 0,
@@ -2810,6 +2825,12 @@ const MockHost = struct {
             s.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 2000) catch |err| switch (err) {
                 error.Closed, error.TimedOut => {},
             };
+            // A reply that never ends, until the other side is gone.
+            while (m.stream and !m.stopping.load(.acquire)) {
+                s.writeAll("more", 2000) catch break;
+                var ts: c.timespec = .{ .sec = 0, .nsec = 20_000_000 };
+                _ = c.nanosleep(&ts, null);
+            }
             _ = m.served.fetchAdd(1, .acq_rel);
             s.end(false);
         }
@@ -2880,7 +2901,7 @@ test "a connection handed over on the Unix socket reaches the host the computer 
     var path_buf: [128]u8 = undefined;
     const path = try testSocketPath(&path_buf, "handoff");
     var l: HandoffListener = undefined;
-    try l.start(h.shared, path);
+    try l.start(h.shared, path, .{});
     defer l.stop();
 
     // Only this user may connect.
@@ -2921,7 +2942,7 @@ test "a limited computer's handoff reaches only an address Silo resolved for the
     var path_buf: [128]u8 = undefined;
     const path = try testSocketPath(&path_buf, "limited");
     var l: HandoffListener = undefined;
-    try l.start(h.shared, path);
+    try l.start(h.shared, path, .{});
     defer l.stop();
     const dst = net.Address.loopback(host.port);
     var buf: [4096]u8 = undefined;
@@ -2953,21 +2974,146 @@ test "the Unix socket's path is bounded, a live socket and a file are left alone
     path_z[path.len] = 0;
     const pz: [*:0]const u8 = @ptrCast(&path_z);
     defer _ = c.unlink(pz);
+    var st: c.Stat = undefined;
     // A live socket: refused.
     const first = try net.listenUnix(path);
     try testing.expectError(error.InUse, net.listenUnix(path));
     // Closed, its file left behind: taken over.
-    net.close(first);
+    net.close(first.fd);
     const second = try net.listenUnix(path);
-    net.close(second);
-    _ = c.unlink(pz);
+    second.close(path);
+    try testing.expect(c.stat(pz, &st) != 0);
     // A file that is no socket: left as it is.
     const f = c.open(pz, .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, @as(c.mode_t, 0o644));
     try testing.expect(f >= 0);
     _ = c.write(f, "keep", 4);
     net.close(f);
     try testing.expectError(error.NotASocket, net.listenUnix(path));
-    var st: c.Stat = undefined;
     try testing.expectEqual(@as(c_int, 0), c.stat(pz, &st));
     try testing.expectEqual(@as(i64, 4), @as(i64, @intCast(st.size)));
+}
+
+test "stopping the listener removes its own socket only, never one put in its place" {
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"open","roots":"r"}
+    , null);
+    defer h.destroy();
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "replaced");
+    var path_z: [129]u8 = undefined;
+    @memcpy(path_z[0..path.len], path);
+    path_z[path.len] = 0;
+    const pz: [*:0]const u8 = @ptrCast(&path_z);
+    defer _ = c.unlink(pz);
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    // Another server's file now stands at the path.
+    try testing.expectEqual(@as(c_int, 0), c.unlink(pz));
+    const f = c.open(pz, .{ .ACCMODE = .WRONLY, .CREAT = true, .CLOEXEC = true }, @as(c.mode_t, 0o644));
+    try testing.expect(f >= 0);
+    net.close(f);
+    l.stop();
+    var st: c.Stat = undefined;
+    try testing.expectEqual(@as(c_int, 0), c.stat(pz, &st));
+    // And a listener stopped while its own socket is still there removes it.
+    try testing.expectEqual(@as(c_int, 0), c.unlink(pz));
+    var l2: HandoffListener = undefined;
+    try l2.start(h.shared, path, .{});
+    l2.stop();
+    try testing.expect(c.stat(pz, &st) != 0);
+}
+
+/// The PROXY v2 header of a handoff to `dst`.
+fn proxyHeader(dst: net.Address) [28]u8 {
+    var head: [28]u8 = undefined;
+    @memcpy(head[0..12], "\r\n\r\n\x00\r\nQUIT\n");
+    head[12] = 0x21;
+    head[13] = 0x11;
+    std.mem.writeInt(u16, head[14..16], 12, .big);
+    head[16..20].* = .{ 10, 0, 2, 15 };
+    head[20..24].* = @bitCast(dst.ip);
+    std.mem.writeInt(u16, head[24..26], 50000, .big);
+    std.mem.writeInt(u16, head[26..28], dst.port, .big);
+    return head;
+}
+
+test "stopping the listener cuts a connection that is still relaying, and returns at once" {
+    var host: MockHost = .{ .stream = true };
+    try host.start();
+    defer host.stop();
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"open","roots":"r"}
+    , null);
+    defer h.destroy();
+    h.shared.dial = .{ .test_unchecked = true };
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "cut");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{});
+    var stopped = false;
+    defer if (!stopped) l.stop();
+
+    const fd = try connectUnix(path);
+    defer net.close(fd);
+    const p: Peer = .{ .fd = fd };
+    try p.write(&proxyHeader(net.Address.loopback(host.port)));
+    var hello: std.ArrayList(u8) = .empty;
+    defer hello.deinit(testing.allocator);
+    try clienthello.build(testing.allocator, &hello, .{ .server_name = "example.com" });
+    try p.write(hello.items);
+    try p.write("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+    // The reply streams through the boundary.
+    var buf: [4096]u8 = undefined;
+    var got: usize = 0;
+    while (std.mem.find(u8, buf[0..got], "moremore") == null) {
+        const k = try p.readSome(buf[got..]);
+        try testing.expect(k > 0);
+        got = @min(got + k, buf.len - 64);
+    }
+    try testing.expectEqual(@as(usize, 1), l.workers.active());
+    const t0 = net.monotonicMs();
+    l.stop();
+    stopped = true;
+    try testing.expect(net.monotonicMs() - t0 < 2000);
+    try testing.expectEqual(@as(usize, 0), l.workers.active());
+    // The program's side has ended.
+    while (true) {
+        const k = try p.readSome(&buf);
+        if (k == 0) break;
+    }
+}
+
+test "past the listener's limit a connection is closed at once, and those served are cut on stop" {
+    const h = try Harness.create(
+        \\{"computer":"c1","epoch":1,"mode":"open","roots":"r"}
+    , null);
+    defer h.destroy();
+    var path_buf: [128]u8 = undefined;
+    const path = try testSocketPath(&path_buf, "cap");
+    var l: HandoffListener = undefined;
+    try l.start(h.shared, path, .{ .max_workers = 1 });
+    var stopped = false;
+    defer if (!stopped) l.stop();
+    // The first says nothing: it holds the one worker, waiting for its header.
+    const first = try connectUnix(path);
+    defer net.close(first);
+    const deadline = net.monotonicMs() + 2000;
+    while (l.workers.active() < 1 and net.monotonicMs() < deadline) {
+        var ts: c.timespec = .{ .sec = 0, .nsec = 2_000_000 };
+        _ = c.nanosleep(&ts, null);
+    }
+    try testing.expectEqual(@as(usize, 1), l.workers.active());
+    // The second is closed without a word, long before the first's header could time out.
+    const second = try connectUnix(path);
+    defer net.close(second);
+    var buf: [64]u8 = undefined;
+    const t0 = net.monotonicMs();
+    try testing.expectEqual(@as(usize, 0), try (Peer{ .fd = second }).readSome(&buf));
+    try testing.expect(net.monotonicMs() - t0 < 2000);
+    // Stopping cuts the first, waiting for its header, at once.
+    const t1 = net.monotonicMs();
+    l.stop();
+    stopped = true;
+    try testing.expect(net.monotonicMs() - t1 < 2000);
+    try testing.expectEqual(@as(usize, 0), l.workers.active());
 }

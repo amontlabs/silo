@@ -157,9 +157,9 @@ pub fn routeInterface(dst: net.Address) Error!Interface {
     // sequence number and process.
     const pid = c.getpid();
     var buf: [2048]u8 align(@alignOf(RtMsghdr)) = undefined;
-    const deadline = net.nowMs() + route_answer_ms;
+    const deadline = net.monotonicMs() + route_answer_ms;
     while (true) {
-        const left = deadline - net.nowMs();
+        const left = deadline - net.monotonicMs();
         if (left <= 0) return error.NoRoute;
         net.wait(fd, true, @intCast(left)) catch return error.NoRoute;
         const n = c.read(fd, &buf, buf.len);
@@ -234,7 +234,8 @@ pub fn bindToDefault(fd: net.Fd, v6: bool) Error!void {
 /// Whether the boundary refuses to connect to `a`, whoever named it: an address no name may open
 /// (`net.isPublic`: private, shared, loopback, link-local and cloud metadata, NAT64, 6to4,
 /// `198.18.0.0/15`, `192.0.0.0/24`, multicast, unspecified, broadcast, an IPv4-mapped one by
-/// the IPv4 address it carries), or one of this Mac's own addresses.
+/// the IPv4 address it carries), one of this Mac's own addresses, or one on a network it is
+/// attached to (`host-networks`).
 pub fn isDeniedIp(a: net.Address) bool {
     if (!net.isPublic(a)) return true;
     return host_addrs.contains(a);
@@ -242,61 +243,109 @@ pub fn isDeniedIp(a: net.Address) bool {
 
 /// How stale this Mac's own addresses may be: they change when it joins a network.
 const host_addrs_ttl_ms = 1000;
-const host_addrs_max = 128;
+const host_addrs_max = 256;
 
+/// An address of this Mac and the network it is attached to, in 16 bytes (an IPv4 one
+/// IPv4-mapped, its length counted from the mapped prefix: an IPv4 /24 is 120).
+pub const HostPrefix = struct {
+    addr: [16]u8,
+    bits: u8,
+
+    fn contains(p: HostPrefix, want: [16]u8) bool {
+        const full = p.bits / 8;
+        if (!std.mem.eql(u8, p.addr[0..full], want[0..full])) return false;
+        const rest: u3 = @intCast(p.bits % 8);
+        if (rest == 0) return true;
+        const mask: u8 = @as(u8, 0xff) << @intCast(8 - @as(u4, rest));
+        return p.addr[full] & mask == want[full] & mask;
+    }
+};
+
+/// Reads this Mac's addresses into `out`; null when they could not be read, or not all of them.
+pub const HostReader = *const fn (out: []HostPrefix) ?usize;
+
+/// This Mac's addresses and the networks it is attached to, read again once a second. While
+/// they are not known, every address may be one of them, and is refused: before the first read,
+/// and whenever a read fails or finds more than it can hold.
 const HostAddrs = struct {
     mutex: c.pthread_mutex_t = .{},
-    /// Each address as 16 bytes, an IPv4 one IPv4-mapped.
-    addrs: [host_addrs_max][16]u8 = undefined,
+    prefixes: [host_addrs_max]HostPrefix = undefined,
     len: usize = 0,
-    /// When they were last read; 0 until a read succeeded.
+    valid: bool = false,
+    /// When they were last read, on the monotonic clock.
     read_at: i64 = 0,
+    reader: HostReader = readInterfaces,
 
     fn contains(h: *HostAddrs, a: net.Address) bool {
         const want = as16(a);
         _ = c.pthread_mutex_lock(&h.mutex);
         defer _ = c.pthread_mutex_unlock(&h.mutex);
-        const now = net.nowMs();
-        if (h.read_at == 0 or now - h.read_at >= host_addrs_ttl_ms) {
-            // A failed read keeps the last addresses; with none ever read, every address may be
-            // one of this Mac's, and is refused.
-            if (!h.read()) return h.read_at == 0 or h.has(want);
-            h.read_at = now;
+        const now = net.monotonicMs();
+        if (!h.valid or now - h.read_at >= host_addrs_ttl_ms) {
+            var got: [host_addrs_max]HostPrefix = undefined;
+            if (h.reader(&got)) |n| {
+                @memcpy(h.prefixes[0..n], got[0..n]);
+                h.len = n;
+                h.valid = true;
+                h.read_at = now;
+            } else {
+                h.valid = false;
+            }
         }
-        return h.has(want);
-    }
-
-    fn has(h: *const HostAddrs, want: [16]u8) bool {
-        for (h.addrs[0..h.len]) |x| {
-            if (std.mem.eql(u8, &x, &want)) return true;
+        if (!h.valid) return true;
+        for (h.prefixes[0..h.len]) |p| {
+            if (p.contains(want)) return true;
         }
         return false;
     }
-
-    fn read(h: *HostAddrs) bool {
-        var list: ?*ifaddrs = null;
-        if (getifaddrs(&list) != 0) return false;
-        defer freeifaddrs(list);
-        var got: [host_addrs_max][16]u8 = undefined;
-        var n: usize = 0;
-        var it = list;
-        while (it) |ifa| : (it = ifa.next) {
-            const sa = ifa.addr orelse continue;
-            const a: net.Address = switch (sa.family) {
-                c.AF.INET => .{ .ip = @as(*const c.sockaddr.in, @ptrCast(@alignCast(sa))).addr, .port = 0 },
-                c.AF.INET6 => .{ .ip6 = @as(*const c.sockaddr.in6, @ptrCast(@alignCast(sa))).addr, .port = 0 },
-                else => continue,
-            };
-            // More addresses than room: the ones past it are not known, so none are trusted.
-            if (n == host_addrs_max) return false;
-            got[n] = as16(a);
-            n += 1;
-        }
-        @memcpy(h.addrs[0..n], got[0..n]);
-        h.len = n;
-        return true;
-    }
 };
+
+/// How many leading bits of `mask` are set.
+fn leadingOnes(mask: []const u8) u8 {
+    var n: u8 = 0;
+    for (mask) |b| {
+        if (b == 0xff) {
+            n += 8;
+            continue;
+        }
+        n += @clz(~b);
+        break;
+    }
+    return n;
+}
+
+/// Each address of each interface, with the network its netmask names. A loopback or point to
+/// point interface, or one with no netmask, gives its address alone.
+fn readInterfaces(out: []HostPrefix) ?usize {
+    var list: ?*ifaddrs = null;
+    if (getifaddrs(&list) != 0) return null;
+    defer freeifaddrs(list);
+    var n: usize = 0;
+    var it = list;
+    while (it) |ifa| : (it = ifa.next) {
+        const sa = ifa.addr orelse continue;
+        const alone = ifa.flags & (0x8 | iff_pointopoint) != 0; // IFF_LOOPBACK, IFF_POINTOPOINT
+        var p: HostPrefix = undefined;
+        switch (sa.family) {
+            c.AF.INET => {
+                p.addr = as16(.{ .ip = @as(*const c.sockaddr.in, @ptrCast(@alignCast(sa))).addr, .port = 0 });
+                const ones: u8 = if (ifa.netmask) |m| leadingOnes(std.mem.asBytes(&@as(*const c.sockaddr.in, @ptrCast(@alignCast(m))).addr)) else 0;
+                p.bits = if (alone or ones == 0) 128 else 96 + @as(u8, @min(ones, 32));
+            },
+            c.AF.INET6 => {
+                p.addr = @as(*const c.sockaddr.in6, @ptrCast(@alignCast(sa))).addr;
+                const ones: u8 = if (ifa.netmask) |m| leadingOnes(&@as(*const c.sockaddr.in6, @ptrCast(@alignCast(m))).addr) else 0;
+                p.bits = if (alone or ones == 0) 128 else @as(u8, @min(ones, 128));
+            },
+            else => continue,
+        }
+        // More addresses than room: the ones past it are not known, so none are trusted.
+        if (n == out.len) return null;
+        out[n] = p;
+        n += 1;
+    }
+    return n;
+}
 
 var host_addrs: HostAddrs = .{};
 
@@ -407,18 +456,114 @@ test "this Mac's own addresses are refused, whatever range they are in" {
         seen += 1;
     }
     try testing.expect(seen > 0);
-    // A public address that is one of this Mac's is refused too: put in the snapshot by hand.
-    const public: net.Address = net.Address.parse("203.0.114.7:0").?;
-    try testing.expect(!isDeniedIp(public));
-    _ = c.pthread_mutex_lock(&host_addrs.mutex);
-    host_addrs.addrs[host_addrs.len] = as16(public);
-    host_addrs.len += 1;
-    host_addrs.read_at = net.nowMs() + 60_000;
-    _ = c.pthread_mutex_unlock(&host_addrs.mutex);
-    defer {
+}
+
+/// A stand-in for this Mac's interfaces, for the tests of the snapshot.
+const FakeHost = struct {
+    var entries: []const HostPrefix = &.{};
+    var fail = false;
+    var reads: usize = 0;
+
+    fn read(out: []HostPrefix) ?usize {
+        reads += 1;
+        if (fail or entries.len > out.len) return null;
+        @memcpy(out[0..entries.len], entries);
+        return entries.len;
+    }
+
+    fn v6(text: []const u8) net.Address {
+        const a = std.Io.net.Ip6Address.parse(text, 0) catch return .{ .ip = 0, .port = 0 };
+        return .{ .ip6 = a.bytes, .port = 0 };
+    }
+
+    /// Runs `body` with the fake reader in place of the interfaces, and puts them back after.
+    fn with(comptime body: fn () anyerror!void) !void {
         _ = c.pthread_mutex_lock(&host_addrs.mutex);
-        host_addrs.read_at = 0;
+        host_addrs.reader = read;
+        host_addrs.valid = false;
+        _ = c.pthread_mutex_unlock(&host_addrs.mutex);
+        defer {
+            _ = c.pthread_mutex_lock(&host_addrs.mutex);
+            host_addrs.reader = readInterfaces;
+            host_addrs.valid = false;
+            _ = c.pthread_mutex_unlock(&host_addrs.mutex);
+            entries = &.{};
+            fail = false;
+        }
+        try body();
+    }
+
+    /// Makes the snapshot stale, so the next check reads again.
+    fn expire() void {
+        _ = c.pthread_mutex_lock(&host_addrs.mutex);
+        host_addrs.read_at -= host_addrs_ttl_ms + 1;
         _ = c.pthread_mutex_unlock(&host_addrs.mutex);
     }
-    try testing.expect(isDeniedIp(public));
+};
+
+test "a device on a network this Mac is attached to is refused, one off it is not" {
+    try FakeHost.with(struct {
+        fn run() !void {
+            // A LAN with public IPv6 addresses, /64: the Mac's address and its network.
+            const entries = [_]HostPrefix{
+                .{ .addr = as16(FakeHost.v6("2a00:1450:1234:5678::1")), .bits = 64 },
+                .{ .addr = as16(net.Address.parse("203.0.114.7:0") orelse return error.TestUnexpectedResult), .bits = 96 + 24 },
+            };
+            FakeHost.entries = &entries;
+            try testing.expect(isDeniedIp(FakeHost.v6("2a00:1450:1234:5678::1")));
+            try testing.expect(isDeniedIp(net.Address.parse("203.0.114.200:443") orelse return error.TestUnexpectedResult));
+            try testing.expect(!isDeniedIp(net.Address.parse("203.0.115.1:443") orelse return error.TestUnexpectedResult));
+            try testing.expect(isDeniedIp(FakeHost.v6("2a00:1450:1234:5678::2")));
+            try testing.expect(!isDeniedIp(FakeHost.v6("2a00:1450:1234:5679::2")));
+        }
+    }.run);
+}
+
+test "a snapshot that cannot be read again, or not whole, refuses every address until one can" {
+    try FakeHost.with(struct {
+        fn run() !void {
+            const public = net.Address.parse("203.0.114.7:0") orelse return error.TestUnexpectedResult;
+            const entries = [_]HostPrefix{.{ .addr = as16(FakeHost.v6("2a00:1450:1234:5678::1")), .bits = 64 }};
+            FakeHost.entries = &entries;
+            try testing.expect(!isDeniedIp(public));
+            // Stale, and the read fails: refused.
+            FakeHost.expire();
+            FakeHost.fail = true;
+            try testing.expect(isDeniedIp(public));
+            // Read again whole: allowed again.
+            FakeHost.fail = false;
+            try testing.expect(!isDeniedIp(public));
+            // Stale, and more addresses than the snapshot holds: refused.
+            var many: [host_addrs_max + 1]HostPrefix = undefined;
+            for (&many, 0..) |*m, i| m.* = .{ .addr = as16(.{ .ip = net.ipv4(8, 9, @intCast(i >> 8), @intCast(i & 0xff)), .port = 0 }), .bits = 128 };
+            FakeHost.entries = &many;
+            FakeHost.expire();
+            try testing.expect(isDeniedIp(public));
+            try testing.expect(isDeniedIp(public));
+        }
+    }.run);
+}
+
+test "this Mac's own public address is refused" {
+    try FakeHost.with(struct {
+        fn run() !void {
+            const public = net.Address.parse("203.0.114.7:0") orelse return error.TestUnexpectedResult;
+            try testing.expect(!isDeniedIp(public));
+            FakeHost.expire();
+            const entries = [_]HostPrefix{.{ .addr = as16(public), .bits = 128 }};
+            FakeHost.entries = &entries;
+            try testing.expect(isDeniedIp(public));
+        }
+    }.run);
+}
+
+test "a dial says whether the default route is a tunnel or missing" {
+    if (!is_darwin) return;
+    defer test_default_interface = null;
+    const public = net.Address.parse("1.1.1.1:443") orelse return error.TestUnexpectedResult;
+    test_default_interface = fakeTunnel;
+    try testing.expectError(error.TunnelDefault, net.connectTcp(public, 100));
+    test_default_interface = fakeNoRoute;
+    try testing.expectError(error.NoRoute, net.connectTcp(public, 100));
+    try testing.expectError(error.NoRoute, net.udpSocket(public, .{}));
 }

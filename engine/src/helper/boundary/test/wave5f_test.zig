@@ -766,12 +766,11 @@ test "held: a name in another notation of an address is checked as the address t
     // network or the cloud's metadata: none is ever looked up, so none is an address to connect
     // to. The upstream is one nothing answers on: no name here may reach it.
     const names = [_][]const u8{ "127.1", "2130706433", "0x7f.1", "0x7f000001", "2852039166", "0251.0376.0251.0376", "0177.0.0.1", "10.1", "0.0.0.0", "0" };
-    var cache: dns.ResolvedCache = .{};
     const up: dns.Upstream = .{ .address = proto.net.Address.loopback(1), .dial = .{ .test_unchecked = true }, .timeout_ms = 100, .tries = 1 };
     for (names) |name| {
-        switch (dns.resolveHost(up, &cache, name, 443)) {
+        switch (dns.resolveHost(up, name, 443)) {
             .found => return error.TestUnexpectedResult,
-            .not_found, .refused => {},
+            .not_found, .refused, .no_answer => {},
         }
     }
 }
