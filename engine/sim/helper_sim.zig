@@ -305,6 +305,8 @@ const Comp = struct {
     /// a restart of the engine it is unknown until the engine asks again.
     view_loaded: bool = false,
     view_known: bool = true,
+    /// Whether `view_loaded` comes from a print made since the last bootstrap that failed.
+    view_fresh: bool = true,
     view_prev: bool = false,
     /// A bootstrap that returned an error: the job may be loaded or not.
     bootstrap_failed: bool = false,
@@ -649,6 +651,15 @@ pub const World = struct {
         w.writeLease(ci);
     }
 
+    /// What a bootstrap that returned an error leaves the engine knowing.
+    fn bootstrapFailed(w: *World, ci: usize) void {
+        const c = &w.comps[ci];
+        c.bootstrap_failed = true;
+        // Whether launchd loaded the job is unknown until a fresh print says.
+        c.view_known = false;
+        c.view_fresh = false;
+    }
+
     /// `launchctl bootstrap`: it may fail with the job loaded (ELaunchB) or not (ELaunchA).
     fn bootstrap(w: *World, ci: usize, g: u64) void {
         const c = &w.comps[ci];
@@ -662,8 +673,7 @@ pub const World = struct {
             w.faults += 1;
             w.fired.getPtr(.f_bootstrap_fails).* += 1;
             if (w.r().boolean()) c.job = .{ .gen = g };
-            c.bootstrap_failed = true;
-            c.view_loaded = false;
+            w.bootstrapFailed(ci);
             return;
         }
         c.job = .{ .gen = g };
@@ -1201,10 +1211,11 @@ pub const World = struct {
             .e_print => blk: {
                 // `launchctl print`: whether launchd still has the job.
                 const loaded = c.job != null;
-                if (c.view_known and loaded == c.view_loaded and !c.bootstrap_failed) break :blk false;
+                if (c.view_known and c.view_fresh and loaded == c.view_loaded and !c.bootstrap_failed) break :blk false;
                 c.view_prev = c.view_loaded;
                 c.view_loaded = loaded;
                 c.view_known = true;
+                c.view_fresh = true;
                 break :blk true;
             },
             .f_stale_print => blk: {
@@ -1212,6 +1223,7 @@ pub const World = struct {
                 if (!w.mayFault() or !c.view_known or c.view_prev == c.view_loaded or w.r().uintLessThan(u8, 3) != 0) break :blk false;
                 w.faults += 1;
                 c.view_loaded = c.view_prev;
+                c.view_fresh = false;
                 break :blk true;
             },
             .e_rebootstrap => blk: {
@@ -1222,7 +1234,7 @@ pub const World = struct {
                     .starting, .restoring_start => {},
                     else => break :blk false,
                 }
-                if (!c.lease.run or !c.view_known or c.view_loaded or c.fencing() or c.lease_late != null) break :blk false;
+                if (!c.lease.run or !c.view_known or !c.view_fresh or c.view_loaded or c.fencing() or c.lease_late != null) break :blk false;
                 c.bootstrap_failed = false;
                 w.bootstrap(ci, c.lease.generation);
                 break :blk true;
@@ -2476,4 +2488,27 @@ test "a start whose bootstrap failed recovers after the engine restarts" {
     // The lease still wants the generation and print shows no job: the engine bootstraps
     // again, and the start runs before its deadline in some histories.
     try testing.expect(ran > 0);
+}
+
+test "after a failed bootstrap the engine asks launchd again only on a fresh print" {
+    const w = try std.testing.allocator.create(World);
+    defer std.testing.allocator.destroy(w);
+    w.init(.{ .seed = 3, .faults_max = 0 });
+    w.calm = true;
+    try testing.expect(w.run(.u_start, 0, 0));
+    // The bootstrap returned an error, yet launchd loaded the job (ELaunchB).
+    const c = &w.comps[0];
+    c.bootstrap_failed = true;
+    c.view_loaded = false;
+    w.bootstrapFailed(0);
+    try testing.expect(!w.run(.e_rebootstrap, 0, 0));
+    // A print answering what was true before the bootstrap is no fresh look either.
+    c.view_prev = false;
+    c.view_known = true;
+    c.view_fresh = false;
+    try testing.expect(!w.run(.e_rebootstrap, 0, 0));
+    // A fresh print finds the job loaded: nothing to bootstrap.
+    try testing.expect(w.run(.e_print, 0, 0));
+    try testing.expect(c.view_loaded);
+    try testing.expect(!w.run(.e_rebootstrap, 0, 0));
 }

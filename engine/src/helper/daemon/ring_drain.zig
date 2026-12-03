@@ -340,6 +340,8 @@ pub const Reader = struct {
     carried_more: [rings]bool = .{ false, false },
     /// Drains that found the reader's next slot reserved and not committed, by ring.
     stalls: [rings]u32 = .{ 0, 0 },
+    /// With a budget of one slot and a range pinned: whether the next drain looks at the pins.
+    retire_turn: [rings]bool = .{ false, false },
     torn_hook: TornHook = if (@import("builtin").is_test) null else {},
 
     pub fn init(region: Region) LayoutError!Reader {
@@ -392,9 +394,18 @@ pub const Reader = struct {
     pub fn drain(r: *Reader, region: Region, ring: Ring, budget: usize, sink: Sink) Stop {
         const ri: usize = @backingInt(ring);
         var used: usize = 0;
-        const stop = r.read(region, ring, budget, &used, sink);
-        // Pins are looked at with what is left of the budget, after the records: a pin a guest
-        // never fills costs the reader nothing.
+        // While a range is pinned, the records and the pins both move on, within the budget: a
+        // budget of one slot goes to each in turn, a larger one keeps a slot for the pins.
+        const pinned = r.pins[ri].len > 0;
+        if (pinned and budget == 1 and r.retire_turn[ri]) {
+            r.retire_turn[ri] = false;
+            _ = r.retirePins(region, ri, 1);
+            r.publish(region, ri);
+            return .budget;
+        }
+        const read_budget = if (pinned and budget >= 2) budget - 1 else budget;
+        const stop = r.read(region, ring, read_budget, &used, sink);
+        if (pinned and budget == 1) r.retire_turn[ri] = true;
         _ = r.retirePins(region, ri, budget - used);
         r.publish(region, ri);
         return stop;
@@ -572,8 +583,9 @@ pub const Reader = struct {
         sink.record(sink.ctx, &record);
     }
 
-    /// Changes the host's generation in both rings' heads. Only while no vCPU runs: a restore or
-    /// a fork of the computer. Every record reserved afterwards carries it, and no paused vCPU
+    /// Changes the host's generation in both rings' heads. Valid only while every vCPU is
+    /// stopped, with no reservation in flight that could resume writing: a restore or a fork of
+    /// the computer. Every record reserved afterwards carries it, and no paused vCPU
     /// is left to write late: every pin is let go and the tail moves to the cursor.
     pub fn bumpGeneration(r: *Reader, region: Region) u8 {
         r.generation +%= 1;
@@ -1216,4 +1228,46 @@ test "a slot written over while it is copied is not taken" {
     // Nothing torn was handed on: neither the old record with the new bytes, nor anything.
     try testing.expectEqual(@as(usize, 0), seen.len);
     try testing.expectEqual(@as(u64, 0), reader.cursor[1]);
+}
+
+test "with a budget of one, pinned slots committed late are let go and their header's drops recovered" {
+    var buf: [data_off_min + 48 * 64]u8 align(8) = undefined;
+    makeRegion(&buf, 16, 32);
+    var p: Producer = .{ .region = &buf, .layout = try Layout.parse(&buf) };
+    var reader = try Reader.init(&buf);
+    // vCPU 0 reserves a record and two pieces, and is paused before it writes any of them.
+    const old = p.head(1);
+    const stalled: u32 = @intCast(old & seq_mask);
+    p.setHead(1, (old & (@as(u64, 0xff) << 56)) | @as(u64, stalled + 3));
+    var seen: Seen = .{};
+    // vCPU 1 fills the ring; the reader, one slot a drain, passes the stalled slots over and
+    // reads everything up to the head.
+    var pid: u32 = 10;
+    var i: usize = 0;
+    while (i < 400) : (i += 1) {
+        if (p.emit(1, .unlink, "", pid)) pid += 1;
+        _ = reader.drain(&buf, .file, 1, seen.sink());
+    }
+    try testing.expectEqual(@as(u64, stalled), publishedTail(&buf, 1));
+    try testing.expect(!p.emit(1, .unlink, "", 9999));
+    // vCPU 0 resumes: its header, carrying 5 drops, and its two pieces.
+    var rec: [rec_size]u8 = @splat(0);
+    wr(u16, &rec, 8, @backingInt(Kind.create));
+    wr(u16, &rec, 10, 2 << 8);
+    wr(u32, &rec, 12, 5);
+    p.put(1, stalled, &rec);
+    latePiece(&p, 1, stalled, 0);
+    latePiece(&p, 1, stalled, 1);
+    i = 0;
+    while (i < 40) : (i += 1) _ = reader.drain(&buf, .file, 1, seen.sink());
+    // The tail moved past the stalled slots, and the kernel takes records again.
+    try testing.expect(publishedTail(&buf, 1) > stalled + 2);
+    try testing.expect(p.emit(1, .unlink, "", 5000));
+    const before = seen.len;
+    i = 0;
+    while (i < 40 and seen.len == before) : (i += 1) _ = reader.drain(&buf, .file, 1, seen.sink());
+    try testing.expectEqual(before + 1, seen.len);
+    try testing.expectEqual(@as(u32, 5000), seen.records[before].pid);
+    // The header's 5 drops, and the kernel's for the full ring, before it.
+    try testing.expect(seen.records[before].gap_before >= 5);
 }

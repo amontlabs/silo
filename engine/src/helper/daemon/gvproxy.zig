@@ -291,6 +291,11 @@ fn readReport(fd: c.fd_t, buf: *[5]u8) usize {
 /// arguments. It starts gvproxy on its link, reports how that went, watches the two lines, and
 /// exits with gvproxy's end (128 + the signal when it was killed).
 pub fn runGuardArgs(args: []const [:0]const u8) noreturn {
+    // A helper that died closes the report's read end and the helper's line: the report's
+    // write fails, and the guard goes on to its lines, sees the helper's ended, and ends
+    // gvproxy. It must not die of SIGPIPE on the way. gvproxy gets SIGPIPE's default back from
+    // `spawn`.
+    spawn.ignoreSigpipe();
     if (args.len < 2 or args.len - 1 > guard_argv_max) c._exit(2);
     var argv: [guard_argv_max:null]?[*:0]const u8 = @splat(null);
     for (args[1..], 0..) |a, i| argv[i] = a.ptr;
@@ -304,6 +309,7 @@ pub fn runGuardArgs(args: []const [:0]const u8) noreturn {
         c._exit(126);
     };
     _ = c.close(guard_link);
+    // A report that cannot be written changes nothing: the helper's line says the rest.
     _ = writeReport(guard_report, .started, gv);
     _ = c.close(guard_report);
     const exit = guard(&.{ guard_engine_line, guard_helper_line }, gv, std.math.maxInt(u32), 1000) catch c._exit(125);
@@ -828,4 +834,30 @@ test "a policy across closed and the rest starts gvproxy again, and traffic goes
     _ = try s.killNow();
     try testing.expect(restartsGvproxy(.closed, .limited));
     try testing.expect(!restartsGvproxy(.limited, .open));
+}
+
+test "a guard whose helper died before its report neither dies of SIGPIPE nor leaves gvproxy" {
+    if (!is_darwin) return;
+    var link = try Pipe.make();
+    defer link.close();
+    var engine_line = try Pipe.make();
+    defer engine_line.close();
+    var helper_line = try Pipe.make();
+    defer helper_line.close();
+    var report = try Pipe.make();
+    defer report.close();
+    // The helper is gone: nobody reads the report, and its line is closed.
+    report.closeRead();
+    helper_line.closeWrite();
+    const program = guardProgram();
+    const argv = [_:null]?[*:0]const u8{ program, "/bin/sleep", "sleep", "30" };
+    const keep = [_]spawn.Keep{
+        .{ .from = link.fds[0], .to = guard_link },
+        .{ .from = engine_line.fds[0], .to = guard_engine_line },
+        .{ .from = helper_line.fds[0], .to = guard_helper_line },
+        .{ .from = report.fds[1], .to = guard_report },
+    };
+    const pid = try spawn.spawn(.{ .path = program, .argv = &argv, .env = &spawn.clean_env, .keep = &keep });
+    // It ends because it killed and reaped gvproxy, not by a signal of its own.
+    try testing.expectEqual(spawn.Exit{ .code = 128 + 9 }, try spawn.wait(pid));
 }

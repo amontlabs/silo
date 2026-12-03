@@ -54,6 +54,8 @@ pub const Spec = struct {
 
 /// Descriptors a spawn keeps, at most.
 pub const keep_max = 8;
+/// The largest descriptor number a spawn keeps: its temporaries above it still fit.
+pub const fd_max: c.fd_t = std.math.maxInt(c.fd_t) - keep_max - 1;
 
 pub const SpawnError = error{ Unsupported, SpawnFailed, NotFound, BadSpec };
 
@@ -83,7 +85,8 @@ pub fn spawn(spec: Spec) SpawnError!c.pid_t {
     // one target is not.
     if (spec.keep.len > keep_max) return error.BadSpec;
     for (spec.keep, 0..) |k, ki| {
-        if (k.from < 0 or k.to < 0) return error.BadSpec;
+        // Every temporary sits above every number in play, and must be a descriptor too.
+        if (k.from < 0 or k.to < 0 or k.from > fd_max or k.to > fd_max) return error.BadSpec;
         for (spec.keep[ki + 1 ..]) |later| {
             if (later.to == k.to) return error.BadSpec;
         }
@@ -285,4 +288,10 @@ test "descriptors kept at each other's numbers reach the child swapped, not clob
     const argv = [_:null]?[*:0]const u8{ "sh", "-c", script.ptr };
     const pid = try spawn(.{ .path = "/bin/sh", .argv = &argv, .env = &clean_env, .keep = &.{ .{ .from = a[0], .to = b[0] }, .{ .from = b[0], .to = a[0] } } });
     try testing.expectEqual(Exit{ .code = 0 }, try wait(pid));
+}
+
+test "a descriptor number too large for a temporary is refused, not overflowed" {
+    const argv = [_:null]?[*:0]const u8{"true"};
+    try testing.expectError(error.BadSpec, spawn(.{ .path = "/usr/bin/true", .argv = &argv, .env = &clean_env, .keep = &.{.{ .from = 0, .to = std.math.maxInt(c.fd_t) }} }));
+    try testing.expectError(error.BadSpec, spawn(.{ .path = "/usr/bin/true", .argv = &argv, .env = &clean_env, .keep = &.{.{ .from = std.math.maxInt(c.fd_t) - 1, .to = 3 }} }));
 }
