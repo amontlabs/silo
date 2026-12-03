@@ -68,6 +68,276 @@ import Testing
         #expect(line.span(of: SpineRegion(start: 2, end: 3), scope: .receipt(ReceiptSpan(from: 1, to: 4))) == ReceiptSpan(from: 3, to: 4))
     }
 
+    /// After restoring to #1 (leaving #2 and #3 `before_restore` off-branch), the production Live
+    /// readout and accessibility value name #1, never #3, and receipt values report branch status.
+    @Test func liveSinceNamesTheRestoredHeadNotTheBeforeRestoreCheckpoint() {
+        let checkpoints = [
+            Self.checkpoint(1, parent: nil),
+            Self.checkpoint(2, parent: 1),
+            Wire.decode(CheckpointRow.self, [
+                "id": 3, "created_at_ns": 3_000, "trigger": "before_restore", "label": NSNull(), "parent": 2,
+            ]),
+        ]
+        let computer = Wire.decode(ComputerRow.self, [
+            "id": 1, "name": "main", "state": "running", "network_mode": "limited", "last_checkpoint": 1, "hosts": [],
+        ])
+        let ancestry = CheckpointSpineView.ancestry(computer: computer, checkpoints: checkpoints)
+        #expect(SpineReadout.liveSince(scope: .live, ancestry: ancestry) == 1)
+        #expect(SpineReadout.liveSince(scope: .receipt(ReceiptSpan(endingAt: 3)), ancestry: ancestry) == nil)
+        #expect(CheckpointSpineView.accessibilityValue(scope: .live, ancestry: ancestry) == "Live, since #1")
+        #expect(CheckpointSpineView.accessibilityValue(scope: .receipt(ReceiptSpan(endingAt: 1)), ancestry: ancestry) == "Receipt #1, current")
+        #expect(CheckpointSpineView.accessibilityValue(scope: .receipt(ReceiptSpan(endingAt: 3)), ancestry: ancestry) == "Receipt #3, earlier branch")
+    }
+
+    @Test func spineAncestrySeparatesActiveLineageFromAbandonedBranches() {
+        let cp1 = Self.checkpoint(1, parent: nil)
+        let cp2 = Self.checkpoint(2, parent: 1)
+        let cp3 = Wire.decode(CheckpointRow.self, [
+            "id": 3, "created_at_ns": 3_000, "trigger": "before_restore", "label": NSNull(), "parent": 2,
+        ])
+        let cp4 = Self.checkpoint(4, parent: 1)
+        let cp5 = Wire.decode(CheckpointRow.self, [
+            "id": 5, "created_at_ns": 5_000, "trigger": "before_restore", "label": NSNull(), "parent": 4,
+        ])
+
+        // Linear history: every checkpoint is on the active line.
+        let linear = SpineAncestry(checkpoints: [cp1, cp2], head: 2, base: nil)
+        #expect(linear.activeHead == 2)
+        #expect(linear.headPosition == 1)
+        #expect(linear.trackHeadPosition == 1)
+        #expect(linear.onActiveLine == [1, 2])
+        #expect(!linear.hasOffBranch)
+        #expect(!linear.headPending)
+
+        // Restored to #1: #2 and #3 (before_restore) are off-branch.
+        let restored = SpineAncestry(checkpoints: [cp1, cp2, cp3], head: 1, base: nil)
+        #expect(restored.activeHead == 1)
+        #expect(restored.headPosition == 0)
+        #expect(restored.trackHeadPosition == 0)
+        #expect(restored.onActiveLine == [1])
+        #expect(restored.hasOffBranch)
+        #expect(!restored.isOffBranch(1) && restored.isOffBranch(2) && restored.isOffBranch(3))
+        #expect(restored.isHead(1) && !restored.isHead(3))
+
+        // While #4 (saved after restoring to #1) is reported on the computer row before arriving in
+        // `checkpoints`, holding the remembered head (#1) keeps #2/#3 off-branch and keeps the live
+        // tail on #1 instead of flattening #2/#3 onto the active track.
+        let pendingAfterRestore = SpineAncestry(checkpoints: [cp1, cp2, cp3], head: 4, base: nil, rememberedHead: 1)
+        #expect(pendingAfterRestore.activeHead == 4)
+        #expect(pendingAfterRestore.headPosition == nil)
+        #expect(pendingAfterRestore.trackHeadPosition == 0)
+        #expect(pendingAfterRestore.headPending)
+        #expect(pendingAfterRestore.onActiveLine == [1])
+        #expect(pendingAfterRestore.hasOffBranch)
+        #expect(pendingAfterRestore.isOffBranch(2) && pendingAfterRestore.isOffBranch(3))
+
+        // New checkpoint #4 taken after restoring to #1: #1 and #4 are active, #2 and #3 remain off-branch.
+        let branched = SpineAncestry(checkpoints: [cp1, cp2, cp3, cp4], head: 4, base: nil)
+        #expect(branched.activeHead == 4)
+        #expect(branched.headPosition == 3)
+        #expect(branched.trackHeadPosition == 3)
+        #expect(branched.onActiveLine == [1, 4])
+        #expect(branched.hasOffBranch)
+        #expect(!branched.isOffBranch(1) && branched.isOffBranch(2) && branched.isOffBranch(3) && !branched.isOffBranch(4))
+
+        // Restoring back to #3 makes #1->#2->#3 active again and moves #4->#5 off-branch.
+        let undone = SpineAncestry(checkpoints: [cp1, cp2, cp3, cp4, cp5], head: 3, base: nil)
+        #expect(undone.activeHead == 3)
+        #expect(undone.headPosition == 2)
+        #expect(undone.trackHeadPosition == 2)
+        #expect(undone.onActiveLine == [1, 2, 3])
+        #expect(undone.hasOffBranch)
+        #expect(!undone.isOffBranch(3) && undone.isOffBranch(4) && undone.isOffBranch(5))
+
+        // Fork restored back to its base checkpoint #5: head sits at origin (-1), own checkpoints are off-branch.
+        let forkCheckpoints = [Self.checkpoint(6, parent: 5), Self.checkpoint(7, parent: 6)]
+        let forkAtBase = SpineAncestry(checkpoints: forkCheckpoints, head: 5, base: 5)
+        #expect(forkAtBase.activeHead == 5)
+        #expect(forkAtBase.headPosition == -1)
+        #expect(forkAtBase.trackHeadPosition == -1)
+        #expect(forkAtBase.onActiveLine.isEmpty)
+        #expect(forkAtBase.hasOffBranch)
+        #expect(forkAtBase.isOffBranch(6) && forkAtBase.isOffBranch(7))
+        #expect(forkAtBase.isHead(5))
+
+        // Fork restored to base #5 that then saves #8: before #8 arrives in `checkpoints`, holding
+        // the remembered base head keeps #6/#7 off-branch and keeps the tail at origin (-1).
+        let forkPendingFromBase = SpineAncestry(checkpoints: forkCheckpoints, head: 8, base: 5, rememberedHead: 5)
+        #expect(forkPendingFromBase.activeHead == 8)
+        #expect(forkPendingFromBase.headPosition == nil)
+        #expect(forkPendingFromBase.trackHeadPosition == -1)
+        #expect(forkPendingFromBase.headPending)
+        #expect(forkPendingFromBase.onActiveLine.isEmpty)
+        #expect(forkPendingFromBase.hasOffBranch)
+
+        // Brand-new fork with no own checkpoints and no head.
+        let freshFork = SpineAncestry(checkpoints: [], head: nil, base: 5)
+        #expect(freshFork.activeHead == nil)
+        #expect(freshFork.headPosition == nil)
+        #expect(freshFork.trackHeadPosition == nil)
+        #expect(!freshFork.hasOffBranch)
+
+        // Projection updated `lastCheckpoint` to #3 on first load without a remembered head:
+        // readout names #3, and #1/#2 stay on the active line without flickering off-branch.
+        let pending = SpineAncestry(checkpoints: [cp1, cp2], head: 3, base: nil)
+        #expect(pending.activeHead == 3)
+        #expect(pending.headPosition == nil)
+        #expect(pending.trackHeadPosition == 1)
+        #expect(pending.headPending)
+        #expect(pending.onActiveLine == [1, 2])
+        #expect(!pending.hasOffBranch)
+
+        // Corrupt cycle in parent links terminates cleanly.
+        let cyclic = SpineAncestry(checkpoints: [Self.checkpoint(1, parent: 2), Self.checkpoint(2, parent: 1)], head: 2, base: nil)
+        #expect(cyclic.onActiveLine == [1, 2])
+        #expect(!cyclic.hasOffBranch)
+    }
+
+    /// Repeated restores can interleave checkpoints from distinct abandoned branches (#1->#2->#3->#6
+    /// and #1->#4->#5). Connectors whose horizontal run crosses another off-branch checkpoint hop
+    /// above the off-branch row rather than passing through unrelated checkpoints, and clear every
+    /// intervening checkpoint's dot even at minimum 14 pt spacing (including from a fork origin).
+    @Test func offBranchConnectorsHopOverInterveningOffBranchCheckpoints() {
+        func sample(_ segments: [SpineConnectorSegment], steps: Int = 64) -> [CGPoint] {
+            var points: [CGPoint] = []
+            for segment in segments {
+                switch segment {
+                case .line(let a, let b):
+                    for i in 0...steps {
+                        let t = CGFloat(i) / CGFloat(steps)
+                        points.append(CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t))
+                    }
+                case .cubic(let p0, let p1, let p2, let p3):
+                    for i in 0...steps {
+                        let t = CGFloat(i) / CGFloat(steps)
+                        let u = 1 - t
+                        let x = u * u * u * p0.x + 3 * u * u * t * p1.x + 3 * u * t * t * p2.x + t * t * t * p3.x
+                        let y = u * u * u * p0.y + 3 * u * u * t * p1.y + 3 * u * t * t * p2.y + t * t * t * p3.y
+                        points.append(CGPoint(x: x, y: y))
+                    }
+                }
+            }
+            return points
+        }
+
+        let checkpoints = [
+            Self.checkpoint(1, parent: nil),
+            Self.checkpoint(2, parent: 1),
+            Self.checkpoint(3, parent: 2),
+            Self.checkpoint(4, parent: 1),
+            Self.checkpoint(5, parent: 4),
+            Self.checkpoint(6, parent: 3),
+        ]
+        let ancestry = SpineAncestry(checkpoints: checkpoints, head: 1, base: nil)
+        let layout = SpineLayout(width: 600, count: checkpoints.count, origin: nil)
+        let line = SpineLine(layout: layout, checkpoints: checkpoints, base: nil, ancestry: ancestry)
+
+        #expect(line.offBranchConnectors() == [
+            SpineOffBranchConnector(target: 1, source: .checkpoint(0, onActiveLine: true), blockedRange: nil),
+            SpineOffBranchConnector(target: 2, source: .checkpoint(1, onActiveLine: false), blockedRange: nil),
+            SpineOffBranchConnector(target: 3, source: .checkpoint(0, onActiveLine: true), blockedRange: 1...2),
+            SpineOffBranchConnector(target: 4, source: .checkpoint(3, onActiveLine: false), blockedRange: nil),
+            SpineOffBranchConnector(target: 5, source: .checkpoint(2, onActiveLine: false), blockedRange: 3...4),
+        ])
+
+        // An active checkpoint sitting between an off-branch parent and its child is on the main
+        // track below, so the off-branch continuation does not need to hop.
+        let activeBetween = [
+            Self.checkpoint(1, parent: nil),
+            Self.checkpoint(2, parent: 1),
+            Self.checkpoint(3, parent: 1),
+            Self.checkpoint(4, parent: 2),
+        ]
+        let activeBetweenAncestry = SpineAncestry(checkpoints: activeBetween, head: 3, base: nil)
+        let activeBetweenLine = SpineLine(
+            layout: SpineLayout(width: 600, count: activeBetween.count, origin: nil),
+            checkpoints: activeBetween, base: nil, ancestry: activeBetweenAncestry)
+        #expect(activeBetweenLine.offBranchConnectors() == [
+            SpineOffBranchConnector(target: 1, source: .checkpoint(0, onActiveLine: true), blockedRange: nil),
+            SpineOffBranchConnector(target: 3, source: .checkpoint(1, onActiveLine: false), blockedRange: nil),
+        ])
+
+        // Fork restored to base #5 with #6 and #7 both descending directly from #5 at minimum
+        // 14 pt spacing: the hop to #7 must clear #6's 4 pt asked dot (plus strokes: 5.125 pt)
+        // and stay within the 36 pt bar.
+        let forkMinSpacing = [
+            Self.checkpoint(6, parent: 5),
+            Self.checkpoint(7, parent: 5),
+        ]
+        let forkMinAncestry = SpineAncestry(checkpoints: forkMinSpacing, head: 5, base: 5)
+        let forkMinLayout = SpineLayout(width: 72, count: forkMinSpacing.count, origin: 5)
+        #expect(forkMinLayout.spacing == SpineLayout.minSpacing)
+        #expect(forkMinLayout.originX != nil)
+        let forkMinLine = SpineLine(layout: forkMinLayout, checkpoints: forkMinSpacing, base: 5, ancestry: forkMinAncestry)
+        let forkMinConnectors = forkMinLine.offBranchConnectors()
+        #expect(forkMinConnectors == [
+            SpineOffBranchConnector(target: 0, source: .origin, blockedRange: nil),
+            SpineOffBranchConnector(target: 1, source: .origin, blockedRange: 0...0),
+        ])
+        let centerY: CGFloat = 18.25
+        let offBranchY = centerY - SpineLine.abandonedRise
+        let minDotClearance: CGFloat = 5.5 // 4 pt dot radius + 0.625 pt dot half-stroke + 0.5 pt connector half-stroke = 5.125 pt
+        let forkHopPoints = sample(forkMinLine.connectorSegments(for: forkMinConnectors[1], centerY: centerY))
+        let firstDotCenter = CGPoint(x: forkMinLayout.x(0), y: offBranchY)
+        let forkMinDist = forkHopPoints.map { hypot($0.x - firstDotCenter.x, $0.y - firstDotCenter.y) }.min() ?? 0
+        #expect(forkMinDist >= minDotClearance, "fork-origin hop passed within \(forkMinDist) pt of #6")
+        #expect(forkHopPoints.allSatisfy { $0.y >= 0 && $0.y <= WorkspaceMetrics.barHeight })
+
+        // Same minimum-spacing clearance check for interleaved checkpoint hops (#1->#4 over #2/#3,
+        // and #3->#6 over #4/#5) at 14 pt spacing.
+        let minSpacingLayout = SpineLayout(width: 2 * SpineLayout.padding + SpineLayout.tail + 5 * SpineLayout.minSpacing, count: checkpoints.count, origin: nil)
+        #expect(minSpacingLayout.spacing == SpineLayout.minSpacing)
+        let minSpacingLine = SpineLine(layout: minSpacingLayout, checkpoints: checkpoints, base: nil, ancestry: ancestry)
+        for connector in minSpacingLine.offBranchConnectors() {
+            guard let blocked = connector.blockedRange else { continue }
+            let pts = sample(minSpacingLine.connectorSegments(for: connector, centerY: centerY))
+            #expect(pts.allSatisfy { $0.y >= 0 && $0.y <= WorkspaceMetrics.barHeight })
+            for blocker in blocked {
+                let blockerCenter = CGPoint(x: minSpacingLayout.x(blocker), y: offBranchY)
+                let dist = pts.map { hypot($0.x - blockerCenter.x, $0.y - blockerCenter.y) }.min() ?? 0
+                #expect(dist >= minDotClearance, "connector to \(connector.target) passed within \(dist) pt of blocker \(blocker)")
+            }
+        }
+    }
+
+    @Test func spineBandExpandsUpwardOnlyWhenRegionIncludesShownOffBranchCheckpoint() {
+        let checkpoints = [
+            Self.checkpoint(1, parent: nil),
+            Self.checkpoint(2, parent: 1),
+            Self.checkpoint(3, parent: 2),
+        ]
+        let ancestry = SpineAncestry(checkpoints: checkpoints, head: 1, base: nil)
+        let layout = SpineLayout(width: 600, count: checkpoints.count, origin: nil)
+        let line = SpineLine(layout: layout, checkpoints: checkpoints, base: nil, ancestry: ancestry)
+        let centerY: CGFloat = 18.25
+
+        let activeOnly = line.band(SpineRegion(start: -1, end: 0), centerY: centerY)
+        #expect(activeOnly.minY == centerY - SpineLayout.bandHalfHeight)
+        #expect(activeOnly.height == 2 * SpineLayout.bandHalfHeight)
+
+        let includesOffBranch = line.band(SpineRegion(start: 0, end: 1), centerY: centerY)
+        #expect(includesOffBranch.minY == centerY - SpineLayout.bandHalfHeight - SpineLine.offBranchBandTop)
+        #expect(includesOffBranch.height == 2 * SpineLayout.bandHalfHeight + SpineLine.offBranchBandTop)
+
+        let offBranchOnly = line.band(SpineRegion(start: 1, end: 2), centerY: centerY)
+        #expect(offBranchOnly.minY == centerY - SpineLayout.bandHalfHeight - SpineLine.offBranchBandTop)
+        #expect(offBranchOnly.height == 2 * SpineLayout.bandHalfHeight + SpineLine.offBranchBandTop)
+
+        // When overflow hides off-branch checkpoints behind `+N`, a region covering only a shown
+        // active checkpoint keeps the standard band height.
+        let many = (1...20).map { i -> CheckpointRow in
+            if i == 20 { return Self.checkpoint(20, parent: 1) }
+            return Self.checkpoint(UInt64(i), parent: i == 1 ? nil : UInt64(i - 1))
+        }
+        let manyAncestry = SpineAncestry(checkpoints: many, head: 20, base: nil)
+        let narrow = SpineLayout(width: 120, count: many.count, origin: nil)
+        let narrowLine = SpineLine(layout: narrow, checkpoints: many, base: nil, ancestry: manyAncestry)
+        #expect(narrow.firstShown > 0)
+        let shownLastOnly = narrowLine.band(SpineRegion(start: 19, end: 19), centerY: centerY)
+        #expect(shownLastOnly.minY == centerY - SpineLayout.bandHalfHeight)
+        #expect(shownLastOnly.height == 2 * SpineLayout.bandHalfHeight)
+    }
+
     /// A drag that would open nothing yet shows the receipt open, never the computer live.
     @Test func aDragThatOpensNothingShowsTheOpenReceipt() {
         let scope = ComputerScope.receipt(ReceiptSpan(endingAt: 3))
