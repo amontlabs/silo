@@ -14,12 +14,6 @@
       }
     </script>
     <script>
-      // The page shows once its fonts are in, so nothing is laid out in a fallback face and then changes
-      // width. After 1.2 s it shows regardless; the script after the fonts' stylesheet shows it once they load.
-      document.documentElement.classList.add('fonts-pending');
-      setTimeout(() => document.documentElement.classList.remove('fonts-pending'), 1200);
-    </script>
-    <script>
       // The built page holds the Map view's markup. At any other address (#features, #technical, a sign-in that
       // failed), the body stays hidden until the script draws that view, so no frame flashes Map first.
       (() => {
@@ -48,57 +42,36 @@
     <!-- First-paint sizing also applies before external styles arrive. -->
     <style>
       html { background: #f7f7f4; }
-      html[data-theme="dark"] { background: #171a1b; }
-      .fonts-pending body { visibility: hidden; }
+      html[data-theme="dark"] { background: #101416; }
       .out { width: 9px; height: 9px; margin-left: 5px; fill: none; stroke: currentColor; stroke-width: 1.2; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
       .site-header nav a { display: inline-flex; align-items: center; }
       body { margin: 0; }
       .symbols { position: absolute; width: 0; height: 0; overflow: hidden; }
       .brand { display: inline-flex; align-items: center; gap: 7px; font-size: 20px; font-weight: 500; }
-      .brand svg { width: 22px; height: 22px; }
+      .brand svg { width: 20px; height: 20px; }
+      .brand-core { fill: var(--accent, #0d6a87); }
       .icon { width: 17px; height: 17px; }
       .skip-link { position: fixed; top: -80px; left: 20px; z-index: 20; }
       .skip-link:focus { top: 10px; }
       @media (max-width: 640px) {
         .site-header .brand { font-size: 18px; gap: 6px; }
-        .site-header .brand svg { width: 20px; height: 20px; }
+        .site-header .brand svg { width: 18px; height: 18px; }
       }
     </style>
     <link rel="preload" href="/fonts/ibm-plex-serif-400-italic.woff2" as="font" type="font/woff2" crossorigin />
-    <link rel="preload" href="/fonts/ibm-plex-serif-400-normal.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/ibm-plex-sans-400-normal.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/ibm-plex-mono-400-normal.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="/fonts/fonts.css" />
-    <script>
-      // Runs once the stylesheet above has loaded, so the faces it declares are known, and without waiting for
-      // the page's own script. The page shows when the faces are in, and at once when one fails.
-      (() => {
-        const show = () => document.documentElement.classList.remove('fonts-pending');
-        const faces = ['italic 40px "IBM Plex Serif"', '15px "IBM Plex Serif"', '15px "IBM Plex Sans"', '12px "IBM Plex Mono"'];
-        Promise.all(faces.map((face) => document.fonts.load(face))).then(show, show);
-      })();
-    </script>
     <link rel="stylesheet" href="/src/site.css" />
     <script type="module" src="/src/workshop/main.tsx"></script>
   </head>
   <body>
     <svg class="symbols" width="0" height="0" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
       <defs>
-        <symbol id="silo" viewBox="21.5 21.5 85 85">
-          <g fill="none" stroke-width="7" stroke-linecap="round">
-            <path
-              d="M60.386 102.832A39 39 0 1 1 98.435 82.309"
-              stroke="currentColor"
-            />
-            <path
-              d="M88.625 72.344A26 26 0 1 1 75.804 40.834"
-              stroke="currentColor"
-            />
-            <path
-              d="M72.591 54.243A13 13 0 1 1 52.316 58.301"
-              stroke="#ff9f0a"
-            />
-          </g>
+        <symbol id="silo" viewBox="8 8 48 48">
+          <path d="M18 8H29V19L16 32L29 45V56H18L8 46V18Z" fill="currentColor" />
+          <path d="M35 8H46L56 18V46L46 56H35V45L48 32L35 19Z" fill="currentColor" />
+          <polygon class="brand-core" points="32,24 40,32 32,40 24,32" />
         </symbol>
         <symbol id="out" viewBox="0 0 9 9"><path d="M2 7 7.5 1.5M3.2 1.5h4.3v4.3" /></symbol>
         <symbol id="github-icon" viewBox="0 0 24 24">
@@ -113,7 +86,7 @@
     <div class="page-shell workshop-shell">
       <header class="site-header joint">
         <a class="brand" href="/" aria-label="Silo home"
-          ><svg width="22" height="22" aria-hidden="true"><use href="#silo" /></svg
+          ><svg width="20" height="20" aria-hidden="true"><use href="#silo" /></svg
           ><span>Silo</span></a
         >
         <nav aria-label="Main navigation">
@@ -134,13 +107,18 @@
           <div class="ws-account-slot" id="workshop-account"></div>
         </div>
       </header>
-      <main id="main" class="workshop">
+      <main id="main" class="workshop joint">
         <div id="workshop-root"></div>
         <noscript id="workshop-noscript"><div class="ws-noscript"><p class="ws-quiet">Switching views, searching, reading notes, proposing features or technical ideas, voting, commenting, and choosing a color theme need JavaScript.</p></div></noscript>
       </main>
-      <footer class="site-footer joint ws-foot">
+      <footer class="site-footer">
+        <p class="footer-meta">
+          <a href="https://amontlabs.com">Amont Labs<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
+          <span aria-hidden="true">·</span>
+          <a href="https://github.com/amontlabs/silo/blob/main/LICENSE">MIT License<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
+        </p>
         <nav aria-label="Footer navigation">
-          <a href="https://github.com/amontlabs/silo">GitHub<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
+          <a href="https://github.com/amontlabs/silo/security/advisories/new">Security<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
           <a href="https://github.com/amontlabs/silo/issues">Report an issue<svg class="out" aria-hidden="true"><use href="#out" /></svg></a>
         </nav>
       </footer>

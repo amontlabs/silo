@@ -1,5 +1,4 @@
 import type { ThemeMode } from '../types';
-import { TAU } from './math';
 
 export type RGB = readonly [number, number, number];
 
@@ -11,10 +10,17 @@ export interface SculpturePalette {
   muted: RGB;
   line: RGB;
   wire: RGB;
+  /** Petrol: Silo and its outside control. Never a hairline: strokes of at least 1.9 px, or filled shapes. */
   accent: RGB;
   accentInk: RGB;
+  /** Amber: what waits for you, a hold, a gap, a host seen for the first time. */
+  warn: RGB;
+  warnInk: RGB;
   bad: RGB;
   ok: RGB;
+  /** Indigo: an opinion, an extension. */
+  opinion: RGB;
+  opinionInk: RGB;
   /** Opacity of the fixed outside field of points: lighter on dark paper so it stays quiet. */
   field: number;
   /** Opacity of the points of a swarm. */
@@ -34,35 +40,47 @@ const CSS_VARS: Record<ColorKey, string> = {
   wire: '--wire',
   accent: '--accent',
   accentInk: '--accent-ink',
-  bad: '--st-bad',
-  ok: '--st-ok',
+  warn: '--warn',
+  warnInk: '--warn-ink',
+  bad: '--bad',
+  ok: '--ok',
+  opinion: '--opinion',
+  opinionInk: '--opinion-ink',
 };
 
 // Used only where no stylesheet is attached (a detached document, a test runner).
 const FALLBACK: Record<ThemeMode, Record<ColorKey, RGB>> = {
   light: {
     paper: [247, 247, 244],
-    surface: [250, 250, 248],
-    ink: [40, 42, 47],
-    muted: [102, 106, 115],
-    line: [223, 225, 223],
-    wire: [136, 140, 146],
-    accent: [255, 159, 10],
-    accentInk: [153, 87, 0],
-    bad: [197, 48, 48],
-    ok: [21, 128, 61],
+    surface: [252, 252, 250],
+    ink: [25, 31, 35],
+    muted: [93, 100, 106],
+    line: [220, 223, 220],
+    wire: [133, 139, 144],
+    accent: [13, 106, 135],
+    accentInk: [8, 89, 116],
+    warn: [192, 122, 12],
+    warnInk: [135, 82, 0],
+    bad: [194, 53, 46],
+    ok: [23, 128, 74],
+    opinion: [90, 79, 196],
+    opinionInk: [74, 63, 174],
   },
   dark: {
-    paper: [23, 26, 27],
-    surface: [32, 36, 37],
-    ink: [229, 231, 228],
-    muted: [165, 173, 170],
-    line: [52, 59, 59],
-    wire: [102, 112, 111],
-    accent: [255, 159, 10],
-    accentInk: [232, 182, 110],
-    bad: [242, 107, 107],
-    ok: [74, 222, 128],
+    paper: [16, 20, 22],
+    surface: [22, 26, 29],
+    ink: [236, 235, 231],
+    muted: [153, 160, 164],
+    line: [42, 49, 53],
+    wire: [99, 108, 113],
+    accent: [68, 184, 214],
+    accentInk: [136, 213, 231],
+    warn: [227, 160, 58],
+    warnInk: [240, 191, 108],
+    bad: [240, 113, 106],
+    ok: [61, 214, 140],
+    opinion: [169, 156, 255],
+    opinionInk: [195, 185, 255],
   },
 };
 
@@ -98,36 +116,6 @@ export const mix = (a: RGB, b: RGB, u: number): RGB => [
   Math.round(a[1] + (b[1] - a[1]) * u),
   Math.round(a[2] + (b[2] - a[2]) * u),
 ];
-
-// ---------- the mark: the three arcs of #silo, read from its path data (centre 64,64; radii 39, 26, 13) ----------
-export interface MarkArc {
-  a0: number;
-  span: number;
-}
-
-export const MARK: readonly MarkArc[] = (
-  [
-    [60.386, 102.832, 98.435, 82.309],
-    [88.625, 72.344, 75.804, 40.834],
-    [72.591, 54.243, 52.316, 58.301],
-  ] as const
-).map(([x0, y0, x1, y1]) => {
-  const a0 = Math.atan2(y0 - 64, x0 - 64);
-  const a1 = Math.atan2(y1 - 64, x1 - 64);
-  let span = a1 - a0;
-  while (span <= 0) span += TAU;
-  return { a0, span };
-});
-
-/** open = 0 is a closed circle, open = 1 the arc of the mark; the gap opens about its own centre. */
-export const arcAngles = (m: MarkArc, open: number, rot: number): [number, number] => {
-  const gap = (TAU - m.span) * open;
-  const g = m.a0 + m.span + (TAU - m.span) / 2 + rot;
-  return [g + gap / 2, TAU - gap];
-};
-
-/** Stroke of the mark when its inner radius is k (7 units of stroke for a 13-unit inner radius). */
-export const strokeOf = (k: number) => (7 / 13) * k;
 
 export const MONO = '"IBM Plex Mono", ui-monospace, monospace';
 export const SANS = '"IBM Plex Sans", Arial, sans-serif';

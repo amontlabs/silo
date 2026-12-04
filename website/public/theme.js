@@ -10,7 +10,7 @@
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
     document.documentElement.classList.toggle('dark', dark);
     document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
-    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#171a1b' : '#f7f7f4');
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', dark ? '#101416' : '#f7f7f4');
     document.querySelectorAll('[data-theme-trigger]').forEach(trigger => { trigger.title = `Color theme: ${preference[0].toUpperCase()}${preference.slice(1)}`; });
     document.querySelectorAll('[data-theme-option]').forEach(option => { option.setAttribute('aria-checked', String(option.dataset.themeOption === preference)); });
   }

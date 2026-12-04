@@ -5,7 +5,8 @@ import { DEG, TAU, clamp, click, eI, eIO, eIO5, eO, hash01, lerp, rng, seat, seg
 import { Painter, STAGE_H, STAGE_W, type TextOptions } from './paint';
 import { createSculptureStage, type SculptureFilm } from './stage';
 import { NP, SwarmClock, assignByX, dotText, evalSwarm, makeSeeds, type Attractor, type DotText, type SwarmFrame, type SwarmSeeds } from './swarm';
-import { MARK, arcAngles, css, mix, strokeOf, type RGB } from './tokens';
+import { COL_CORE, COL_HALF, bracketSlots, hullK, paintBrackets, paintCore } from './collimator';
+import { css, mix, type RGB } from './tokens';
 
 // =====================================================================================
 // Announcement cut: one continuous sculpture for the launch post. Every element is a
@@ -87,8 +88,9 @@ const EXT: readonly Geo[] = [
 /** The small isolated computer a returning reply is checked in, outside the boundary. */
 const CHK: Geo = { x: 905, y: 205, R: 68 };
 const MC: Pt = { x: 960, y: 425 };
-/** Inner radius of the mark the film closes on: arcs at 3k, 2k and k. */
-const K_MARK = 40;
+/** Pixels per unit of the mark the film closes on (the Collimator, 48 units across). */
+const COL_S = 5.4;
+const COL_R = COL_HALF * COL_S;
 const POSTER: Geo = { x: 740, y: 470, R: 270 };
 
 /** Distance from the boundary to the detent where the control rests outside. */
@@ -297,8 +299,6 @@ const OPEN1 = 58.98;
 const STROKE0 = 58.83;
 const STROKE1 = 59.48;
 const SWARM_END = 59.53;
-const ROT_SIGN = [1, -1, 1]; // neighbouring rings turn opposite ways as they settle, like gears
-const markRot = (t: number) => 18 * DEG * (1 - eIO(seg(t, 58.23, 59.33)));
 
 // ---------- the agents' energy over the film ----------
 const ENERGY: readonly (readonly [number, number])[] = [
@@ -351,6 +351,10 @@ interface Amber {
   y: number;
   r: number;
   a: number;
+  /** 1 while it is still the real key inside the computer (amber), 0 once it is Silo's control (petrol). */
+  warm: number;
+  /** 0 a disc, 1 the diamond core of the mark. */
+  morph: number;
 }
 
 class SwarmBuf {
@@ -381,6 +385,8 @@ class MemBuf {
   round = false;
   union = false;
   moat = true;
+  /** 0 a circle, 1 the octagonal hull of the mark. */
+  hull = 0;
   set(g: Geo) {
     this.x = g.x;
     this.y = g.y;
@@ -402,7 +408,7 @@ export class AnnouncementSculpture implements SculptureFilm {
   private readonly echo = dotText('148 / 148', 8, NP);
   private readonly sw = [new SwarmBuf(), new SwarmBuf(), new SwarmBuf()];
   private readonly mem = [new MemBuf(), new MemBuf(), new MemBuf()];
-  private readonly amber: Amber = { x: 0, y: 0, r: AMBER_R, a: 0 };
+  private readonly amber: Amber = { x: 0, y: 0, r: AMBER_R, a: 0, warm: 0, morph: 0 };
   private readonly tmpX = new Float32Array(NP);
   private readonly tmpY = new Float32Array(NP);
   private readonly stream: Int16Array;
@@ -411,7 +417,7 @@ export class AnnouncementSculpture implements SculptureFilm {
   private claimAssign: Int16Array | null = null;
   private echoAssign: Int16Array | null = null;
   private faultDist: Float32Array | null = null;
-  private slots: Float32Array[] | null = null;
+  private slots: [Float32Array, Float32Array] | null = null;
   private slipMask: Uint8Array | null = null;
   private field = 0;
   private echoForm = 0;
@@ -464,7 +470,7 @@ export class AnnouncementSculpture implements SculptureFilm {
   private geoA(t: number): Geo {
     const g = track(L1, A_KEYS, t);
     const em = eIO(seg(t, GLIDE0, GLIDE1));
-    return em > 0 ? lerpGeo(g, { x: MC.x, y: MC.y, R: 3 * K_MARK }, em) : g;
+    return em > 0 ? lerpGeo(g, { x: MC.x, y: MC.y, R: COL_R }, em) : g;
   }
 
   /** Where each fork sits: the centre copy is the original computer; the others fold back into it. */
@@ -479,7 +485,7 @@ export class AnnouncementSculpture implements SculptureFilm {
   /** Each extension computer, until it glides into its arc of the mark. */
   private extGeo(j: number, t: number): Geo {
     const em = eIO(seg(t, GLIDE0, GLIDE1));
-    return em > 0 ? lerpGeo(EXT[j], { x: MC.x, y: MC.y, R: (2 - j) * K_MARK }, em) : EXT[j];
+    return em > 0 ? lerpGeo(EXT[j], { x: MC.x, y: MC.y, R: (j === 0 ? 1.6 : 1.2) * COL_CORE * COL_S }, em) : EXT[j];
   }
 
   /** The boundary each membrane follows in the closing fold. */
@@ -586,25 +592,12 @@ export class AnnouncementSculpture implements SculptureFilm {
     return this.faultDist;
   }
 
-  /** Each agent's place along its arc of the mark, ordered by angle so none cross. */
+  /** Where each agent of the primary computer lands in the brackets of the mark, in mark units. */
   private ringSlots() {
     if (!this.slots) {
-      this.slots = [0, 1, 2].map((o) => {
-        this.basePositions(o, SLOT_T, this.tmpX, this.tmpY);
-        const g = this.memGeo(o, SLOT_T);
-        const m = MARK[o];
-        const gc = m.a0 + m.span + (TAU - m.span) / 2 + ROT_SIGN[o] * markRot(SLOT_T);
-        const rel = (i: number) => {
-          const a = Math.atan2(this.tmpY[i] - g.y, this.tmpX[i] - g.x) - gc;
-          return ((a % TAU) + TAU) % TAU;
-        };
-        const n = this.visibleCount(o, SLOT_T);
-        const slot = new Float32Array(NP);
-        const idx = Array.from({ length: n }, (_, i) => i).sort((a, b) => rel(a) - rel(b));
-        idx.forEach((i, k) => (slot[i] = (k + 0.5) / n));
-        for (let i = n; i < NP; i++) slot[i] = hash01(i + 17 * o);
-        return slot;
-      });
+      this.basePositions(0, SLOT_T, this.tmpX, this.tmpY);
+      const { tx, ty } = bracketSlots(this.tmpX, this.tmpY, this.visibleCount(0, SLOT_T));
+      this.slots = [tx, ty];
     }
     return this.slots;
   }
@@ -641,6 +634,7 @@ export class AnnouncementSculpture implements SculptureFilm {
       m.round = false;
       m.union = false;
       m.moat = true;
+      m.hull = 0;
     }
     for (const s of this.sw) {
       s.on = false;
@@ -652,6 +646,8 @@ export class AnnouncementSculpture implements SculptureFilm {
     am.r = AMBER_R;
     am.x = 0;
     am.y = 0;
+    am.warm = 0;
+    am.morph = 0;
     this.echoForm = 0;
 
     // The calm outside field arrives with Silo, when control moves outside.
@@ -744,6 +740,8 @@ export class AnnouncementSculpture implements SculptureFilm {
     const am = this.amber;
     if (t < KEY_T) return;
     am.a = 1;
+    // The real key inside the computer is amber; pushed outside, it becomes Silo's control.
+    am.warm = 1 - seg(t, PUSH0, SEATED);
     if (t < SURGE_U0) {
       const f = this.frameA(t);
       am.x = f.cx + KEY0.x;
@@ -803,8 +801,7 @@ export class AnnouncementSculpture implements SculptureFilm {
     const ed = eIO(seg(t, GLIDE0, GLIDE1));
     am.x = lerp(mainDet.x, MC.x, ed);
     am.y = lerp(mainDet.y, MC.y, ed);
-    am.r = AMBER_R * (1 - seg(t, 58.18, 58.68));
-    if (am.r <= 0.05) am.a = 0;
+    am.morph = eIO(seg(t, 58.28, 59.08));
   }
 
   /** Offset of the control from the centre of the bare VM while it moves outside. */
@@ -914,21 +911,20 @@ export class AnnouncementSculpture implements SculptureFilm {
     // 3 · the forks fold back into the one computer
     if (t >= MERGE0 && t < MERGE1) for (const m of this.mem) if (m.on) m.union = true;
 
-    // 3 · the three boundaries open, once, into the arcs of the mark
+    // 3 · the primary boundary straightens into the hull of the mark and gives way to its two
+    // brackets; both extension boundaries fold into the core
     if (t >= OPEN0 - 0.2) {
       const open = eIO(seg(t, OPEN0, OPEN1));
-      const sg = eIO(seg(t, STROKE0, STROKE1));
+      const sg = seg(t, STROKE0, STROKE1);
       for (let o = 0; o < 3; o++) {
         const m = this.mem[o];
         if (!m.on) continue;
-        const [a0, sw] = arcAngles(MARK[o], open, ROT_SIGN[o] * markRot(t));
-        m.start = a0;
-        m.sweep = sw;
-        m.lw = lerp(0, strokeOf(K_MARK), sg);
-        m.offK = 1 - sg;
-        m.round = open > 0.001;
         m.moat = false;
-        if (o === 2) m.color = this.pal ? mix(this.pal.ink, this.pal.accent, seg(t, 58.78, 59.38)) : null;
+        if (o === 0) {
+          m.hull = open;
+          m.offK = 1 - open;
+          m.alpha *= 1 - sg;
+        } else m.alpha *= 1 - seg(t, OPEN0 - 0.2, OPEN0 + 0.4);
       }
     }
 
@@ -1185,26 +1181,22 @@ export class AnnouncementSculpture implements SculptureFilm {
         A.y[i] = lerp(A.y[i], fy + (A.y[i] - fy) * 0.5, s);
       }
     }
-    // Condense onto the boundaries, which open into the three arcs of the mark.
+    // The primary computer's agents condense into the two brackets of the mark and fuse into them;
+    // the extensions' agents fold into the core with their boundaries.
     if (t >= SLOT_T) {
-      const slots = this.ringSlots();
-      const form = eIO(seg(t, SLOT_T + 0.05, OPEN0));
-      const open = eIO(seg(t, OPEN0, OPEN1));
-      const band = seg(t, 58.43, 59.08) * 0.8 * strokeOf(K_MARK);
+      const [tx, ty] = this.ringSlots();
+      const form = eIO(seg(t, SLOT_T + 0.05, OPEN1));
       const shrink = 1 - seg(t, 58.93, 59.48);
       for (let o = 0; o < 3; o++) {
         const s = this.sw[o];
         if (!s.on) continue;
         const g = this.memGeo(o, t);
-        const [a0, sw] = arcAngles(MARK[o], open, ROT_SIGN[o] * markRot(t));
-        const slot = slots[o];
         for (let i = 0; i < NP; i++) {
-          const a = a0 + sw * slot[i];
-          const r = g.R + (hash01(i * 3 + o) - 0.5) * band;
-          s.x[i] = lerp(s.x[i], g.x + Math.cos(a) * r, form);
-          s.y[i] = lerp(s.y[i], g.y + Math.sin(a) * r, form);
-          s.size[i] *= shrink;
-          if (o === 2 && t >= 58.73) s.col[i] = 2;
+          const gx = o === 0 ? g.x + tx[i] * COL_S : g.x;
+          const gy = o === 0 ? g.y + ty[i] * COL_S : g.y;
+          s.x[i] = lerp(s.x[i], gx, form);
+          s.y[i] = lerp(s.y[i], gy, form);
+          s.size[i] *= o === 0 ? shrink : 1 - seg(t, 58.0, 58.7);
         }
         s.uniform = form;
       }
@@ -1238,6 +1230,8 @@ export class AnnouncementSculpture implements SculptureFilm {
     this.frontScale(P, t);
     this.frontEnding(P, t);
     this.frontClose(P, t);
+    const fuse = eIO(seg(t, 58.83, 59.53));
+    if (fuse > 0) paintBrackets(P, MC.x, MC.y, COL_S, P.pal.ink, fuse);
     this.paintAmber(P);
   }
 
@@ -1316,7 +1310,7 @@ export class AnnouncementSculpture implements SculptureFilm {
       }
       P.stroke(m.color ?? P.pal.ink, m.alpha, m.lw > P.BW ? m.lw : P.BW);
       c.lineCap = m.round ? 'round' : 'butt';
-      P.ring(m.x, m.y, m.R, m.start, m.sweep, m.flex, m.offK);
+      P.ring(m.x, m.y, m.R, m.start, m.sweep, m.flex, m.offK, m.hull);
       c.stroke();
       c.restore();
     });
@@ -1327,9 +1321,8 @@ export class AnnouncementSculpture implements SculptureFilm {
   private paintAmber(P: Painter) {
     const am = this.amber;
     if (am.a <= 0.003 || am.r <= 0.05) return;
-    P.fill(P.pal.accent, am.a);
-    P.disc(am.x, am.y, am.r);
-    P.ctx.globalAlpha = 1;
+    const color = am.warm > 0 ? mix(P.pal.accent, P.pal.warn, am.warm) : P.pal.accent;
+    paintCore(P, am.x, am.y, am.r, COL_CORE * COL_S, am.morph, color, am.a);
   }
 
   /** Short rail with a calibrated detent around the control, outside the computer. */
@@ -1348,7 +1341,7 @@ export class AnnouncementSculpture implements SculptureFilm {
   private ripple(P: Painter, x: number, y: number, t: number, t0: number, dur: number, r0: number, r1: number, color: RGB, alpha: number) {
     const u = seg(t, t0, t0 + dur);
     if (u <= 0 || u >= 1 || alpha <= 0.003) return;
-    P.stroke(color, (1 - u) * alpha, P.HW);
+    P.stroke(color, (1 - u) * alpha, color === P.pal.accent ? P.BW : P.HW);
     P.circle(x, y, lerp(r0, r1, eO(u)));
   }
 
@@ -1512,7 +1505,7 @@ export class AnnouncementSculpture implements SculptureFilm {
     const am = this.amber;
 
     // the real key sits inside, and the agents brush it
-    this.label(P, 'sk_live_••94a', am.x, am.y + 32, { align: 'center', color: pal.accentInk, alpha: seg(t, 12.1, 12.5) * (1 - seg(t, 14.4, 14.8)) });
+    this.label(P, 'sk_live_••94a', am.x, am.y + 32, { align: 'center', color: pal.warnInk, alpha: seg(t, 12.1, 12.5) * (1 - seg(t, 14.4, 14.8)) });
     for (const tt of TOUCH) this.ripple(P, am.x, am.y, t, tt, 0.5, 9, 26, pal.bad, 0.85);
 
     // calls leave straight through the bare wall, along a wire nothing guards
@@ -1569,7 +1562,7 @@ export class AnnouncementSculpture implements SculptureFilm {
     }
     if (t >= 20.1 && t < 30.45) {
       const g = this.geoA(t);
-      this.label(P, 'main', g.x, g.y - g.R + 42, { align: 'center', color: pal.muted, alpha: seg(t, 20.2, 20.7) * (1 - seg(t, 30.0, 30.4)) });
+      this.label(P, 'web-app', g.x, g.y - g.R + 42, { align: 'center', color: pal.muted, alpha: seg(t, 20.2, 20.7) * (1 - seg(t, 30.0, 30.4)) });
     }
     // full power inside, no reach outside
     if (t >= T_TYPE && t < 30.4) {
@@ -2078,7 +2071,7 @@ export class AnnouncementSculpture implements SculptureFilm {
   private frontClose(P: Painter, t: number) {
     if (t < 59.58) return;
     const pal = P.pal;
-    const base = MC.y + 3 * K_MARK + strokeOf(K_MARK) / 2;
+    const base = MC.y + COL_R + 10;
     P.text('Silo', MC.x, base + 82, { align: 'center', face: 'sans', size: 64, weight: 600, ls: -0.01, alpha: eO(seg(t, 59.63, 60.33)), halo: false });
     P.text('Free and open source', MC.x, base + 142, { align: 'center', size: 24, color: pal.muted, alpha: eO(seg(t, 59.98, 60.68)), halo: false });
     if (this.options.exportMode) {
@@ -2157,20 +2150,22 @@ export class AnnouncementSculpture implements SculptureFilm {
     this.paintField(P, fieldImg, 1);
     paintPointerField(P, pointer, [{ x: POSTER.x, y: POSTER.y, R: POSTER.R }], rxn.controlFocus);
 
-    // Whisper-thin outer guard arcs echoing the 3:2:1 mark around the boundary.
+    // A whisper-thin octagonal hull around the boundary, the aperture of the mark, opening on the
+    // side of the control.
     const guardBoost = rxn.controlFocus * 0.22;
-    const slowRot = m * 0.018 * this.calm;
-    c.lineCap = 'round';
-    for (let j = 0; j < 2; j++) {
-      const mk = MARK[j];
-      const [st, sw] = arcAngles(mk, 1, slowRot * (j === 0 ? 1 : -1.25));
-      const rArc = POSTER.R + (j === 0 ? 52 : 26) - rxn.controlFocus * (j === 0 ? 7 : 4);
-      P.stroke(mix(pal.wire, pal.accentInk, rxn.controlFocus * 0.65), (j === 0 ? 0.2 : 0.28) + guardBoost, P.HW);
-      c.beginPath();
-      c.arc(POSTER.x, POSTER.y, rArc, st, st + sw);
-      c.stroke();
+    const hullR = POSTER.R + 40 - rxn.controlFocus * 6;
+    const open = 0.42;
+    P.stroke(mix(pal.wire, pal.ink, rxn.controlFocus * 0.5), 0.22 + guardBoost, P.HW);
+    c.beginPath();
+    for (let j = 0; j <= 180; j++) {
+      const a = open / 2 + ((TAU - open) * j) / 180;
+      const r = hullR * hullK(a);
+      const x = POSTER.x + Math.cos(a) * r;
+      const y = POSTER.y + Math.sin(a) * r;
+      if (j) c.lineTo(x, y);
+      else c.moveTo(x, y);
     }
-    c.lineCap = 'butt';
+    c.stroke();
 
     this.paintSwarms(P);
     this.paintMembranes(P);
@@ -2187,7 +2182,7 @@ export class AnnouncementSculpture implements SculptureFilm {
     // The control, outside, in its detent on a short rail.
     this.rail(P, ax, POSTER.y, 70, 60, 9, 1);
     if (rxn.controlFocus > 0.02) {
-      P.stroke(pal.accent, rxn.controlFocus * 0.7, P.HW * 1.1);
+      P.stroke(pal.accent, rxn.controlFocus * 0.7, P.BW);
       P.circle(ax, POSTER.y, AMBER_R + 11 + 5 * Math.sin(m * 3.5) * rxn.controlFocus);
     }
     this.amber.x = ax;

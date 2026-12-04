@@ -5,6 +5,7 @@ import type { PillarGroup, Plan, ProposalKind, Row } from './plan';
 import type { FeatureLens } from './routes';
 import { Thread } from './Thread';
 import type { PendingProposal, Workshop } from './useWorkshop';
+import { UpMark } from './UpMark';
 
 function sortFeatures(rows: Row[]): Row[] {
   const rank = (row: Row) => {
@@ -284,7 +285,7 @@ export function FeaturesView({
                           <i className={`ws-pip ${featurePip(feat)}`} />
                           <span className="ws-pf-nm">{feat.name}</span>
                           <span className={`ws-pf-tag${isBuilt ? ' is-built' : ''}`}>
-                            {isBuilt ? 'Built' : votes ? `👍 ${votes}` : ''}
+                            {isBuilt ? 'Built' : votes ? <><UpMark />{votes}</> : ''}
                           </span>
                         </button>
                       );
@@ -365,7 +366,7 @@ function FeatureRowList({
                 {isProposal && row.author ? <span> — by {row.author}</span> : partTitle ? <span> — {partTitle}</span> : null}
               </span>
               <span className="ws-row-end">
-                {votes ? <span className="ws-hint">👍 {votes}</span> : null}
+                {votes ? <span className="ws-hint ws-votes"><UpMark />{votes}</span> : null}
                 <span className={`ws-tag${row.status === 'built' ? ' is-built' : row.release || isProposal ? ' is-open' : ''}`}>
                   {isProposal ? 'Proposed' : featureBadge(row)}
                 </span>
@@ -449,7 +450,7 @@ export function ProposalsList({
                 {row.author ? <span> — by {row.author}{row.date ? ` · ${relativeTime(row.date)}` : ''}</span> : null}
               </span>
               <span className="ws-row-end">
-                {votes ? <span className="ws-hint">👍 {votes}</span> : null}
+                {votes ? <span className="ws-hint ws-votes"><UpMark />{votes}</span> : null}
                 {row.comments ? <span className="ws-hint">💬 {row.comments}</span> : null}
                 <span className={`ws-tag${row.status === 'built' ? ' is-built' : ' is-open'}`}>
                   {row.status === 'built' ? 'Built' : row.status === 'dropped' ? 'Declined' : 'Proposed'}

@@ -1,41 +1,7 @@
-/* Home page layout, trilogy video stage, schematics and feature grids.
-   Uses only the shared theme tokens from site.css so light and dark themes stay consistent. */
-
-.title {
-  font: italic 24px/1.25 var(--serif);
-  letter-spacing: -0.016em;
-  color: var(--ink);
-}
-
-/* Workshop strip */
-.strip {
-  display: flex;
-  align-items: center;
-  gap: 6px 18px;
-  padding: 6px var(--gutter);
-  background: var(--accent-wash);
-}
-.strip:hover {
-  color: inherit;
-}
-.strip:hover .button,
-.strip:focus-visible .button {
-  background: var(--accent-hover);
-}
-.strip:focus-visible {
-  outline-offset: -3px;
-}
-.strip-name {
-  font: italic 17px/1.3 var(--serif);
-  letter-spacing: -0.3px;
-  flex-shrink: 0;
-}
-.strip-line {
-  flex: 1;
-  font-size: 14px;
-  line-height: 1.5;
-  text-wrap: pretty;
-}
+/* Home page, inside the site's hairline frame: the hero and its walkthrough stage; today and with
+   Silo on one split canvas; the four primitives on one canvas under their tabs; the core and its
+   extensions; then the closing row and the notice.
+   Uses only the shared theme tokens from site.css so light and dark stay consistent. */
 
 /* Hero & live trilogy stage: borderless on --paper so scenes sit directly inside the page. */
 .hero {
@@ -62,9 +28,9 @@
   opacity: 1;
 }
 .hero h1 {
-  font: italic 38px/1.14 var(--serif);
-  letter-spacing: -0.022em;
-  color: var(--accent-ink);
+  font: italic 400 38px/1.14 var(--serif);
+  letter-spacing: -0.02em;
+  color: var(--ink);
   text-wrap: balance;
 }
 .pitch {
@@ -129,7 +95,7 @@
   font: 500 clamp(13px, 1.35vw, 16px) / 1.35 var(--sans);
   text-align: center;
   text-wrap: balance;
-  box-shadow: 0 6px 20px color-mix(in srgb, var(--ink) 12%, transparent);
+  box-shadow: var(--shadow-md);
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.14s, transform 0.16s, bottom 0.14s;
@@ -149,17 +115,17 @@
 .has-js .stage .stage-play {
   position: absolute;
   left: 50%;
-  bottom: 12px;
+  bottom: 22px;
   z-index: 3;
   display: inline-flex;
   align-items: center;
   gap: 11px;
   padding: 8px 16px 8px 10px;
-  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  border: 1px solid var(--line);
   border-radius: 4px;
   background: var(--surface);
   color: var(--ink);
-  box-shadow: 0 8px 24px color-mix(in srgb, var(--ink) 12%, transparent);
+  box-shadow: var(--shadow-sm);
   text-align: left;
   opacity: 0;
   visibility: hidden;
@@ -175,9 +141,9 @@
 }
 .has-js .stage.is-idle .stage-play:hover {
   background: var(--surface-hover);
-  border-color: var(--accent);
+  border-color: var(--wire);
   transform: translate(-50%, -1px);
-  box-shadow: 0 10px 28px color-mix(in srgb, var(--ink) 16%, transparent);
+  box-shadow: var(--shadow-md);
 }
 .stage-play-disc {
   display: grid;
@@ -185,8 +151,8 @@
   width: 34px;
   height: 34px;
   border-radius: 3px;
-  background: var(--accent);
-  color: var(--on-accent);
+  background: var(--ink);
+  color: var(--paper);
   flex-shrink: 0;
 }
 .stage-play-icon {
@@ -347,7 +313,7 @@
   color: var(--ink);
   font: 11.5px/1.3 var(--mono);
   white-space: nowrap;
-  box-shadow: 0 4px 12px color-mix(in srgb, var(--ink) 12%, transparent);
+  box-shadow: var(--shadow-sm);
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.12s;
@@ -375,6 +341,7 @@
 }
 .stage-bar-right {
   margin-left: auto;
+  transition: opacity 0.18s;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -505,7 +472,7 @@
   border: 1px solid var(--line);
   border-radius: 5px;
   background: var(--paper);
-  box-shadow: 0 8px 24px color-mix(in srgb, var(--ink) 14%, transparent);
+  box-shadow: var(--shadow-md);
   z-index: 25;
 }
 .stage-chapter-item {
@@ -705,7 +672,7 @@
   display: none;
 }
 
-/* Two-film switcher bar: flush inside .page-shell */
+/* Two-film switcher bar: flush inside the frame */
 .reel-tabs {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -787,347 +754,312 @@
   text-underline-offset: 2px;
 }
 
-/* Shared section band header */
+
+
+/* ---------- Bands below the hero ---------- */
 .band-head {
-  padding: 28px var(--gutter) 22px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  padding: 16px var(--gutter);
+  border-bottom: 1px solid var(--line);
 }
-.band-head-wide {
-  max-width: 780px;
+.band-title {
+  font: italic 400 24px/1.25 var(--serif);
+  letter-spacing: -0.014em;
+  color: var(--ink);
 }
-.band-lead {
-  margin-top: 10px;
-  font-size: 15px;
+
+.control,
+.prims {
+  --ledger-num: 32px;
+  --ledger-gap: 20px;
+  --ledger-name: 168px;
+  --ledger-spine-x: calc(var(--gutter) + var(--ledger-num) / 2);
+  --ledger-tint: color-mix(in srgb, var(--accent) 4%, var(--paper));
+}
+
+/* Today and with Silo side by side on the hairline grid. */
+.sides {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(3, auto);
+}
+.side {
+  display: grid;
+  grid-row: span 3;
+  grid-template-rows: subgrid;
+  row-gap: 8px;
+  align-content: start;
+  padding: 18px var(--gutter) 22px;
+}
+.side.is-silo {
+  position: relative;
+  background: var(--surface);
+  border-left: 1px solid var(--line);
+}
+/* Silo's side: one petrol edge, drawn over the hairline. */
+.side.is-silo::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -1px;
+  width: 2px;
+  background: var(--accent);
+}
+.side-tag {
+  font: 12px/18px var(--mono);
+  color: var(--muted);
+}
+.is-silo .side-tag {
+  color: var(--accent-ink);
+}
+.side-title {
+  font-size: 17px;
+  font-weight: 500;
+  line-height: 1.35;
+  letter-spacing: -0.005em;
+  color: var(--ink);
+}
+.side-text {
+  max-width: 64ch;
+  font-size: 14px;
   line-height: 1.6;
   color: var(--muted);
   text-wrap: pretty;
 }
+.side-text b {
+  font-weight: 500;
+  color: color-mix(in srgb, var(--ink) 80%, var(--muted));
+}
 
-/* Section 2: Auto-mode vs Silo comparison */
-.cmp-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1px;
-  border-top: 1px solid var(--line);
-  background: var(--line);
-}
-.cmp-card {
-  display: flex;
-  flex-direction: column;
-  padding: 20px var(--gutter) 24px;
-  background: var(--paper);
-}
-.cmp-silo {
-  background: var(--surface);
-}
-.cmp-label {
-  font: 12px/1.4 var(--mono);
-  color: var(--muted);
-  margin-bottom: 12px;
-}
-.cmp-accent {
-  color: var(--accent-ink);
-}
-.cmp-card h3 {
-  margin-top: 16px;
-  font: 20px/1.3 var(--serif);
-  letter-spacing: -0.012em;
+/* A phrase that leads to its primitive row below: ink, with a faint hairline that turns petrol. */
+.prim-link {
+  font-weight: 500;
   color: var(--ink);
-  text-wrap: balance;
+  border-bottom: 1px solid color-mix(in srgb, var(--wire) 45%, transparent);
+  transition: border-color 0.18s ease;
+}
+.prim-link:hover,
+.prim-link:focus-visible {
+  color: var(--ink);
+  border-bottom-color: var(--accent);
+}
+.prim-link:focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 3px;
+  border-radius: 2px;
 }
 
-/* Section 3: 4-card architectural primitive grid (2 x 2) + compact spec strip */
-.feat-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1px;
+/* The four primitives and the core: one spine down the number column into Silo's mark. */
+.ledger {
   margin: 0;
   padding: 0;
   list-style: none;
-  border-top: 1px solid var(--line);
+}
+.ledger-row,
+.core-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: var(--ledger-num) var(--ledger-name) minmax(0, 1fr);
+  column-gap: var(--ledger-gap);
+  align-items: start;
+  padding: 16px var(--gutter) 17px;
+}
+.ledger-row {
+  transition:
+    background-color 0.18s ease,
+    box-shadow 0.18s ease;
+}
+.ledger-row > *,
+.core-row > * {
+  position: relative;
+  z-index: 1;
+}
+.ledger-row + .ledger-row::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: calc(var(--gutter) + var(--ledger-num) + var(--ledger-gap) / 2);
+  height: 1px;
   background: var(--line);
+  z-index: 2;
 }
-.feat-card {
-  display: flex;
-  flex-direction: column;
-  background: var(--paper);
-  min-width: 0;
+.ledger-row::after,
+.core-row::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--ledger-spine-x) - 0.5px);
+  width: 1px;
+  background:
+    linear-gradient(var(--wire), var(--wire)) top / 1px 12px no-repeat,
+    linear-gradient(var(--wire), var(--wire)) bottom / 1px calc(100% - 44px) no-repeat;
+  z-index: 0;
 }
-.feat-card .diagram {
-  padding: 16px var(--gutter) 12px;
-  border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, var(--paper));
-  background: color-mix(in srgb, var(--surface) 65%, var(--paper));
+.ledger-row:first-child::after {
+  background: linear-gradient(var(--wire), var(--wire)) bottom / 1px calc(100% - 44px) no-repeat;
 }
-.feat-copy {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  padding: 18px var(--gutter) 22px;
+.core-row::after {
+  bottom: auto;
+  height: 22px;
+  background: var(--wire);
 }
-.card-tag {
-  font: 12px/1.4 var(--mono);
+.ledger-num {
+  display: block;
+  font: 12px/22px var(--mono);
+  text-align: center;
   color: var(--accent-ink);
+  transition: color 0.18s ease;
 }
-.feat-copy h3 {
-  margin-top: 7px;
-  font: 20px/1.3 var(--serif);
-  letter-spacing: -0.012em;
+.ledger-name {
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 22px;
+  letter-spacing: -0.005em;
   color: var(--ink);
-  text-wrap: balance;
 }
-.card-body {
-  margin-top: 8px;
+.ledger-body {
+  max-width: 74ch;
+  padding-top: 1px;
   font-size: 14px;
-  line-height: 1.62;
+  line-height: 1.58;
   color: var(--muted);
   text-wrap: pretty;
 }
-.spec-strip {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 6px 16px;
-  padding: 11px var(--gutter);
-  border-top: 1px solid var(--line);
-  background: var(--surface);
-  font-size: 13.5px;
-  line-height: 1.5;
-  color: var(--muted);
-}
-.spec-label {
-  font: 12px/1.4 var(--mono);
-  color: var(--accent-ink);
-  flex-shrink: 0;
-}
-.spec-text {
-  text-wrap: pretty;
+.ledger-body b {
+  font-weight: 500;
+  color: var(--ink);
+  white-space: nowrap;
 }
 
-/* Section 4: Extensible core & 3 explicit example extensions */
-.ext-subhead {
-  padding: 10px var(--gutter);
-  border-top: 1px solid var(--line);
-  background: var(--surface);
-  font: 12px/1.5 var(--mono);
-  color: var(--accent-ink);
+/* While a link above points at a row: a petrol edge, a faint tint and the number in ink. */
+main:has(a[href="#prim-01"]:is(:hover, :focus-visible)) #prim-01,
+main:has(a[href="#prim-02"]:is(:hover, :focus-visible)) #prim-02,
+main:has(a[href="#prim-03"]:is(:hover, :focus-visible)) #prim-03,
+main:has(a[href="#prim-04"]:is(:hover, :focus-visible)) #prim-04 {
+  background-color: var(--ledger-tint);
+  box-shadow: inset 2px 0 0 var(--accent);
 }
-.ext-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 1px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  border-top: 1px solid var(--line);
-  background: var(--line);
-}
-.ext-card {
-  display: flex;
-  flex-direction: column;
-  padding: 18px var(--gutter) 22px;
-  background: var(--paper);
-  min-width: 0;
-}
-.ext-badge {
-  margin-top: 14px;
-  font: 12px/1.4 var(--mono);
-  color: var(--accent-ink);
-}
-.ext-card h3 {
-  margin-top: 5px;
-  font: 19px/1.3 var(--serif);
-  letter-spacing: -0.01em;
+main:has(a[href="#prim-01"]:is(:hover, :focus-visible)) #prim-01 .ledger-num,
+main:has(a[href="#prim-02"]:is(:hover, :focus-visible)) #prim-02 .ledger-num,
+main:has(a[href="#prim-03"]:is(:hover, :focus-visible)) #prim-03 .ledger-num,
+main:has(a[href="#prim-04"]:is(:hover, :focus-visible)) #prim-04 .ledger-num {
   color: var(--ink);
 }
+/* After a click the row is marked once, holds briefly, then fades back to the paper. */
+.ledger-row.is-ping {
+  animation: ledger-ping 0.85s ease-out;
+}
+.ledger-row.is-ping .ledger-num {
+  animation: ledger-ping-num 0.85s ease-out;
+}
+@keyframes ledger-ping {
+  0%,
+  30% {
+    background-color: var(--ledger-tint);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: inset 2px 0 0 transparent;
+  }
+}
+@keyframes ledger-ping-num {
+  0%,
+  30% {
+    color: var(--ink);
+  }
+  100% {
+    color: var(--accent-ink);
+  }
+}
 
-/* Section 5: Compact closing strip */
+/* The core: the four primitives meet at Silo's mark, on the surface. */
+.core-row {
+  row-gap: 6px;
+  padding-top: 18px;
+  padding-bottom: 20px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+.core-num {
+  display: grid;
+  place-items: center;
+  height: 26px;
+}
+.core-mark {
+  width: 18px;
+  height: 18px;
+  color: var(--ink);
+}
+.core-title {
+  grid-column: 2 / 4;
+  font: italic 400 22px/26px var(--serif);
+  letter-spacing: -0.014em;
+  color: var(--ink);
+}
+.core-row .ledger-body {
+  grid-column: 2 / 4;
+  max-width: 96ch;
+}
+
+/* Closing: one line and one action. */
 .closing {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 20px 32px;
-  padding: 26px var(--gutter) 28px;
-}
-.closing-copy {
-  max-width: 520px;
-}
-.closing-actions {
-  display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-  flex-shrink: 0;
+  gap: 14px 32px;
+  padding: 20px var(--gutter);
 }
-
-/* Inline architectural schematics (pure theme CSS tokens) */
-.diagram {
-  width: 100%;
-}
-.diagram svg {
-  display: block;
-  width: 100%;
-  height: auto;
-}
-.diagram-compact {
-  padding-bottom: 4px;
-  border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, var(--paper));
-}
-.diagram text {
-  white-space: pre;
-}
-.d-title {
-  font: 500 13px var(--sans);
-  fill: var(--ink);
-}
-.d-mono {
-  font: 11.4px var(--mono);
-  fill: var(--ink);
-}
-.d-muted {
-  fill: var(--muted);
-}
-.d-hot {
-  fill: var(--accent-ink);
-}
-.d-on-accent {
-  fill: var(--on-accent);
-}
-.d-box {
-  fill: var(--surface);
-  stroke: var(--ink);
-  stroke-width: 1.35;
-}
-.d-back {
-  fill: var(--paper);
-  stroke: var(--wire);
-  stroke-width: 1.2;
-}
-.d-chip {
-  fill: var(--paper);
-  stroke: var(--wire);
-  stroke-width: 1.15;
-}
-.d-accent-box {
-  fill: var(--accent-wash);
-  stroke: var(--accent);
-  stroke-width: 1.35;
-}
-.d-pill-accent {
-  fill: var(--accent);
-}
-.d-dashed {
-  stroke-dasharray: 5 4;
-  stroke: var(--wire);
-}
-.d-boundary {
-  fill: none;
-  stroke: var(--accent);
-  stroke-width: 2.4;
-  stroke-linecap: round;
-}
-.d-wire {
-  fill: none;
-  stroke: var(--wire);
-  stroke-width: 1.4;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-.d-wire-hot {
-  fill: none;
-  stroke: var(--accent);
-  stroke-width: 1.8;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-.d-hair {
-  fill: none;
-  stroke: var(--line);
-  stroke-width: 1;
-}
-.d-bar {
-  fill: color-mix(in srgb, var(--wire) 38%, var(--paper));
-}
-.d-dot {
-  fill: var(--ink);
-}
-.d-dot-muted {
-  fill: var(--wire);
-}
-.d-dot-hot {
-  fill: var(--accent);
-}
-.d-diamond-hot {
-  fill: var(--accent);
-}
-.d-diamond-open {
-  fill: var(--surface);
-  stroke: var(--ink);
-  stroke-width: 1.4;
-}
-.d-cursor {
-  fill: var(--accent);
-  stroke: var(--surface);
-  stroke-width: 1.1;
-  stroke-linejoin: round;
-}
-.d-sim {
-  fill: var(--ink);
-}
-.d-sim-text {
-  fill: var(--paper);
-}
-
-:root[data-theme="dark"] .d-bar {
-  fill: color-mix(in srgb, var(--wire) 72%, var(--paper));
-}
-:root[data-theme="dark"] .d-box {
-  stroke: var(--wire);
-}
-:root[data-theme="dark"] .d-accent-box {
-  stroke: var(--accent);
-}
-:root[data-theme="dark"] .d-sim {
-  fill: var(--paper);
-  stroke: var(--wire);
-  stroke-width: 1.1;
-}
-:root[data-theme="dark"] .d-sim-text {
-  fill: var(--ink);
-}
-
-/* Development notice */
-.notice {
-  display: grid;
-  grid-template-columns: 1fr 2fr;
-  padding: 20px 0 22px;
+.closing-body {
+  margin-top: 4px;
   font-size: 14px;
-  line-height: 1.6;
+  line-height: 1.5;
   color: var(--muted);
 }
-.notice p {
-  padding: 0 var(--gutter);
-  text-wrap: pretty;
+/* The heavy-development notice: a quiet row; an amber dot says it waits for you. */
+.notice {
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr);
+  gap: 4px 0;
+  padding: 12px var(--gutter);
+  font-size: 13.5px;
+  line-height: 1.55;
 }
 .notice-label {
-  font: 12px/1.9 var(--mono);
-  color: var(--accent-ink);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font: 12px/1.5 var(--mono);
+  color: var(--warn-ink);
 }
-.mark {
-  display: inline-block;
+.notice-dot {
   width: 6px;
   height: 6px;
-  margin-right: 10px;
-  transform: translateY(-1px) rotate(45deg);
-  border: 1px solid var(--accent);
+  border-radius: 50%;
+  background: var(--warn);
+  flex: none;
+}
+.notice-body {
+  color: var(--muted);
+  text-wrap: pretty;
 }
 
-/* Responsive adjustments */
+/* ---------- Narrower windows ---------- */
 @media (max-height: 820px) and (min-width: 900px) {
   .hero {
     padding-top: 12px;
     gap: 8px;
   }
   .hero h1 {
-    font-size: 32px;
+    font-size: 34px;
   }
   .pitch {
     margin-top: 4px;
@@ -1145,19 +1077,58 @@
   }
 }
 
-@media (max-width: 900px) {
-  .cmp-grid,
-  .feat-grid,
-  .ext-grid,
-  .notice {
-    grid-template-columns: 1fr;
-  }
-  .closing {
-    flex-direction: column;
-    align-items: flex-start;
-  }
-  .notice {
+
+@media (max-width: 1023px) {
+  .ledger-row,
+  .core-row {
+    grid-template-columns: var(--ledger-num) minmax(0, 1fr);
     row-gap: 4px;
+  }
+  .ledger-name,
+  .ledger-row .ledger-body,
+  .core-title,
+  .core-row .ledger-body {
+    grid-column: 2;
+  }
+}
+@media (max-width: 760px) {
+  .sides {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+  }
+  .side {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .side.is-silo {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+  .side.is-silo::before {
+    top: -1px;
+    bottom: 0;
+    left: 0;
+  }
+}
+@media (max-width: 640px) {
+  .control,
+  .prims {
+    --ledger-num: 24px;
+    --ledger-gap: 14px;
+  }
+  .side-title {
+    font-size: 16px;
+  }
+  .core-title {
+    font-size: 20px;
+    line-height: 25px;
+  }
+  .band-title {
+    font-size: 22px;
+  }
+  .notice {
+    grid-template-columns: minmax(0, 1fr);
   }
   .reel-tabs {
     grid-template-columns: 1fr;
@@ -1179,7 +1150,7 @@
   }
   .hero h1 {
     font-size: 30px;
-    letter-spacing: -0.018em;
+    letter-spacing: -0.02em;
   }
   .pitch {
     margin-top: 8px;
@@ -1191,13 +1162,13 @@
   .stage-frame {
     padding: 0 6px;
   }
-  /* Move Play cleanly into the control rail on phones so nothing covers the diagram */
+  /* Play moves into the control rail on phones so nothing covers the diagram */
   .has-js .stage.is-idle .stage-play {
     display: none;
   }
   .stage.is-idle .stage-toggle {
-    background: var(--accent);
-    color: var(--on-accent);
+    background: var(--ink);
+    color: var(--paper);
     padding: 0 11px;
     gap: 6px;
   }
@@ -1227,7 +1198,7 @@
   .stage-btn {
     padding: 0 6px;
   }
-  /* Reserved two-line subtitle slot below the stage on phones (never covers the canvas) */
+  /* A reserved two-line subtitle slot below the stage on phones (never covers the canvas) */
   .stage-sub {
     position: static;
     transform: none;
@@ -1255,23 +1226,6 @@
   }
   .stage.is-scrub-active .stage-sub {
     bottom: auto;
-  }
-  .strip {
-    flex-wrap: wrap;
-    padding: 11px var(--gutter) 13px;
-  }
-  .strip-line {
-    flex: 1 0 100%;
-    order: 3;
-  }
-  .strip .button {
-    margin-left: auto;
-  }
-  .band-head {
-    padding: 22px var(--gutter) 16px;
-  }
-  .title {
-    font-size: 22px;
   }
 }
 
@@ -1336,7 +1290,11 @@
   .stage-ticks,
   .stage-tip,
   .stage-transcript-line,
-  .reel-tab {
+  .reel-tab,
+  .ledger-row,
+  .ledger-num,
+  .prim-link,
+  .stage-bar-right {
     transition: none !important;
   }
   .stage.is-buffering .stage-scrub-buffer::before {
@@ -1345,4 +1303,13 @@
     width: 100%;
     opacity: 0.35;
   }
+}
+
+/* Before playback starts, the player's secondary controls stay quiet. */
+.stage.is-idle .stage-bar-right {
+  opacity: 0.55;
+}
+.stage.is-idle .stage-bar-right:hover,
+.stage.is-idle .stage-bar-right:focus-within {
+  opacity: 1;
 }

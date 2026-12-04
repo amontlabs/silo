@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { VIDEO_ORDER, VIDEOS, formatClock, mountStage, videoFromQuery } from './home';
+import { VIDEO_ORDER, VIDEOS, formatClock, mountPrimitiveLinks, mountStage, videoFromQuery } from './home';
 
 const read = (file: string) => readFileSync(join(process.cwd(), file), 'utf8');
 const html = read('index.html');
@@ -43,24 +43,16 @@ describe('the home page', () => {
     expect(doc.querySelector('meta[property="og:title"]')?.getAttribute('content')).toBe('Silo');
   });
 
-  it('orders the Workshop strip, hero stage, shift, features, extensions, deeper links and notice', () => {
-    const blocks = [...doc.querySelectorAll('main > *')].map((node) => `${node.tagName}.${node.className.split(' ')[0]}`);
-    expect(blocks).toEqual([
-      'A.strip',
-      'SECTION.hero',
-      'SECTION.band',
-      'SECTION.band',
-      'SECTION.band',
-      'SECTION.band',
-      'DIV.notice',
-    ]);
-    expect([...doc.querySelectorAll('main > section[id]')].map((el) => el.id)).toEqual([
-      'model',
-      'features',
-      'extensions',
-      'deeper',
-    ]);
-    expect(doc.querySelector('main > a.strip')?.getAttribute('href')).toBe('/workshop');
+  it('sits in the hairline frame: hero, control, primitives, closing and notice as joint rows above a flush footer', () => {
+    expect(doc.querySelector('body > .page-shell > header.site-header.joint')).not.toBeNull();
+    expect(doc.querySelector('body > .page-shell > footer.site-footer:not(.joint)')).not.toBeNull();
+    const blocks = [...doc.querySelectorAll('main > *')].map((node) => `${node.tagName}.${node.className}`);
+    expect(blocks).toEqual(['SECTION.hero joint', 'SECTION.control joint', 'SECTION.prims joint', 'SECTION.closing joint', 'DIV.notice joint']);
+    expect(doc.querySelector('.strip, .band, .spec-strip, .explorer, [data-instrument], .axis, .steps, .compare-stage, .prim-deck, .core-canvas')).toBeNull();
+    expect(html).not.toMatch(/zero lock-in/);
+    // the hero's stage keeps its own canvas; nothing below docks it
+    expect(doc.querySelectorAll('[data-stage-canvas]')).toHaveLength(1);
+    expect(doc.querySelector('[data-video-stage] [data-stage-viewport] [data-stage-canvas]')).not.toBeNull();
     expect([...doc.querySelectorAll('script[type="module"]')].map((node) => node.getAttribute('src'))).toEqual(['/src/home.ts']);
   });
 
@@ -77,44 +69,65 @@ describe('the home page', () => {
     expect(text('[data-video-tab] .reel-time')).toEqual(['2:41', '4:21']);
   });
 
-  it('keeps domain policy like spend budgets and package age in the extensions band, not the core rules card', () => {
-    const featCards = [...doc.querySelectorAll('.feat-grid > li.feat-card')];
-    const rulesCardText = featCards[2]?.textContent ?? '';
-    expect(rulesCardText).not.toMatch(/spend|package age|\$25/i);
-    const extLead = doc.querySelector('#extensions .band-lead')?.textContent ?? '';
-    expect(extLead).toMatch(/spend budgets/i);
-    expect(extLead).toMatch(/package-age/i);
-    expect(doc.querySelector('main')?.textContent ?? '').not.toMatch(/\bjbd2\b|boundary TLS/i);
+  it('contrasts today inside with Silo outside and links straight to the four primitive rows', () => {
+    expect(text('#control-title')).toEqual(["Control outside the agent's reach"]);
+    expect(text('.side-tag')).toEqual(['today · inside', 'with silo · outside']);
+    expect(doc.querySelectorAll('.side')).toHaveLength(2);
+    expect(doc.querySelectorAll('.side.is-silo')).toHaveLength(1);
+    const links = [...doc.querySelectorAll<HTMLAnchorElement>('.side.is-silo a.prim-link')];
+    expect(links.map((a) => a.getAttribute('href'))).toEqual(['#prim-01', '#prim-02', '#prim-03', '#prim-04']);
   });
 
-  it('presents the shift, four primitive cards, three explicit example extensions and closing actions', () => {
-    expect(text('.cmp-label')).toEqual(['today · inside the environment', 'silo · outside the computer']);
-    expect(text('.feat-grid .card-tag')).toEqual([
-      'computers',
-      'outside record',
-      'boundary',
-      'rewind & forks',
-    ]);
-    expect(doc.querySelectorAll('.feat-grid > li.feat-card')).toHaveLength(4);
-    expect(doc.querySelectorAll('.feat-grid .diagram svg[aria-hidden="true"]')).toHaveLength(4);
-
-    expect(text('.ext-subhead')).toEqual(['Example extensions built upon the primitives']);
-    expect(text('.ext-grid .ext-badge')).toEqual(['example 01', 'example 02', 'example 03']);
-    expect(text('.ext-grid h3')).toEqual(['Auto-mode, inverted', 'Claims vs. facts', 'Deploy guard']);
-    expect(doc.querySelectorAll('.ext-grid .diagram svg[aria-hidden="true"]')).toHaveLength(3);
-
-    expect(text('.closing-actions .button span')).toEqual([
-      'Open Workshop',
-      'Product overview (2:41)',
-      'Technical overview (4:21)',
-    ]);
+  it('lists the four primitives in one ledger culminating in the core and extensions row', () => {
+    expect(text('#prim-title')).toEqual(['The four primitives']);
+    expect(text('.ledger-row .ledger-num')).toEqual(['01', '02', '03', '04']);
+    expect(text('.ledger-row .ledger-name')).toEqual(['Computers', 'Outside record', 'Rules & secrets', 'Rewind & forks']);
+    const rulesText = doc.querySelector('#prim-03')?.textContent ?? '';
+    expect(rulesText).not.toMatch(/spend|package age|\$25|precaution/i);
+    expect(doc.querySelector('main')?.textContent ?? '').not.toMatch(/\bjbd2\b|boundary TLS|hash-chained/i);
+    expect(text('#core-title')).toEqual(['Small composable core, isolated extensions']);
+    expect(doc.querySelector('.core-row svg.core-mark use')?.getAttribute('href')).toBe('#silo');
+    const coreText = doc.querySelector('.core-row .ledger-body')?.textContent ?? '';
+    expect(coreText).toMatch(/spend budgets/i);
+    expect(coreText).toMatch(/deploy guards/i);
   });
 
-  it('has the shared header and footer navigation', () => {
+  it('pings the target primitive row on click without mutating the URL hash', () => {
+    document.body.innerHTML = parse(html).body.innerHTML;
+    const row = document.getElementById('prim-03')!;
+    row.getBoundingClientRect = () =>
+      ({ top: 100, bottom: 200, left: 0, right: 800, width: 800, height: 100, x: 0, y: 100, toJSON: () => ({}) }) as DOMRect;
+    const dispose = mountPrimitiveLinks(document);
+    document.querySelector<HTMLAnchorElement>('a.prim-link[href="#prim-03"]')!.click();
+    expect(row.classList.contains('is-ping')).toBe(true);
+    expect(window.location.hash).toBe('');
+    row.dispatchEvent(new Event('animationend'));
+    expect(row.classList.contains('is-ping')).toBe(false);
+    dispose();
+  });
+
+  it('ends on one plain closing action and heavy-development notice with dark-safe shadows', () => {
+    expect(text('#deeper-title')).toEqual(['Built in the open']);
+    expect(text('#deeper .closing-body')).toEqual(['See the architecture map, the guarantees checked in code and the open decisions in the Workshop.']);
+    expect(text('#deeper .button span')).toEqual(['Open Workshop']);
+    expect(doc.querySelector('#deeper svg:not(.go)')).toBeNull();
+    expect(doc.querySelector('.notice .notice-dot')).not.toBeNull();
+    expect(css).not.toMatch(/warn-wash/);
+    // shadows come from tokens that stay dark in both themes, never from the ink colour
+    expect(css).not.toMatch(/box-shadow:[^;]*var\(--ink\)/);
+  });
+
+  it('has the shared header and flush footer navigation on both Home and Workshop', () => {
     const links = [...doc.querySelectorAll('.site-header nav a')];
     expect(links.map((link) => link.textContent?.trim())).toEqual(['Workshop', 'GitHub']);
     expect(links.map((link) => link.getAttribute('href'))).toEqual(['/workshop', 'https://github.com/amontlabs/silo']);
-    expect(text('.site-footer nav a')).toEqual(['Workshop', 'GitHub', 'Report an issue']);
+    const wsDoc = parse(workshop);
+    expect(wsDoc.querySelector('main.workshop.joint')).not.toBeNull();
+    for (const pageDoc of [doc, wsDoc]) {
+      expect(pageDoc.querySelector('footer.site-footer:not(.joint)')).not.toBeNull();
+      expect(text('.site-footer .footer-meta a', pageDoc)).toEqual(['Amont Labs', 'MIT License']);
+      expect(text('.site-footer nav a', pageDoc)).toEqual(['Security', 'Report an issue']);
+    }
   });
 
   it('uses only bundled glyphs and respects the writing guide vocabulary', () => {
@@ -126,7 +139,7 @@ describe('the home page', () => {
   it('takes every colour in main, style.css, home.ts and trilogy films from theme CSS variables', () => {
     const mainMarkup = html.slice(html.indexOf('<main'));
     expect(mainMarkup).not.toMatch(/(?:fill|stroke|style)="[^"]*#[0-9a-f]{3,8}/i);
-    expect(script).not.toMatch(/#[0-9a-f]{3,8}\b/i);
+    expect(script).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(/i);
     expect(css.replace(/\/\*[\s\S]*?\*\//g, '')).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(/i);
     for (const src of filmSources) {
       expect(src).not.toMatch(/(?:fill|stroke|color|background|stop-color|border[^:]*)\s*[:=]\s*["']?[^"']*#[0-9a-f]{3,8}\b|rgba?\(/i);
@@ -160,14 +173,35 @@ describe('the home page', () => {
     expect([content('meta[property="og:image:width"]'), content('meta[property="og:image:height"]')]).toEqual(['1200', '630']);
   });
 
-  it('waits only for fonts it preloads', () => {
-    const waited = [...(html.match(/const faces = \[(.*?)\];/)?.[1].matchAll(/'((?:italic )?)\d+px "IBM Plex (\w+)"'/g) ?? [])].map(
-      ([, italic, family]) => `/fonts/ibm-plex-${family.toLowerCase()}-400-${italic ? 'italic' : 'normal'}.woff2`,
-    );
-    const preloaded = [...doc.querySelectorAll('link[rel="preload"][as="font"]')].map((link) => link.getAttribute('href') as string);
-    expect(waited).toHaveLength(4);
-    expect([...preloaded].sort()).toEqual([...waited].sort());
-    for (const href of preloaded) expect(existsSync(join(process.cwd(), 'public', href))).toBe(true);
+  it('never hides the page while fonts load, and preloads only the serif italic, sans and mono it shows first', () => {
+    for (const page of [html, workshop]) {
+      expect(page).not.toMatch(/fonts-pending|visibility:\s*hidden/);
+      const preloaded = [...parse(page).querySelectorAll('link[rel="preload"][as="font"]')].map((link) => link.getAttribute('href') as string);
+      expect([...preloaded].sort()).toEqual([
+        '/fonts/ibm-plex-mono-400-normal.woff2',
+        '/fonts/ibm-plex-sans-400-normal.woff2',
+        '/fonts/ibm-plex-serif-400-italic.woff2',
+      ]);
+      for (const href of preloaded) expect(existsSync(join(process.cwd(), 'public', href))).toBe(true);
+    }
+    const faces = read('public/fonts/fonts.css');
+    expect(faces).toMatch(/font-display: swap/);
+    expect(faces).toMatch(/Plex Serif Fallback/);
+    // display titles are the serif italic, in ink
+    expect(css).toMatch(/\.hero h1 \{\s*font: italic 400 38px\/1\.14 var\(--serif\);/);
+  });
+
+  it('draws the Collimator mark, with its core in the theme accent, on both pages and as the icon', () => {
+    for (const page of [html, workshop]) {
+      const symbol = parse(page).querySelector('symbol#silo');
+      expect(symbol?.getAttribute('viewBox')).toBe('8 8 48 48');
+      expect(symbol?.querySelectorAll('path')).toHaveLength(2);
+      expect(symbol?.querySelector('polygon')?.getAttribute('points')).toBe('32,24 40,32 32,40 24,32');
+      expect(symbol?.innerHTML ?? '').not.toMatch(/#[0-9a-f]{3,8}/i);
+    }
+    const icon = read('public/favicon.svg');
+    expect(icon).toContain('M18 8H29V19L16 32L29 45V56H18L8 46V18Z');
+    expect(icon).toContain('prefers-color-scheme: dark');
   });
 
   it('keeps the theme picker consistent with the Workshop page', () => {
@@ -235,8 +269,8 @@ describe('live trilogy stage', () => {
     controller.destroy();
   });
 
-  it('drives play, seek, subtitles, speed, mute, end-card advance and deeper jumps cleanly', () => {
-    const { controller, audio, playSpy, scrollSpy } = setup();
+  it('drives play, seek, subtitles, speed, mute and end-card advance cleanly', () => {
+    const { controller, audio, playSpy } = setup();
     const stage = document.querySelector<HTMLElement>('[data-video-stage]')!;
     const ended = document.querySelector<HTMLElement>('[data-video-ended]')!;
     const nextBtn = document.querySelector<HTMLButtonElement>('[data-video-next]')!;
@@ -311,16 +345,6 @@ describe('live trilogy stage', () => {
     expect(audio.playbackRate).toBe(1.25);
     expect(audio.defaultPlaybackRate).toBe(1.25);
     expect(playSpy).toHaveBeenCalledTimes(2);
-
-    document.querySelector<HTMLButtonElement>('[data-jump-video="overview"]')!.click();
-    expect(controller.active()).toBe('overview');
-    expect(scrollSpy).toHaveBeenCalledTimes(1);
-    expect(playSpy).toHaveBeenCalledTimes(3);
-
-    document.querySelector<HTMLButtonElement>('[data-jump-video="architecture"]')!.click();
-    expect(controller.active()).toBe('architecture');
-    expect(scrollSpy).toHaveBeenCalledTimes(2);
-    expect(playSpy).toHaveBeenCalledTimes(4);
 
     audio.dispatchEvent(new Event('ended'));
     expect(nextBtn.hidden).toBe(true);

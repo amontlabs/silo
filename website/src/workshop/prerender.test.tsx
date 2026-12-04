@@ -17,7 +17,7 @@ describe('prerender.tsx', () => {
     const out = prerender(realData);
     expect(out.root).toContain('Workshop');
     expect(out.root).toContain('ws-map-svg');
-    expect(out.root).toContain('THE BOUNDARY');
+    expect(out.root).toContain('>boundary</text>');
     expect(out.account).toContain('/api/workshop/login?return=%2Fworkshop');
     expect(out.noscript).toContain('Guarantees');
 

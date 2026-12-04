@@ -9,6 +9,7 @@ import type { DecisionFilter } from './routes';
 import { ProposalsList } from './FeaturesView';
 import { Thread } from './Thread';
 import type { Workshop } from './useWorkshop';
+import { UpMark } from './UpMark';
 
 export type GuaranteeFilter = 'validated' | 'unvalidated' | 'all';
 
@@ -253,7 +254,7 @@ export function TechnicalView({
                       {row.summary ? <span> — {row.summary}</span> : null}
                     </span>
                     <span className="ws-row-end">
-                      {votes ? <span className="ws-hint">👍 {votes}</span> : null}
+                      {votes ? <span className="ws-hint ws-votes"><UpMark />{votes}</span> : null}
                       <span className={`ws-tag${isDecided ? '' : ' is-open'}`}>
                         {isDecided ? 'Decided' : 'Open'}
                       </span>
