@@ -609,6 +609,7 @@ export class OverviewSculpture implements SculptureFilm {
   private readonly amber: Amber = { x: 0, y: 0, r: AMBER_R, a: 0, warm: 0, morph: 0 };
   private readonly tmpX = new Float32Array(NP);
   private readonly tmpY = new Float32Array(NP);
+  private readonly posterFlex = new Flex();
   private readonly stream: Int16Array;
   private readonly tracerPath = new Int8Array(NP).fill(-1);
   private readonly tracerOff = new Float32Array(NP);
@@ -3004,25 +3005,35 @@ export class OverviewSculpture implements SculptureFilm {
     };
   }
 
-  evalPosterPose(motionT: number, outX: Float32Array, outY: Float32Array): PosterMeta {
-    const m = motionT;
+  private evalPosterSwarm(motionT: number, ptrPresence: number, outX: Float32Array, outY: Float32Array, flex: Flex) {
+    // Calm ambient surge toward the outside control fades smoothly aside while the mouse interacts.
+    const period = 5.6;
+    const local = motionT - Math.floor(motionT / period) * period;
+    const ambient = 1 - ptrPresence * 0.85;
+    const lean = Math.max(0, Math.sin(Math.min(1, local / 1.7) * Math.PI)) ** 2 * ambient;
+    flex.reset(motionT);
+    const bulge = lean > 0.004 ? { a: 0, w: 0.2, amp: 4.8 * lean } : null;
+    if (bulge) flex.bulges.push(bulge);
+    const frame: SwarmFrame = {
+      cx: POSTER.x,
+      cy: POSTER.y,
+      R: POSTER.R,
+      phi: motionT * 0.56 * this.calm,
+      phase: 0,
+      flow: 0.062,
+      lim: 0.965,
+      band: 0.075,
+      stretch: 1,
+      lean: { dx: 1, dy: 0, w: 0.28 * lean },
+      offset: (a) => flex.at(a),
+    };
+    evalSwarm(this.seedsA, frame, outX, outY);
+    return { frame, bulge };
+  }
+
+  evalPosterPose(motionT: number, outX: Float32Array, outY: Float32Array, ptrPresence = 0): PosterMeta {
     const ax = POSTER.x + POSTER.R + DETENT;
-    evalSwarm(
-      this.seedsA,
-      {
-        cx: POSTER.x,
-        cy: POSTER.y,
-        R: POSTER.R,
-        phi: m * 0.56 * this.calm,
-        phase: 0,
-        flow: 0.062,
-        lim: 0.965,
-        band: 0.075,
-        stretch: 1,
-      },
-      outX,
-      outY,
-    );
+    const { bulge } = this.evalPosterSwarm(motionT, ptrPresence, outX, outY, this.posterFlex);
     return {
       mem: { ...POSTER },
       collar: null,
@@ -3032,6 +3043,7 @@ export class OverviewSculpture implements SculptureFilm {
       extraMoats: [],
       seeds: this.seedsA,
       controlPt: { x: ax, y: POSTER.y },
+      bulge,
     };
   }
 
@@ -3258,16 +3270,6 @@ export class OverviewSculpture implements SculptureFilm {
     const ax = POSTER.x + POSTER.R + DETENT;
     const controlPt: Pt = { x: ax, y: POSTER.y };
 
-    // Calm ambient surge toward the outside control fades smoothly aside while the mouse interacts.
-    const period = 5.6;
-    const n = Math.floor(m / period);
-    const local = m - n * period;
-    const ambient = 1 - ptrPresence * 0.85;
-    const lean = Math.max(0, Math.sin(Math.min(1, local / 1.7) * Math.PI)) ** 2 * ambient;
-    if (lean > 0.004) {
-      mem.flex.bulges.push({ a: 0, w: 0.2, amp: 4.8 * lean });
-    }
-
     const s = this.sw[0];
     s.on = true;
     s.alpha = 1;
@@ -3275,20 +3277,7 @@ export class OverviewSculpture implements SculptureFilm {
     s.seeds = this.seedsA;
     s.size.fill(1);
     s.col.fill(0);
-    s.frame = {
-      cx: POSTER.x,
-      cy: POSTER.y,
-      R: POSTER.R,
-      phi: m * 0.56 * this.calm,
-      phase: 0,
-      flow: 0.062,
-      lim: 0.965,
-      band: 0.075,
-      stretch: 1,
-      lean: { dx: 1, dy: 0, w: 0.28 * lean },
-      offset: (a) => mem.flex.at(a),
-    };
-    evalSwarm(s.seeds, s.frame, s.x, s.y);
+    s.frame = this.evalPosterSwarm(m, ptrPresence, s.x, s.y, mem.flex).frame;
 
     // Interactive biological cursor physics: swirl inside, curious surge + bulge outside, tauten on rules.
     const rxn = reactSwarmToPointer(POSTER.x, POSTER.y, POSTER.R, s.x, s.y, s.seeds, mem.flex, pointer, controlPt, NP, pointerState);

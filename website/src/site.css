@@ -237,8 +237,6 @@ svg.go {
   min-height: 100dvh;
   display: flex;
   flex-direction: column;
-  /* Room under the last row, so its joint marks never touch the window's edge. */
-  padding-bottom: 32px;
   margin: 0 auto;
   border-left: 1px solid var(--line);
   border-right: 1px solid var(--line);
@@ -292,22 +290,33 @@ svg.go {
   right: -4px;
 }
 
-/* Footer: one short row of links, the same on every page */
+/* Footer: flush closing row of the frame, mirroring the header at the top. */
 .site-footer {
+  min-height: var(--header-height);
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 24px;
   padding: 12px var(--gutter);
+  font-size: 13px;
+  color: var(--muted);
+}
+.footer-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.footer-meta a,
+.site-footer nav a {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
 }
 .site-footer nav {
   display: flex;
   flex-wrap: wrap;
   gap: 6px 22px;
-  font-size: 13px;
-}
-.site-footer nav a {
-  display: inline-flex;
-  align-items: center;
-  white-space: nowrap;
 }
 
 /* Header */

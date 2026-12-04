@@ -1,14 +1,12 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { VIDEO_ORDER, VIDEOS, formatClock, mountStage, videoFromQuery } from './home';
+import { VIDEO_ORDER, VIDEOS, formatClock, mountPrimitiveLinks, mountStage, videoFromQuery } from './home';
 
 const read = (file: string) => readFileSync(join(process.cwd(), file), 'utf8');
 const html = read('index.html');
 const css = read('src/style.css');
-const script = ['src/home.ts', 'src/bands/index.ts', 'src/bands/runtime.ts', 'src/bands/marks.ts', 'src/bands/compare.ts', 'src/bands/primitives.ts', 'src/bands/core.ts']
-  .map(read)
-  .join('\n');
+const script = read('src/home.ts');
 const theme = read('public/theme.js');
 const workshop = read('workshop/index.html');
 const filmSources = [
@@ -45,12 +43,12 @@ describe('the home page', () => {
     expect(doc.querySelector('meta[property="og:title"]')?.getAttribute('content')).toBe('Silo');
   });
 
-  it('sits in the hairline frame: hero, compare, primitives, core, closing and notice, each a joint row', () => {
+  it('sits in the hairline frame: hero, control, primitives, closing and notice as joint rows above a flush footer', () => {
     expect(doc.querySelector('body > .page-shell > header.site-header.joint')).not.toBeNull();
-    expect(doc.querySelector('body > .page-shell > footer.site-footer.joint')).not.toBeNull();
+    expect(doc.querySelector('body > .page-shell > footer.site-footer:not(.joint)')).not.toBeNull();
     const blocks = [...doc.querySelectorAll('main > *')].map((node) => `${node.tagName}.${node.className}`);
-    expect(blocks).toEqual(['SECTION.hero joint', 'SECTION.compare joint', 'SECTION.primitives joint', 'SECTION.core joint', 'SECTION.closing joint', 'DIV.notice joint']);
-    expect(doc.querySelector('.strip, .band, .spec-strip, .explorer, [data-instrument], .axis, .steps')).toBeNull();
+    expect(blocks).toEqual(['SECTION.hero joint', 'SECTION.control joint', 'SECTION.prims joint', 'SECTION.closing joint', 'DIV.notice joint']);
+    expect(doc.querySelector('.strip, .band, .spec-strip, .explorer, [data-instrument], .axis, .steps, .compare-stage, .prim-deck, .core-canvas')).toBeNull();
     expect(html).not.toMatch(/zero lock-in/);
     // the hero's stage keeps its own canvas; nothing below docks it
     expect(doc.querySelectorAll('[data-stage-canvas]')).toHaveLength(1);
@@ -71,46 +69,45 @@ describe('the home page', () => {
     expect(text('[data-video-tab] .reel-time')).toEqual(['2:41', '4:21']);
   });
 
-  it('keeps domain policy like spend budgets and package age in the extensions band, not the core rules card', () => {
-    const rulesCardText = doc.querySelector('[data-prim="2"]')?.textContent ?? '';
-    expect(rulesCardText).not.toMatch(/spend|package age|\$25/i);
-    const extLead = doc.querySelector('#extensions .band-lead')?.textContent ?? '';
-    expect(extLead).toMatch(/budgets/i);
-    expect(extLead).toMatch(/deploy guards/i);
-    expect(doc.querySelector('main')?.textContent ?? '').not.toMatch(/\bjbd2\b|boundary TLS/i);
+  it('contrasts today inside with Silo outside and links straight to the four primitive rows', () => {
+    expect(text('#control-title')).toEqual(["Control outside the agent's reach"]);
+    expect(text('.side-tag')).toEqual(['today · inside', 'with silo · outside']);
+    expect(doc.querySelectorAll('.side')).toHaveLength(2);
+    expect(doc.querySelectorAll('.side.is-silo')).toHaveLength(1);
+    const links = [...doc.querySelectorAll<HTMLAnchorElement>('.side.is-silo a.prim-link')];
+    expect(links.map((a) => a.getAttribute('href'))).toEqual(['#prim-01', '#prim-02', '#prim-03', '#prim-04']);
   });
 
-  it('compares today and with Silo on one slider that starts halfway, moved by pointer, keys or two one-sided modes', () => {
-    expect(text('#compare-title')).toEqual(['Control the agent cannot reach']);
-    const grip = doc.querySelector('[data-compare] [role="slider"]')!;
-    expect(grip.getAttribute('tabindex')).toBe('0');
-    expect([grip.getAttribute('aria-valuemin'), grip.getAttribute('aria-valuemax'), grip.getAttribute('aria-valuenow')]).toEqual(['0', '100', '50']);
-    expect(grip.getAttribute('aria-label')).toBe('Today and with Silo');
-    expect(text('[data-compare-modes] button')).toEqual(['Today', 'With Silo']);
-    expect([...doc.querySelectorAll('[data-compare-modes] button')].map((b) => [b.getAttribute('data-split'), b.getAttribute('aria-pressed')])).toEqual([
-      ['0.92', 'false'],
-      ['0.08', 'false'],
-    ]);
-    // the comparison lives in the scene; no caption strip explains it
-    expect(doc.querySelector('.compare-captions, .caption')).toBeNull();
+  it('lists the four primitives in one ledger culminating in the core and extensions row', () => {
+    expect(text('#prim-title')).toEqual(['The four primitives']);
+    expect(text('.ledger-row .ledger-num')).toEqual(['01', '02', '03', '04']);
+    expect(text('.ledger-row .ledger-name')).toEqual(['Computers', 'Outside record', 'Rules & secrets', 'Rewind & forks']);
+    const rulesText = doc.querySelector('#prim-03')?.textContent ?? '';
+    expect(rulesText).not.toMatch(/spend|package age|\$25|precaution/i);
+    expect(doc.querySelector('main')?.textContent ?? '').not.toMatch(/\bjbd2\b|boundary TLS|hash-chained/i);
+    expect(text('#core-title')).toEqual(['Small composable core, isolated extensions']);
+    expect(doc.querySelector('.core-row svg.core-mark use')?.getAttribute('href')).toBe('#silo');
+    const coreText = doc.querySelector('.core-row .ledger-body')?.textContent ?? '';
+    expect(coreText).toMatch(/spend budgets/i);
+    expect(coreText).toMatch(/deploy guards/i);
   });
 
-  it('shows four primitives as tabs over one canvas, each one or two plain sentences, with no bar under it', () => {
-    const tabs = [...doc.querySelectorAll('.prim-deck [role="tab"]')];
-    expect(tabs.map((t) => t.querySelector('.prim-name')?.textContent)).toEqual(['Computers', 'Outside record', 'Boundary & secrets', 'Rewind & forks']);
-    expect(tabs.map((t) => t.getAttribute('aria-selected'))).toEqual(['true', 'false', 'false', 'false']);
-    for (const t of tabs) expect(t.getAttribute('aria-controls')).toBe('prim-panel');
-    for (const body of text('.prim-body')) expect((body ?? '').split(/(?<=\.)\s/).length).toBeLessThanOrEqual(2);
-    expect(text('#prim-body-1')).toEqual(['Disk and network facts, append-only and hash-chained. Reports told from inside are kept apart.']);
-    expect(doc.querySelector('#prim-panel[role="tabpanel"] [data-prim-canvas]')).not.toBeNull();
-    expect(doc.querySelector('.prim-bar, [data-prim-prev], [data-prim-next], .key')).toBeNull();
+  it('pings the target primitive row on click without mutating the URL hash', () => {
+    document.body.innerHTML = parse(html).body.innerHTML;
+    const row = document.getElementById('prim-03')!;
+    row.getBoundingClientRect = () =>
+      ({ top: 100, bottom: 200, left: 0, right: 800, width: 800, height: 100, x: 0, y: 100, toJSON: () => ({}) }) as DOMRect;
+    const dispose = mountPrimitiveLinks(document);
+    document.querySelector<HTMLAnchorElement>('a.prim-link[href="#prim-03"]')!.click();
+    expect(row.classList.contains('is-ping')).toBe(true);
+    expect(window.location.hash).toBe('');
+    row.dispatchEvent(new Event('animationend'));
+    expect(row.classList.contains('is-ping')).toBe(false);
+    dispose();
   });
 
-  it('ends on extensions over a small core, then one plain closing action with no mark beside it', () => {
-    expect(text('#core-title')).toEqual(['Extensions on a small core']);
-    expect(doc.querySelector('#extensions .band-head .band-lead')).not.toBeNull();
-    expect(doc.querySelector('.core-tag, .core-contract, .core-eg')).toBeNull();
-    expect(doc.querySelector('[data-core-canvas]')).not.toBeNull();
+  it('ends on one plain closing action and heavy-development notice with dark-safe shadows', () => {
+    expect(text('#deeper-title')).toEqual(['Built in the open']);
     expect(text('#deeper .closing-body')).toEqual(['See the architecture map, the guarantees checked in code and the open decisions in the Workshop.']);
     expect(text('#deeper .button span')).toEqual(['Open Workshop']);
     expect(doc.querySelector('#deeper svg:not(.go)')).toBeNull();
@@ -120,16 +117,17 @@ describe('the home page', () => {
     expect(css).not.toMatch(/box-shadow:[^;]*var\(--ink\)/);
   });
 
-  it('draws canvas labels as text on a halo, never as boxes', () => {
-    expect(script).not.toMatch(/\bplate\(/);
-    expect(script).not.toMatch(/factNode|roundRect\([^)]*\)[^;]*;\s*P\.fill\(pal\.paper/);
-  });
-
-  it('has the shared header and footer navigation', () => {
+  it('has the shared header and flush footer navigation on both Home and Workshop', () => {
     const links = [...doc.querySelectorAll('.site-header nav a')];
     expect(links.map((link) => link.textContent?.trim())).toEqual(['Workshop', 'GitHub']);
     expect(links.map((link) => link.getAttribute('href'))).toEqual(['/workshop', 'https://github.com/amontlabs/silo']);
-    expect(text('.site-footer nav a')).toEqual(['Workshop', 'GitHub', 'Report an issue']);
+    const wsDoc = parse(workshop);
+    expect(wsDoc.querySelector('main.workshop.joint')).not.toBeNull();
+    for (const pageDoc of [doc, wsDoc]) {
+      expect(pageDoc.querySelector('footer.site-footer:not(.joint)')).not.toBeNull();
+      expect(text('.site-footer .footer-meta a', pageDoc)).toEqual(['Amont Labs', 'MIT License']);
+      expect(text('.site-footer nav a', pageDoc)).toEqual(['Security', 'Report an issue']);
+    }
   });
 
   it('uses only bundled glyphs and respects the writing guide vocabulary', () => {

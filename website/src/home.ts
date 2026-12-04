@@ -5,7 +5,6 @@ import './trilogy/trilogy.css';
 import { PlaybackClock } from './trilogy/clock';
 import { TrilogyEngine, activeSubtitleAt, activeTheme } from './trilogy/engine';
 import { FILM_MODULES, FILM_ORDER, FILMS, type FilmCatalogEntry } from './trilogy/registry';
-import { mountBands } from './bands';
 import type { FilmId, FilmModule } from './trilogy/types';
 
 export type VideoId = FilmId;
@@ -1451,7 +1450,60 @@ export function mountStage(root: HTMLElement = document.body): StageController |
   };
 }
 
+/**
+ * Links from the comparison band to a primitive row scroll only when the row is not fully shown,
+ * then mark the row once with a fading petrol edge without changing the URL hash (so nothing stays
+ * stuck in `:target`).
+ */
+export function mountPrimitiveLinks(doc: Document = document): () => void {
+  const onClick = (event: MouseEvent) => {
+    const target = event.target;
+    const link = target instanceof Element ? target.closest<HTMLAnchorElement>('a[href^="#prim-"]') : null;
+    if (!link || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const href = link.getAttribute('href');
+    if (!href) return;
+    const row = doc.getElementById(href.slice(1));
+    if (!row) return;
+    event.preventDefault();
+
+    const ping = () => {
+      row.classList.remove('is-ping');
+      void row.offsetWidth;
+      row.classList.add('is-ping');
+      row.addEventListener('animationend', () => row.classList.remove('is-ping'), { once: true });
+    };
+
+    const header = doc.querySelector('.site-header');
+    const top = header ? header.getBoundingClientRect().bottom : 0;
+    const box = row.getBoundingClientRect();
+    if (box.top >= top && box.bottom <= window.innerHeight) {
+      ping();
+      return;
+    }
+
+    const reduce = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    row.scrollIntoView({ block: 'center', behavior: reduce ? 'instant' : 'smooth' });
+    if (reduce) {
+      ping();
+      return;
+    }
+
+    let started = false;
+    const start = () => {
+      if (started) return;
+      started = true;
+      window.removeEventListener('scrollend', start);
+      ping();
+    };
+    window.addEventListener('scrollend', start, { once: true });
+    window.setTimeout(start, 700);
+  };
+
+  doc.addEventListener('click', onClick);
+  return () => doc.removeEventListener('click', onClick);
+}
+
 if (typeof document !== 'undefined' && document.querySelector('[data-video-stage]')) {
   mountStage(document.body);
-  mountBands(document);
+  mountPrimitiveLinks(document);
 }

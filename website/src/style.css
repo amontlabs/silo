@@ -771,171 +771,242 @@
   letter-spacing: -0.014em;
   color: var(--ink);
 }
-/* One segmented control: three quiet buttons on one hairline. */
-.seg {
-  display: inline-flex;
-  border: 1px solid var(--line);
-  border-radius: 3px;
-  overflow: hidden;
-}
-.seg button {
-  padding: 5px 11px;
-  background: transparent;
-  font: 12px/1.4 var(--mono);
-  color: var(--muted);
-  transition: background 0.14s, color 0.14s;
-}
-.seg button + button {
-  border-left: 1px solid var(--line);
-}
-.seg button:hover {
-  background: var(--surface-hover);
-  color: var(--ink);
-}
-.seg button[aria-pressed="true"] {
-  background: var(--surface);
-  color: var(--ink);
-  box-shadow: inset 0 -2px 0 var(--accent);
-}
-.seg button:focus-visible {
-  outline-offset: -2px;
+
+.control,
+.prims {
+  --ledger-num: 32px;
+  --ledger-gap: 20px;
+  --ledger-name: 168px;
+  --ledger-spine-x: calc(var(--gutter) + var(--ledger-num) / 2);
+  --ledger-tint: color-mix(in srgb, var(--accent) 4%, var(--paper));
 }
 
-/* Today and with Silo: the canvas, split by a petrol curtain and its grip. */
-.compare-stage {
-  --split: 50%;
+/* Today and with Silo side by side on the hairline grid. */
+.sides {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(3, auto);
+}
+.side {
+  display: grid;
+  grid-row: span 3;
+  grid-template-rows: subgrid;
+  row-gap: 8px;
+  align-content: start;
+  padding: 18px var(--gutter) 22px;
+}
+.side.is-silo {
   position: relative;
-  height: 440px;
-  touch-action: pan-y;
-  cursor: ew-resize;
-  user-select: none;
+  background: var(--surface);
+  border-left: 1px solid var(--line);
 }
-.compare-stage canvas,
-.prim-canvas canvas,
-.core-canvas canvas {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-}
-.compare-stage::after {
+/* Silo's side: one petrol edge, drawn over the hairline. */
+.side.is-silo::before {
   content: "";
   position: absolute;
   top: 0;
   bottom: 0;
-  left: var(--split);
+  left: -1px;
   width: 2px;
-  margin-left: -1px;
-  background: var(--accent);
-  pointer-events: none;
-}
-.compare-handle {
-  position: absolute;
-  z-index: 2;
-  top: var(--grip-y, 50%);
-  left: var(--split);
-  display: grid;
-  place-items: center;
-  width: 34px;
-  height: 34px;
-  margin: -17px 0 0 -17px;
-  border: 2px solid var(--accent);
-  border-radius: 50%;
-  background: var(--paper);
-  color: var(--accent-ink);
-  box-shadow: var(--shadow-sm);
-  cursor: ew-resize;
-}
-.compare-handle svg {
-  width: 16px;
-  height: 16px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.6;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-.compare-handle:focus-visible {
-  outline: 2px solid var(--accent-ink);
-  outline-offset: 3px;
-}
-
-/* The four primitives: a deck of four tabs over one wide canvas. */
-.prim-deck {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  border-bottom: 1px solid var(--line);
-}
-.prim-tab {
-  position: relative;
-  display: flex;
-  flex-wrap: wrap;
-  align-content: flex-start;
-  gap: 2px 8px;
-  padding: 14px var(--gutter) 15px;
-  background: transparent;
-  text-align: left;
-  transition: background 0.15s;
-}
-.prim-tab + .prim-tab {
-  border-left: 1px solid var(--line);
-}
-.prim-tab:hover {
-  background: var(--surface-hover);
-}
-.prim-tab.is-active {
-  background: var(--surface);
-}
-.prim-tab.is-active::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 0;
-  height: 2px;
   background: var(--accent);
 }
-.prim-tab:focus-visible {
-  outline-offset: -3px;
-}
-.prim-num {
-  font: 12px/1.5 var(--mono);
+.side-tag {
+  font: 12px/18px var(--mono);
   color: var(--muted);
 }
-.prim-tab.is-active .prim-num {
+.is-silo .side-tag {
   color: var(--accent-ink);
 }
-.prim-name {
-  font: 500 15px/1.35 var(--sans);
+.side-title {
+  font-size: 17px;
+  font-weight: 500;
+  line-height: 1.35;
+  letter-spacing: -0.005em;
   color: var(--ink);
 }
-.prim-body {
-  flex-basis: 100%;
-  margin-top: 4px;
-  font-size: 13.5px;
-  line-height: 1.5;
-  color: var(--muted);
-  text-wrap: pretty;
-}
-.prim-canvas {
-  position: relative;
-  height: 430px;
-}
-/* A band's one sentence, beside or under its title. */
-.band-lead {
-  flex: 1 1 420px;
-  max-width: 640px;
+.side-text {
+  max-width: 64ch;
   font-size: 14px;
-  line-height: 1.55;
+  line-height: 1.6;
   color: var(--muted);
   text-wrap: pretty;
 }
-.core-canvas {
-  position: relative;
-  height: 420px;
+.side-text b {
+  font-weight: 500;
+  color: color-mix(in srgb, var(--ink) 80%, var(--muted));
 }
-.prim-desc {
-  display: none;
+
+/* A phrase that leads to its primitive row below: ink, with a faint hairline that turns petrol. */
+.prim-link {
+  font-weight: 500;
+  color: var(--ink);
+  border-bottom: 1px solid color-mix(in srgb, var(--wire) 45%, transparent);
+  transition: border-color 0.18s ease;
+}
+.prim-link:hover,
+.prim-link:focus-visible {
+  color: var(--ink);
+  border-bottom-color: var(--accent);
+}
+.prim-link:focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 3px;
+  border-radius: 2px;
+}
+
+/* The four primitives and the core: one spine down the number column into Silo's mark. */
+.ledger {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.ledger-row,
+.core-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: var(--ledger-num) var(--ledger-name) minmax(0, 1fr);
+  column-gap: var(--ledger-gap);
+  align-items: start;
+  padding: 16px var(--gutter) 17px;
+}
+.ledger-row {
+  transition:
+    background-color 0.18s ease,
+    box-shadow 0.18s ease;
+}
+.ledger-row > *,
+.core-row > * {
+  position: relative;
+  z-index: 1;
+}
+.ledger-row + .ledger-row::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: calc(var(--gutter) + var(--ledger-num) + var(--ledger-gap) / 2);
+  height: 1px;
+  background: var(--line);
+  z-index: 2;
+}
+.ledger-row::after,
+.core-row::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--ledger-spine-x) - 0.5px);
+  width: 1px;
+  background:
+    linear-gradient(var(--wire), var(--wire)) top / 1px 12px no-repeat,
+    linear-gradient(var(--wire), var(--wire)) bottom / 1px calc(100% - 44px) no-repeat;
+  z-index: 0;
+}
+.ledger-row:first-child::after {
+  background: linear-gradient(var(--wire), var(--wire)) bottom / 1px calc(100% - 44px) no-repeat;
+}
+.core-row::after {
+  bottom: auto;
+  height: 22px;
+  background: var(--wire);
+}
+.ledger-num {
+  display: block;
+  font: 12px/22px var(--mono);
+  text-align: center;
+  color: var(--accent-ink);
+  transition: color 0.18s ease;
+}
+.ledger-name {
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 22px;
+  letter-spacing: -0.005em;
+  color: var(--ink);
+}
+.ledger-body {
+  max-width: 74ch;
+  padding-top: 1px;
+  font-size: 14px;
+  line-height: 1.58;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+.ledger-body b {
+  font-weight: 500;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+/* While a link above points at a row: a petrol edge, a faint tint and the number in ink. */
+main:has(a[href="#prim-01"]:is(:hover, :focus-visible)) #prim-01,
+main:has(a[href="#prim-02"]:is(:hover, :focus-visible)) #prim-02,
+main:has(a[href="#prim-03"]:is(:hover, :focus-visible)) #prim-03,
+main:has(a[href="#prim-04"]:is(:hover, :focus-visible)) #prim-04 {
+  background-color: var(--ledger-tint);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+main:has(a[href="#prim-01"]:is(:hover, :focus-visible)) #prim-01 .ledger-num,
+main:has(a[href="#prim-02"]:is(:hover, :focus-visible)) #prim-02 .ledger-num,
+main:has(a[href="#prim-03"]:is(:hover, :focus-visible)) #prim-03 .ledger-num,
+main:has(a[href="#prim-04"]:is(:hover, :focus-visible)) #prim-04 .ledger-num {
+  color: var(--ink);
+}
+/* After a click the row is marked once, holds briefly, then fades back to the paper. */
+.ledger-row.is-ping {
+  animation: ledger-ping 0.85s ease-out;
+}
+.ledger-row.is-ping .ledger-num {
+  animation: ledger-ping-num 0.85s ease-out;
+}
+@keyframes ledger-ping {
+  0%,
+  30% {
+    background-color: var(--ledger-tint);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: inset 2px 0 0 transparent;
+  }
+}
+@keyframes ledger-ping-num {
+  0%,
+  30% {
+    color: var(--ink);
+  }
+  100% {
+    color: var(--accent-ink);
+  }
+}
+
+/* The core: the four primitives meet at Silo's mark, on the surface. */
+.core-row {
+  row-gap: 6px;
+  padding-top: 18px;
+  padding-bottom: 20px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+.core-num {
+  display: grid;
+  place-items: center;
+  height: 26px;
+}
+.core-mark {
+  width: 18px;
+  height: 18px;
+  color: var(--ink);
+}
+.core-title {
+  grid-column: 2 / 4;
+  font: italic 400 22px/26px var(--serif);
+  letter-spacing: -0.014em;
+  color: var(--ink);
+}
+.core-row .ledger-body {
+  grid-column: 2 / 4;
+  max-width: 96ch;
 }
 
 /* Closing: one line and one action. */
@@ -1008,63 +1079,50 @@
 
 
 @media (max-width: 1023px) {
-  .prim-deck {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .ledger-row,
+  .core-row {
+    grid-template-columns: var(--ledger-num) minmax(0, 1fr);
+    row-gap: 4px;
   }
-  .prim-tab:nth-child(3) {
-    border-left: 0;
-  }
-  .prim-tab:nth-child(n + 3) {
-    border-top: 1px solid var(--line);
+  .ledger-name,
+  .ledger-row .ledger-body,
+  .core-title,
+  .core-row .ledger-body {
+    grid-column: 2;
   }
 }
-@media (max-width: 899px) {
-  .prim-canvas {
-    height: 380px;
+@media (max-width: 760px) {
+  .sides {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
+  }
+  .side {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .side.is-silo {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+  .side.is-silo::before {
+    top: -1px;
+    bottom: 0;
+    left: 0;
   }
 }
 @media (max-width: 640px) {
-  /* The four tabs become one compact bar of numbers and the active name; its sentence sits under the canvas. */
-  .prim-deck {
-    display: flex;
+  .control,
+  .prims {
+    --ledger-num: 24px;
+    --ledger-gap: 14px;
   }
-  .prim-tab {
-    flex: 0 0 auto;
-    padding: 10px 14px;
-    align-items: baseline;
+  .side-title {
+    font-size: 16px;
   }
-  .prim-tab.is-active {
-    flex: 1 1 auto;
-  }
-  .prim-tab:nth-child(n + 3) {
-    border-top: 0;
-  }
-  .prim-tab:nth-child(3) {
-    border-left: 1px solid var(--line);
-  }
-  .prim-tab .prim-name,
-  .prim-tab .prim-body {
-    display: none;
-  }
-  .prim-tab.is-active .prim-name {
-    display: inline;
-  }
-  .compare-stage {
-    height: 480px;
-  }
-  .prim-canvas {
-    height: 340px;
-  }
-  .prim-desc {
-    display: block;
-    padding: 12px var(--gutter) 14px;
-    border-top: 1px solid var(--line);
-    font-size: 14px;
-    line-height: 1.5;
-    color: var(--muted);
-  }
-  .core-canvas {
-    height: 600px;
+  .core-title {
+    font-size: 20px;
+    line-height: 25px;
   }
   .band-title {
     font-size: 22px;
@@ -1233,8 +1291,9 @@
   .stage-tip,
   .stage-transcript-line,
   .reel-tab,
-  .seg button,
-  .prim-tab,
+  .ledger-row,
+  .ledger-num,
+  .prim-link,
   .stage-bar-right {
     transition: none !important;
   }
@@ -1244,15 +1303,6 @@
     width: 100%;
     opacity: 0.35;
   }
-}
-
-
-/* Without a script there is nothing to draw: the bands read as their text alone. */
-html:not(.has-js) .compare-stage,
-html:not(.has-js) .prim-stage,
-html:not(.has-js) .core-canvas,
-html:not(.has-js) [data-compare-modes] {
-  display: none;
 }
 
 /* Before playback starts, the player's secondary controls stay quiet. */

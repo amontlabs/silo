@@ -102,6 +102,7 @@ export interface PosterMeta {
   extraMoats: Array<{ x: number; y: number; r: number; a: number }>;
   seeds: SwarmSeeds;
   controlPt: Pt;
+  bulge?: { a: number; w: number; amp: number } | null;
 }
 
 export interface LaunchTarget {
@@ -126,7 +127,7 @@ export interface SculptureFilm {
     pointerState?: SwarmPointerState | null,
   ): void;
   capturePose?(): SculpturePose;
-  evalPosterPose?(motionT: number, outX: Float32Array, outY: Float32Array): PosterMeta;
+  evalPosterPose?(motionT: number, outX: Float32Array, outY: Float32Array, ptrPresence?: number): PosterMeta;
   drawPosterChrome?(P: Painter, motionT: number, st: PosterChromeState): void;
   setLaunchedFromPoster?(live: boolean): void;
   evalLaunchTarget?(t: number, motionT: number, outX: Float32Array, outY: Float32Array): LaunchTarget;
@@ -534,7 +535,8 @@ export function createSculptureStage(
   const drawPosterMorph = (tr: ActiveTransition, u: number, motionT: number, activePtr: StagePointer | null) => {
     if (!film.evalPosterPose || !film.drawPosterChrome) return false;
     const e = eIO(u);
-    const toMeta = film.evalPosterPose(motionT, toX, toY);
+    const ptrPresence = activePtr ? activePtr.presence : 0;
+    const toMeta = film.evalPosterPose(motionT, toX, toY, ptrPresence);
     const fromMem = tr.fromPose.mem ?? {
       x: toMeta.mem.x,
       y: toMeta.mem.y,
@@ -573,9 +575,8 @@ export function createSculptureStage(
     const hasLiveOutgoing = Boolean(
       fromSwarm && tr.fromPose.kind === 'poster' && tr.fromFilm.evalPosterPose && tr.fromBaseX && tr.fromBaseY,
     );
-    if (hasLiveOutgoing && tr.fromFilm.evalPosterPose) {
-      tr.fromFilm.evalPosterPose(motionT, fromLiveX, fromLiveY);
-    }
+    const fromMeta =
+      hasLiveOutgoing && tr.fromFilm.evalPosterPose ? tr.fromFilm.evalPosterPose(motionT, fromLiveX, fromLiveY, ptrPresence) : null;
 
     const toSn = toMeta.seeds.sn;
     for (let i = 0; i < NP; i++) {
@@ -587,19 +588,25 @@ export function createSculptureStage(
           hasLiveOutgoing && tr.fromBaseX ? fromSwarm.x[i] + (fromLiveX[i] - tr.fromBaseX[i]) : fromSwarm.x[i];
         const fy =
           hasLiveOutgoing && tr.fromBaseY ? fromSwarm.y[i] + (fromLiveY[i] - tr.fromBaseY[i]) : fromSwarm.y[i];
-        curX[i] = lerp(fx, tx, e);
-        curY[i] = lerp(fy, ty, e);
-        curSize[i] = lerp(fromSwarm.size[i], 1, e);
-        curSn[i] = lerp(fromSwarm.sn[i], toSn[dst], e);
+        curX[dst] = lerp(fx, tx, e);
+        curY[dst] = lerp(fy, ty, e);
+        curSize[dst] = lerp(fromSwarm.size[i], 1, e);
+        curSn[dst] = lerp(fromSwarm.sn[i], toSn[dst], e);
       } else {
-        curX[i] = tx;
-        curY[i] = ty;
-        curSize[i] = 1;
-        curSn[i] = toSn[dst];
+        curX[dst] = tx;
+        curY[dst] = ty;
+        curSize[dst] = 1;
+        curSn[dst] = toSn[dst];
       }
     }
 
     morphFlex.reset(motionT);
+    if (fromMeta?.bulge && 1 - e > 0.004) {
+      morphFlex.bulges.push({ a: fromMeta.bulge.a, w: fromMeta.bulge.w, amp: fromMeta.bulge.amp * (1 - e) });
+    }
+    if (toMeta.bulge && e > 0.004) {
+      morphFlex.bulges.push({ a: toMeta.bulge.a, w: toMeta.bulge.w, amp: toMeta.bulge.amp * e });
+    }
     const rxn = reactSwarmToPointer(
       curGeo.x,
       curGeo.y,
@@ -1297,7 +1304,9 @@ export function createSculptureStage(
           let fromBaseX: Float32Array | null = null;
           let fromBaseY: Float32Array | null = null;
           if (prevPose.swarm) {
-            next.evalPosterPose(opts.motionT, toX, toY);
+            const prevPtrPresence = ptr.presence;
+            const prevMotionT = last?.motionT ?? opts.motionT;
+            next.evalPosterPose(opts.motionT, toX, toY, prevPtrPresence);
             const targets: Pt[] = new Array(NP);
             for (let i = 0; i < NP; i++) targets[i] = { x: toX[i], y: toY[i] };
             pair = assignByX(prevPose.swarm.x, prevPose.swarm.y, targets);
@@ -1306,7 +1315,7 @@ export function createSculptureStage(
             if (prevPose.kind === 'poster' && prevFilm.evalPosterPose) {
               fromBaseX = new Float32Array(NP);
               fromBaseY = new Float32Array(NP);
-              prevFilm.evalPosterPose(opts.motionT, fromBaseX, fromBaseY);
+              prevFilm.evalPosterPose(prevMotionT, fromBaseX, fromBaseY, prevPtrPresence);
             }
           } else {
             pointerState.reset();

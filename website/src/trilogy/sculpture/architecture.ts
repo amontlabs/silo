@@ -399,6 +399,7 @@ export class ArchitectureSculpture implements SculptureFilm {
   private lastT = 0;
   private lastMotionT = 0;
   private readonly ones = new Float32Array(NP).fill(1);
+  private readonly posterFlex = new Flex();
 
   constructor(private readonly options: ArchitectureOptions) {
     const rank = this.seedsA.rank;
@@ -1025,7 +1026,11 @@ export class ArchitectureSculpture implements SculptureFilm {
     const a = (this.launchedFromPoster ? 1 : seg(t, 0.5, 1.1)) * (1 - seg(t, 53.0, 53.6));
     if (a <= 0) return;
     const g = this.vmGeo(t);
-    this.lbl(P, 'web-app', g.x, g.y - g.R + 38, a, { align: 'center', color: mix(P.pal.muted, P.pal.bad, 0.5 * win(t, 0.5, 1.5, 5.4, 6.58)) });
+    this.lbl(P, 'web-app', g.x, g.y - g.R + 38, a, {
+      align: 'center',
+      size: 22,
+      color: mix(P.pal.muted, P.pal.bad, 0.5 * win(t, 0.5, 1.5, 5.4, 6.58)),
+    });
   }
 
   // =====================================================================================
@@ -2491,25 +2496,37 @@ export class ArchitectureSculpture implements SculptureFilm {
     };
   }
 
-  evalPosterPose(motionT: number, outX: Float32Array, outY: Float32Array): PosterMeta {
+  private evalPosterSwarm(motionT: number, ptrPresence: number, outX: Float32Array, outY: Float32Array, flex: Flex) {
+    // A calm ambient lean toward the upper edge, set aside while the pointer plays.
+    const period = 6.4;
+    const local = motionT - Math.floor(motionT / period) * period;
+    const ambient = 1 - ptrPresence * 0.85;
+    const lean = Math.max(0, Math.sin(Math.min(1, local / 1.9) * Math.PI)) ** 2 * ambient;
+    const la = -26 * DEG;
+    flex.reset(motionT);
+    const bulge = lean > 0.004 ? { a: la, w: 0.2, amp: 4.4 * lean } : null;
+    if (bulge) flex.bulges.push(bulge);
+    const frame: SwarmFrame = {
+      cx: PV.x,
+      cy: PV.y,
+      R: PV.R,
+      phi: motionT * 0.56 * this.calm,
+      phase: 0,
+      flow: 0.062,
+      lim: 0.965,
+      band: 0.075,
+      stretch: 1,
+      lean: { dx: Math.cos(la), dy: Math.sin(la), w: 0.26 * lean },
+      offset: (a) => flex.at(a),
+    };
+    evalSwarm(this.seedsA, frame, outX, outY);
+    return { frame, bulge };
+  }
+
+  evalPosterPose(motionT: number, outX: Float32Array, outY: Float32Array, ptrPresence = 0): PosterMeta {
     const m = motionT;
     const sway = 1.6 * Math.sin(m * 0.8) * this.calm;
-    evalSwarm(
-      this.seedsA,
-      {
-        cx: PV.x,
-        cy: PV.y,
-        R: PV.R,
-        phi: m * 0.56 * this.calm,
-        phase: 0,
-        flow: 0.062,
-        lim: 0.965,
-        band: 0.075,
-        stretch: 1,
-      },
-      outX,
-      outY,
-    );
+    const { bulge } = this.evalPosterSwarm(m, ptrPresence, outX, outY, this.posterFlex);
     return {
       mem: { ...PV },
       collar: { R: PH, ticks: 1, alpha: 0.62 },
@@ -2519,6 +2536,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       extraMoats: [{ x: PZ.x, y: PZ.y, r: PZ.R + 20, a: 1 }],
       seeds: this.seedsA,
       controlPt: { x: PZ.x, y: PZ.y },
+      bulge,
     };
   }
 
@@ -2758,17 +2776,7 @@ export class ArchitectureSculpture implements SculptureFilm {
     mem.on = true;
     mem.set(PV);
 
-    // A calm ambient lean toward the upper edge, set aside while the pointer plays.
     const presence = pointer ? pointer.presence : 0;
-    const period = 6.4;
-    const n = Math.floor(m / period);
-    const local = m - n * period;
-    const ambient = 1 - presence * 0.85;
-    const lean = Math.max(0, Math.sin(Math.min(1, local / 1.9) * Math.PI)) ** 2 * ambient;
-    const la = -26 * DEG;
-    if (lean > 0.004) {
-      mem.flex.bulges.push({ a: la, w: 0.2, amp: 4.4 * lean });
-    }
 
     const s = this.sw[0];
     s.on = true;
@@ -2777,20 +2785,7 @@ export class ArchitectureSculpture implements SculptureFilm {
     s.seeds = this.seedsA;
     s.size.fill(1);
     s.col.fill(0);
-    s.frame = {
-      cx: PV.x,
-      cy: PV.y,
-      R: PV.R,
-      phi: m * 0.56 * this.calm,
-      phase: 0,
-      flow: 0.062,
-      lim: 0.965,
-      band: 0.075,
-      stretch: 1,
-      lean: { dx: Math.cos(la), dy: Math.sin(la), w: 0.26 * lean },
-      offset: (a) => mem.flex.at(a),
-    };
-    evalSwarm(s.seeds, s.frame, s.x, s.y);
+    s.frame = this.evalPosterSwarm(m, presence, s.x, s.y, mem.flex).frame;
     const rxn = reactSwarmToPointer(PV.x, PV.y, PV.R, s.x, s.y, s.seeds, mem.flex, pointer, { x: PZ.x, y: PZ.y }, NP, pointerState);
     const focus = rxn.controlFocus;
 
@@ -2826,7 +2821,7 @@ export class ArchitectureSculpture implements SculptureFilm {
       c.stroke();
       c.lineCap = 'butt';
     }
-    this.lbl(P, 'web-app', PV.x, PV.y - PV.R + 40, 1, { align: 'center' });
+    this.lbl(P, 'web-app', PV.x, PV.y - PV.R + 40, 1, { align: 'center', size: 22 });
     this.bead(P, PZ.x + sway, PZ.y, AMBER_R + focus * 1.2, pal.accent, 1);
   }
 }
